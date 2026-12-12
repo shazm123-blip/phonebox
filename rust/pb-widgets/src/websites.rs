@@ -68,7 +68,7 @@ pub struct WebsiteTestResult {
 
 /// Cleans a SHA-256 certificate fingerprint (`MqttConfig.CleanFingerprint`).
 /// Returns `Ok(None)` if empty, `Ok(Some(64 lowercase hex))` if valid, `Err(())` if malformed.
-pub fn clean_fingerprint(raw: Option<&str>) -> Result<Option<String>, ()> {
+fn clean_fingerprint(raw: Option<&str>) -> Result<Option<String>, ()> {
     let Some(s) = raw else { return Ok(None) };
     let cleaned: String = s
         .chars()
@@ -420,11 +420,7 @@ impl WebsiteMonitor {
         // Cancel removed or changed workers
         let to_remove: Vec<String> = g
             .iter()
-            .filter(|(id, slot)| {
-                active_map
-                    .get(*id)
-                    .is_none_or(|(_, sig)| sig != &slot.sig)
-            })
+            .filter(|(id, slot)| active_map.get(*id).is_none_or(|(_, sig)| sig != &slot.sig))
             .map(|(id, _)| id.clone())
             .collect();
         for id in to_remove {
@@ -456,15 +452,16 @@ impl WebsiteMonitor {
                         break;
                     }
                     let s_clone = site_owned.clone();
-                    let res = tokio::task::spawn_blocking(move || check_site_blocking(&s_clone, false))
-                        .await
-                        .unwrap_or(WebsiteTestResult {
-                            ok: false,
-                            code: None,
-                            ms: None,
-                            error_kind: Some("other".to_string()),
-                            fingerprint: None,
-                        });
+                    let res =
+                        tokio::task::spawn_blocking(move || check_site_blocking(&s_clone, false))
+                            .await
+                            .unwrap_or(WebsiteTestResult {
+                                ok: false,
+                                code: None,
+                                ms: None,
+                                error_kind: Some("other".to_string()),
+                                fingerprint: None,
+                            });
                     if *rx.borrow() {
                         break;
                     }
@@ -560,7 +557,9 @@ fn check_site_blocking(site: &WebsiteSite, capture_fp: bool) -> WebsiteTestResul
     };
     let is_https = parsed.scheme().eq_ignore_ascii_case("https");
     let host = parsed.host_str().unwrap_or("");
-    let port = parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if is_https { 443 } else { 80 });
 
     let mut presented_fp: Option<String> = None;
     let mut use_insecure_after_pin = false;
@@ -701,7 +700,10 @@ mod tests {
     fn validates_website_config_and_fingerprints() {
         assert_eq!(clean_fingerprint(Some("")), Ok(None));
         let good_fp = "AA:BB:".repeat(10) + "CC:DD:EE:FF:00:11:22:33:44:55:66:77";
-        assert_eq!(clean_fingerprint(Some(&good_fp)).unwrap().unwrap().len(), 64);
+        assert_eq!(
+            clean_fingerprint(Some(&good_fp)).unwrap().unwrap().len(),
+            64
+        );
         assert!(clean_fingerprint(Some("not-hex")).is_err());
 
         let bad_url_cfg = json!({

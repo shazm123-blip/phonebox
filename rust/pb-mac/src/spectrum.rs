@@ -122,7 +122,11 @@ pub fn analyze(samples: &[f32], sample_rate: u32) -> Option<[i32; BANDS]> {
     let mut im = [0.0f64; FFT_SIZE];
     for i in 0..FFT_SIZE {
         let s = samples[i];
-        re[i] = if s.is_finite() { s as f64 * win[i] } else { 0.0 };
+        re[i] = if s.is_finite() {
+            s as f64 * win[i]
+        } else {
+            0.0
+        };
     }
     fft_in_place(&mut re, &mut im);
     let bin_hz = sample_rate as f64 / FFT_SIZE as f64;
@@ -140,8 +144,8 @@ pub fn analyze(samples: &[f32], sample_rate: u32) -> Option<[i32; BANDS]> {
             peak = peak.max((re[i] * re[i] + im[i] * im[i]).sqrt());
         }
         let amp = peak * 4.0 / FFT_SIZE as f64;
-        let db = 20.0 * (amp + 1e-9).log10()
-            + SLOPE_DB_PER_OCTAVE * ((lo * hi).sqrt() / 1000.0).log2();
+        let db =
+            20.0 * (amp + 1e-9).log10() + SLOPE_DB_PER_OCTAVE * ((lo * hi).sqrt() / 1000.0).log2();
         *slot = (((db - FLOOR_DB) / (TOP_DB - FLOOR_DB)).clamp(0.0, 1.0) * 100.0).round() as i32;
     }
     Some(bands)
@@ -165,7 +169,11 @@ mod tests {
             .max_by_key(|(_, v)| **v)
             .map(|(i, v)| (i, *v))
             .unwrap();
-        assert!((22..=28).contains(&max_band.0), "peak at band {}", max_band.0);
+        assert!(
+            (22..=28).contains(&max_band.0),
+            "peak at band {}",
+            max_band.0
+        );
         assert!(max_band.1 >= 80, "peak level {}", max_band.1);
         assert_eq!(bands[0], 0);
     }

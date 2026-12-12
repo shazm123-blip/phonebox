@@ -35,11 +35,7 @@ unsafe extern "C" {
         buffer: *mut libc::c_void,
         buffersize: libc::c_int,
     ) -> libc::c_int;
-    fn proc_pidpath(
-        pid: libc::c_int,
-        buffer: *mut libc::c_void,
-        buffersize: u32,
-    ) -> libc::c_int;
+    fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
 }
 
@@ -171,7 +167,16 @@ pub fn read_all_procs() -> Vec<RawProc> {
     let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
     let mut size: usize = 0;
     // SAFETY: querying buffer size for KERN_PROC_ALL.
-    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, ptr::null_mut(), &mut size, ptr::null_mut(), 0) } != 0
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            ptr::null_mut(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    } != 0
         || size < KINFO_PROC_SIZE
     {
         return Vec::new();
@@ -268,7 +273,13 @@ pub fn proc_image_path(pid: i32) -> Option<String> {
     }
     let mut buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
     // SAFETY: `buf` has `PROC_PIDPATHINFO_MAXSIZE` writable bytes.
-    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), PROC_PIDPATHINFO_MAXSIZE as u32) };
+    let len = unsafe {
+        proc_pidpath(
+            pid,
+            buf.as_mut_ptr().cast(),
+            PROC_PIDPATHINFO_MAXSIZE as u32,
+        )
+    };
     if len > 0 {
         let s = c_str_from_bytes(&buf[..(len as usize).min(buf.len())]);
         (!s.is_empty()).then_some(s)
@@ -285,7 +296,16 @@ pub fn proc_args(pid: i32) -> Option<String> {
     let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: usize = 0;
     // SAFETY: querying length for `KERN_PROCARGS2`.
-    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, ptr::null_mut(), &mut size, ptr::null_mut(), 0) } != 0
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            ptr::null_mut(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    } != 0
         || !(4..=256 * 1024).contains(&size)
     {
         return None;
@@ -443,7 +463,8 @@ impl ProcessMonitor {
     }
 
     fn touch(&self) {
-        self.last_request_ms.store(self.elapsed_ms(), Ordering::Relaxed);
+        self.last_request_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
         self.wake.notify_one();
     }
 
@@ -454,7 +475,11 @@ impl ProcessMonitor {
     /// Touches the demand timer and returns the current cached groups (`[]` on cold start, matching `.NET`).
     pub fn snapshot(&self) -> Vec<ProcGroup> {
         self.touch();
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).groups.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .groups
+            .clone()
     }
 
     /// Runs one synchronous sample pass (zero subprocesses).
@@ -554,7 +579,12 @@ impl ProcessMonitor {
                     me.wake.notified().await;
                     continue;
                 }
-                let cold = me.state.lock().unwrap_or_else(|e| e.into_inner()).last_ts.is_none();
+                let cold = me
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_ts
+                    .is_none();
                 if cold {
                     me.sample_now();
                     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -571,7 +601,12 @@ impl ProcessMonitor {
     pub fn detail(&self, name: &str) -> ProcDetail {
         self.touch();
         let all = read_all_procs();
-        let cpu_map = self.state.lock().unwrap_or_else(|e| e.into_inner()).pid_cpu.clone();
+        let cpu_map = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pid_cpu
+            .clone();
         let mut instances = Vec::new();
         let mut first_pid = None;
         for p in &all {
@@ -711,7 +746,10 @@ impl ProcessMonitor {
             return KillResult {
                 killed: 0,
                 failed: 0,
-                error: Some(format!("{} is protected and cannot be terminated", target.name)),
+                error: Some(format!(
+                    "{} is protected and cannot be terminated",
+                    target.name
+                )),
             };
         }
         if target.uid != self.self_uid {

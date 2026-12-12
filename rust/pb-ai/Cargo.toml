@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+rusqlite = "0.32.1"
 hex = "0.4"
 libc = "0.2"
 pb-config = { path = "../pb-config" }

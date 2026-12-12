@@ -348,7 +348,8 @@ pub async fn gate_middleware(
                     let mut r = next.run(req).await;
                     apply_std_headers(&mut r, &path);
                     if let Some(label) = route_label {
-                        gate.timings.add(&label, started.elapsed().as_millis() as i64);
+                        gate.timings
+                            .add(&label, started.elapsed().as_millis() as i64);
                     }
                     return r;
                 }
@@ -380,7 +381,8 @@ pub async fn gate_middleware(
                     .as_deref()
                     .filter(|v| pb_tls::usb::is_valid_device_id(Some(v)))
                 {
-                    gate.phones.touch(id, ListenerKind::LocalHttp, req.headers());
+                    gate.phones
+                        .touch(id, ListenerKind::LocalHttp, req.headers());
                 }
                 record_phone_presence();
                 let mut r = next.run(req).await;

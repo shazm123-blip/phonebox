@@ -541,7 +541,8 @@ pub fn default_config_object() -> Map<String, Value> {
     let val: Value = serde_json::from_str(DEFAULT_CONFIG_JSON).expect("valid default config");
     match val {
         Value::Object(mut m) => {
-            m.get_mut("updates").expect("default update settings")["repo"] = json!(paths::UPDATE_REPO);
+            m.get_mut("updates").expect("default update settings")["repo"] =
+                json!(paths::UPDATE_REPO);
             m
         }
         _ => unreachable!(),
@@ -749,7 +750,13 @@ fn normalize_pages(raw_pages: Option<&Value>) -> Value {
 fn clamp_int_field(obj: &mut Map<String, Value>, key: &str, min: i64, max: i64, default: i64) {
     let v = obj
         .get(key)
-        .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64)))
+        .and_then(|v| {
+            v.as_i64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.round() as i64)
+            })
+        })
         .unwrap_or(default)
         .clamp(min, max);
     obj.insert(key.to_string(), Value::from(v));
@@ -973,7 +980,9 @@ pub fn load_normalized_config(path: &Path) -> (Map<String, Value>, i64) {
     // Older Rust builds persisted the upstream .NET default. Resolve it in memory
     // without rewriting the user's file or changing a custom release repository.
     if let Some(repo) = cfg.get_mut("updates").and_then(|u| u.get_mut("repo"))
-        && repo.as_str().is_some_and(|r| r.trim().eq_ignore_ascii_case("ersinkoc/phonebox"))
+        && repo
+            .as_str()
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("ersinkoc/phonebox"))
     {
         *repo = json!(paths::UPDATE_REPO);
     }
@@ -1319,10 +1328,11 @@ fn restore_omitted_secrets(
             .and_then(Value::as_str);
         if let Some(s) = incoming_val {
             // Non-empty incoming secret keeps it; explicit empty/whitespace clears it.
-            if s.trim().is_empty() && section != "mqtt" {
-                if let Some(Value::Object(sec)) = merged.get_mut(section) {
-                    sec.shift_remove(field);
-                }
+            if s.trim().is_empty()
+                && section != "mqtt"
+                && let Some(Value::Object(sec)) = merged.get_mut(section)
+            {
+                sec.shift_remove(field);
             }
             return;
         }
@@ -1402,11 +1412,16 @@ fn restore_omitted_secrets(
                         format!("/{p}")
                     }
                 };
-                let tls = obj
-                    .and_then(|o| find_ci(o, "tls"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
-                (s("host").to_ascii_lowercase(), port, s("username"), transport, ws_path, tls)
+                let tls =
+                    obj.and_then(|o| find_ci(o, "tls")).and_then(Value::as_bool) == Some(true);
+                (
+                    s("host").to_ascii_lowercase(),
+                    port,
+                    s("username"),
+                    transport,
+                    ws_path,
+                    tls,
+                )
             };
             if broker_key(merged) != broker_key(existing) {
                 return;
@@ -1439,22 +1454,24 @@ fn restore_omitted_secrets(
 impl ConfigStore {
     /// Persists generated `lan.token` and `lan.webhookToken` to disk if missing, keeping Wi-Fi
     /// tokens stable across restarts (`ConfigStore.PersistGenerated`, `Config.cs:2185-2205`).
-    pub fn persist_generated(&self) {
+    pub fn persist_generated(&self) -> std::io::Result<()> {
         let mut cache = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(raw) = fs::read_to_string(&self.path) else {
-            return;
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         };
         let Ok(Value::Object(mut cfg)) = serde_json::from_str(&jsonc::strip_jsonc(&raw)) else {
-            return;
+            return Ok(());
         };
-        // Only patch the LAN object. Startup must not rewrite layouts through the normalizer.
+        // Only patch missing credentials, never rewrite layouts through normalization.
         let name = cfg
             .keys()
             .find(|k| k.eq_ignore_ascii_case("lan"))
             .cloned()
             .unwrap_or_else(|| "lan".into());
         let Some(lan) = cfg.entry(name).or_insert_with(|| json!({})).as_object_mut() else {
-            return;
+            return Ok(());
         };
         let mut changed = false;
         for name in ["token", "webhookToken"] {
@@ -1468,14 +1485,17 @@ impl ConfigStore {
             }
         }
         if !changed {
-            return;
+            return Ok(());
         }
         let serialized = jsonc::to_dotnet_json(&Value::Object(cfg), true, false);
         let tmp = self.path.with_extension("json.tmp");
-        if paths::write_all_private(&tmp, serialized.as_bytes()).is_ok() {
-            let _ = fs::rename(&tmp, &self.path);
-            *cache = None;
+        paths::write_all_private(&tmp, serialized.as_bytes())?;
+        if let Err(error) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
         }
+        *cache = None;
+        Ok(())
     }
 
     /// Validates and saves `PUT /api/settings`.
@@ -1650,7 +1670,13 @@ mod tests {
         if tmp_dir.is_none() && recorded_path.exists() {
             let recorded = fs::read_to_string(recorded_path).expect("read recorded settings body");
             assert_eq!(parsed["updates"]["repo"], paths::UPDATE_REPO);
-            assert_eq!(json_str, recorded.replace(r#""ersinkoc/phonebox""#, &format!(r#""{}""#, paths::UPDATE_REPO)));
+            assert_eq!(
+                json_str,
+                recorded.replace(
+                    r#""ersinkoc/phonebox""#,
+                    &format!(r#""{}""#, paths::UPDATE_REPO)
+                )
+            );
         }
         if let Some(d) = tmp_dir {
             let _ = fs::remove_dir_all(d);
@@ -1701,7 +1727,7 @@ mod tests {
         fs::write(&path, r#"{"lan":{"enabled":true,"port":8766}}"#).unwrap();
 
         let store = ConfigStore::new(path.clone());
-        store.persist_generated();
+        store.persist_generated().unwrap();
         let (cfg1, ver1) = store.get_live();
         let tok1 = cfg1["lan"]["token"].as_str().unwrap().to_string();
         let hook1 = cfg1["lan"]["webhookToken"].as_str().unwrap().to_string();
@@ -1752,7 +1778,10 @@ mod tests {
 
         let v1 = store.touch();
         let v2 = store.touch();
-        assert!(v2 > v1, "touch must strictly advance mtime ticks: {v1} -> {v2}");
+        assert!(
+            v2 > v1,
+            "touch must strictly advance mtime ticks: {v1} -> {v2}"
+        );
 
         let body = json!({
             "display": {

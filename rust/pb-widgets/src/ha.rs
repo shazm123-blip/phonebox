@@ -12,9 +12,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::tungstenite::{
-    Message as WsMessage,
-    client::IntoClientRequest,
-    protocol::WebSocketConfig,
+    Message as WsMessage, client::IntoClientRequest, protocol::WebSocketConfig,
 };
 use url::Url;
 
@@ -168,7 +166,9 @@ pub fn ha_url_for_phone(raw: Option<&str>) -> Option<String> {
 }
 
 /// Extracts `(allowed_ids, controlled_ids)` from all enabled `ha` widgets (incl. Smart Stack children).
-pub fn widget_entity_permissions(cfg: &serde_json::Map<String, Value>) -> (HashSet<String>, HashSet<String>) {
+pub fn widget_entity_permissions(
+    cfg: &serde_json::Map<String, Value>,
+) -> (HashSet<String>, HashSet<String>) {
     let mut allowed = HashSet::new();
     let mut controlled = HashSet::new();
 
@@ -180,12 +180,10 @@ pub fn widget_entity_permissions(cfg: &serde_json::Map<String, Value>) -> (HashS
         let items_opt = w.options.get("items");
         let non_empty_items_array = match items_opt {
             Some(Value::Array(arr)) if !arr.is_empty() => Some(arr.clone()),
-            Some(Value::String(s)) => serde_json::from_str::<Value>(s)
-                .ok()
-                .and_then(|v| match v {
-                    Value::Array(arr) if !arr.is_empty() => Some(arr),
-                    _ => None,
-                }),
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok().and_then(|v| match v {
+                Value::Array(arr) if !arr.is_empty() => Some(arr),
+                _ => None,
+            }),
             _ => None,
         };
 
@@ -257,9 +255,10 @@ fn find_panel_widget_options(
     let selected: Option<HashSet<&str>> = device_id
         .filter(|d| !d.is_empty())
         .and_then(|dev| {
-            cfg.get("phones")?.as_array()?.iter().find(|p| {
-                p.get("id").and_then(Value::as_str) == Some(dev)
-            })
+            cfg.get("phones")?
+                .as_array()?
+                .iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(dev))
         })
         .and_then(|p| p.get("pages").and_then(Value::as_array))
         .map(|arr| arr.iter().filter_map(Value::as_str).collect::<HashSet<_>>())
@@ -373,8 +372,8 @@ fn fetch_all_states_sync(base_url: &str, token: &str) -> Result<Vec<HaEntity>, S
     if !(200..300).contains(&resp.status) {
         return Err(format!("Home Assistant answered {}", resp.status));
     }
-    let arr: Vec<Value> =
-        serde_json::from_slice(&resp.body).map_err(|e| format!("Invalid Home Assistant JSON: {e}"))?;
+    let arr: Vec<Value> = serde_json::from_slice(&resp.body)
+        .map_err(|e| format!("Invalid Home Assistant JSON: {e}"))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         if let Some(obj) = item.as_object()
@@ -451,9 +450,7 @@ impl HomeAssistant {
         let key = format!("{server}\n{}", sorted.join(","));
 
         let mut g = self.states_lock.lock().await;
-        let is_valid = !fresh
-            && g.key == key
-            && g.at.is_some_and(|t| t.elapsed() <= STATES_TTL);
+        let is_valid = !fresh && g.key == key && g.at.is_some_and(|t| t.elapsed() <= STATES_TTL);
         if is_valid {
             return (g.states.clone(), g.error.clone());
         }
@@ -521,7 +518,9 @@ impl HomeAssistant {
             return json!({ "configured": true, "error": Value::Null, "entities": [] });
         }
 
-        let (map, error) = self.read_states_cached(&base_url, &token, &allowed, false).await;
+        let (map, error) = self
+            .read_states_cached(&base_url, &token, &allowed, false)
+            .await;
         let entities: Vec<HaEntity> = requested
             .into_iter()
             .map(|id| {
@@ -549,7 +548,9 @@ impl HomeAssistant {
         let (live, _) = self.cfg.get_cached();
         let (_, controlled) = widget_entity_permissions(&live);
         if !controlled.contains(id) {
-            return Err("switching this entity is not allowed in the widget's settings".to_string());
+            return Err(
+                "switching this entity is not allowed in the widget's settings".to_string(),
+            );
         }
         let (url_opt, token_opt) = read_ha_config(&live);
         let (Some(raw_url), Some(token)) = (url_opt, token_opt) else {
@@ -579,11 +580,7 @@ impl HomeAssistant {
                 if let Some(e) = err {
                     return Err(e);
                 }
-                let st = map
-                    .get(id)
-                    .map(|e| e.state.as_str())
-                    .unwrap_or("")
-                    .trim();
+                let st = map.get(id).map(|e| e.state.as_str()).unwrap_or("").trim();
                 if st.is_empty() || st == "unavailable" || st == "unknown" {
                     return Err("Home Assistant does not report this entity's state".to_string());
                 }
@@ -754,11 +751,8 @@ impl HomeAssistant {
         }
 
         let port = u.port_or_known_default().unwrap_or(80);
-        let lookup = tokio::time::timeout(
-            ALT_DNS_TIMEOUT,
-            tokio::net::lookup_host((host, port)),
-        )
-        .await;
+        let lookup =
+            tokio::time::timeout(ALT_DNS_TIMEOUT, tokio::net::lookup_host((host, port))).await;
         let mut found_ips: Vec<String> = Vec::new();
         if let Ok(Ok(addrs)) = lookup {
             for sa in addrs {
@@ -953,7 +947,11 @@ impl HomeAssistant {
                 return Err((504, "timeout", "Home Assistant did not answer"));
             }
             Ok(Ok(Err(FetchError::TooLarge))) => {
-                return Err((502, "responseTooLarge", "Home Assistant returned too much text"));
+                return Err((
+                    502,
+                    "responseTooLarge",
+                    "Home Assistant returned too much text",
+                ));
             }
             Ok(Ok(Err(_))) => return Err((502, "didNotAnswer", "Home Assistant did not answer")),
             Ok(Ok(Ok(r))) => r,
@@ -1035,9 +1033,7 @@ async fn fetch_dashboards_ws(
         .port_or_known_default()
         .unwrap_or(if is_tls { 443 } else { 80 });
     let base_path = parsed.path().trim_end_matches('/');
-    let ws_url = format!(
-        "{ws_scheme}://{host}:{port}{base_path}/api/websocket"
-    );
+    let ws_url = format!("{ws_scheme}://{host}:{port}{base_path}/api/websocket");
 
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
@@ -1046,9 +1042,7 @@ async fn fetch_dashboards_ws(
     ws_cfg.max_message_size = Some(WS_MAX_BYTES);
     ws_cfg.max_frame_size = Some(WS_MAX_BYTES);
 
-    let req = ws_url
-        .into_client_request()
-        .map_err(|e| e.to_string())?;
+    let req = ws_url.into_client_request().map_err(|e| e.to_string())?;
 
     if is_tls {
         let connector = system_tls_connector()?;
@@ -1200,7 +1194,9 @@ where
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("unknown error");
-                problem = Some(format!("Home Assistant did not give the views of {name}: {msg}"));
+                problem = Some(format!(
+                    "Home Assistant did not give the views of {name}: {msg}"
+                ));
             }
             continue;
         }
@@ -1297,6 +1293,9 @@ mod tests {
             ha_url_for_phone(Some("https://ha.local:8123/")).as_deref(),
             Some("https://ha.local:8123/")
         );
-        assert_eq!(normalize_voice_text("  turn\non\u{2028}lights  "), "turn on lights");
+        assert_eq!(
+            normalize_voice_text("  turn\non\u{2028}lights  "),
+            "turn on lights"
+        );
     }
 }

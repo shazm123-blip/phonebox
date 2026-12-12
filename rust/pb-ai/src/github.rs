@@ -3,6 +3,8 @@
 //! Runs `gh api graphql` + `gh api notifications?per_page=50` on demand (3-minute TTL, non-blocking
 //! background refresh when stale, zero wakeups when no enabled page displays a `github` widget).
 
+type GraphQlPullRequests = (Option<String>, Vec<GhPr>, Vec<GhPr>);
+
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -103,8 +105,9 @@ pub fn notes_wanted_by(cfg: &Map<String, Value>) -> bool {
 }
 
 /// Parses `gh api graphql` JSON output into `(user, my_prs, review_requests)`.
-pub fn parse_graphql(json: &str) -> Result<(Option<String>, Vec<GhPr>, Vec<GhPr>), String> {
-    let doc: Value = serde_json::from_str(json).map_err(|e| format!("invalid graphql JSON: {e}"))?;
+pub fn parse_graphql(json: &str) -> Result<GraphQlPullRequests, String> {
+    let doc: Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid graphql JSON: {e}"))?;
     let data = doc
         .get("data")
         .and_then(Value::as_object)
@@ -113,7 +116,10 @@ pub fn parse_graphql(json: &str) -> Result<(Option<String>, Vec<GhPr>, Vec<GhPr>
         .get("viewer")
         .and_then(Value::as_object)
         .ok_or_else(|| "missing viewer in graphql response".to_string())?;
-    let user = viewer.get("login").and_then(Value::as_str).map(str::to_string);
+    let user = viewer
+        .get("login")
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     let mut mine = Vec::new();
     if let Some(nodes) = viewer

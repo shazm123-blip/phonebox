@@ -28,7 +28,10 @@ fn main() {
         ("phonebox.ico", "image/x-icon"),
         ("widgets.json", "application/json; charset=utf-8"),
         ("templates.json", "application/json; charset=utf-8"),
-        ("config.default.macos.json", "application/json; charset=utf-8"),
+        (
+            "config.default.macos.json",
+            "application/json; charset=utf-8",
+        ),
     ];
 
     for (name, mime) in agent_files {

@@ -4,11 +4,16 @@ Reproducible macOS performance benchmark for PhoneBox Agent (.NET 10 vs Rust).
 Measures on the same hardware, isolated config, and identical workload:
   1. Cold start time (median of 5 runs until GET /api/info -> 200 OK)
   2. Idle 30s steady-state: RSS (ps), Physical MEM, %CPU, Idle Wakeups/s, macOS Power score (top)
-  3. Active 30s load: live /api/stream SSE + 1Hz polling (/api/state, /api/procs, /api/work, /api/quotas, /api/info)
+  3. Active 30s load: live /api/stream SSE + 4 requests/s polling (/api/state, /api/procs, /api/work, /api/quotas, /api/info)
      + 100-request burst (/api/settings, /api/catalog, /api/push) with p50/p95 HTTP latency
   4. Disk footprint of the published binary / bundle
 """
 import argparse
+import concurrent.futures
+import hashlib
+import math
+import platform
+from pathlib import Path
 import json
 import os
 import re
@@ -48,6 +53,7 @@ def sample_process(pid: int, duration_s: int) -> dict:
         "-pid", str(pid), "-stats", "pid,cpu,mem,idlew,power",
     ]
     rss_samples = []
+    errors = []
     stop_ps = threading.Event()
 
     def ps_loop():
@@ -58,15 +64,20 @@ def sample_process(pid: int, duration_s: int) -> dict:
                 ).strip()
                 if out:
                     rss_samples.append(int(out) / 1024.0)
-            except Exception:
+            except Exception as exc:
+                errors.append(type(exc).__name__)
                 break
             stop_ps.wait(1.0)
 
     t = threading.Thread(target=ps_loop, daemon=True)
     t.start()
-    top_out = subprocess.check_output(top_cmd, text=True, stderr=subprocess.DEVNULL)
-    stop_ps.set()
-    t.join(timeout=2.0)
+    try:
+        top_out = subprocess.check_output(top_cmd, text=True, stderr=subprocess.DEVNULL)
+    finally:
+        stop_ps.set()
+        t.join(timeout=2.0)
+    if errors or not rss_samples or t.is_alive():
+        raise RuntimeError(f"RSS sampling incomplete: {errors}")
 
     cpus, mems, idlews, powers = [], [], [], []
     pid_str = str(pid)
@@ -83,8 +94,10 @@ def sample_process(pid: int, duration_s: int) -> dict:
                 mems.append(parse_top_mem_mb(parts[2]))
                 idlews.append(int(re.sub(r"[^0-9]", "", parts[3]) or "0"))
                 powers.append(float(parts[4]))
-            except ValueError:
-                pass
+            except ValueError as exc:
+                raise RuntimeError("Invalid top sample") from exc
+    if len(cpus) != duration_s:
+        raise RuntimeError(f"Expected {duration_s} samples, got {len(cpus)}")
 
     def stats(xs):
         if not xs:
@@ -127,6 +140,8 @@ def start_agent(cmd_template: list[str], config_path: str, port: int) -> subproc
     ]
     return subprocess.Popen(
         cmd,
+        env=dict(os.environ, HOME=os.path.dirname(config_path), TMPDIR=os.path.dirname(config_path),
+                 PHONEBOX_NO_MENU_BAR="1", ANDROID_ADB_SERVER_PORT="1"),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -172,6 +187,9 @@ def measure_cold_starts(cmd_template: list[str], runs: int = 5) -> dict:
 def run_active_workload(port: int, duration_s: int) -> dict:
     stop = threading.Event()
     sse_events = [0]
+    failures = []
+    valid_cpu_ms = []
+    start = time.perf_counter()
 
     def sse_reader():
         req = urllib.request.Request(f"http://127.0.0.1:{port}/api/stream")
@@ -180,11 +198,17 @@ def run_active_workload(port: int, duration_s: int) -> dict:
                 while not stop.is_set():
                     line = resp.readline()
                     if not line:
+                        if not stop.is_set():
+                            failures.append("SSE closed early")
                         break
                     if line.startswith(b"data:"):
+                        obj = json.loads(line[5:])
+                        if (not valid_cpu_ms and isinstance(obj, dict)
+                                and isinstance((obj.get("pc") or {}).get("cpu"), (int, float))):
+                            valid_cpu_ms.append((time.perf_counter()-start)*1000)
                         sse_events[0] += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            failures.append(f"SSE: {type(exc).__name__}")
 
     poll_latencies = []
 
@@ -197,10 +221,10 @@ def run_active_workload(port: int, duration_s: int) -> dict:
             t0 = time.perf_counter()
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}", timeout=3.0) as resp:
-                    resp.read()
+                    json.load(resp)
                 poll_latencies.append((time.perf_counter() - t0) * 1000.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                failures.append(f"{ep}: {type(exc).__name__}")
             stop.wait(0.25)  # 4 req/s across the 5 endpoints
 
     t_sse = threading.Thread(target=sse_reader, daemon=True)
@@ -213,6 +237,8 @@ def run_active_workload(port: int, duration_s: int) -> dict:
     stop.set()
     t_poll.join(timeout=3.0)
     t_sse.join(timeout=2.0)
+    if t_poll.is_alive() or t_sse.is_alive() or failures or not poll_latencies or not valid_cpu_ms:
+        raise RuntimeError(f"Incomplete SSE/poll workload: {failures[:5]}, CPU samples {len(valid_cpu_ms)}")
 
     # Burst 100 fast requests to measure HTTP serving latency
     burst_ms = []
@@ -220,16 +246,20 @@ def run_active_workload(port: int, duration_s: int) -> dict:
         ep = ("/api/settings", "/api/catalog", "/api/push")[i % 3]
         t0 = time.perf_counter()
         with urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}", timeout=3.0) as resp:
-            resp.read()
+            json.load(resp)
         burst_ms.append((time.perf_counter() - t0) * 1000.0)
 
     burst_ms.sort()
     return {
         "sse_events_received": sse_events[0],
+        "first_cpu_ms": valid_cpu_ms[0],
+        "http_errors": len(failures),
+        "poll_p95_ms": sorted(poll_latencies)[math.ceil(.95*len(poll_latencies))-1],
+        "poll_p99_ms": sorted(poll_latencies)[math.ceil(.99*len(poll_latencies))-1],
         "poll_requests": len(poll_latencies),
         "poll_p50_ms": round(statistics.median(poll_latencies), 2) if poll_latencies else 0.0,
-        "burst_100_p50_ms": round(burst_ms[50], 2),
-        "burst_100_p95_ms": round(burst_ms[95], 2),
+        "burst_100_p50_ms": round(statistics.median(burst_ms), 2),
+        "burst_100_p95_ms": round(burst_ms[94], 2),
     }
 
 
@@ -258,8 +288,13 @@ def main():
     if not cmd:
         ap.error("Provide command after --")
 
+    binary = Path(shutil.which(cmd[0]) or cmd[0]).resolve(strict=True)
     result = {
         "name": args.name,
+        "executable_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "base_commit": subprocess.check_output(["git","rev-parse","HEAD"],cwd=Path(__file__).parent,text=True).strip(),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "artifact_size_mb": dir_size_mb(args.artifact),
     }
@@ -280,16 +315,10 @@ def main():
             result["idle"] = sample_process(proc.pid, args.idle_secs)
 
             print(f"[{args.name}] Sampling active workload ({args.active_secs}s)...", file=sys.stderr)
-            workload_out = {}
-
-            def run_wl():
-                workload_out.update(run_active_workload(port, args.active_secs))
-
-            wl_thread = threading.Thread(target=run_wl, daemon=True)
-            wl_thread.start()
-            result["active"] = sample_process(proc.pid, args.active_secs)
-            wl_thread.join(timeout=15.0)
-            result["workload"] = workload_out
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                job = pool.submit(run_active_workload, port, args.active_secs)
+                result["active"] = sample_process(proc.pid, args.active_secs)
+                result["workload"] = job.result(timeout=15)
 
             # Post-load memory check (5s later to see GC retention vs immediate drop)
             time.sleep(5.0)

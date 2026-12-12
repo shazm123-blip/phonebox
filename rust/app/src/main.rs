@@ -1,8 +1,10 @@
 mod installer;
+mod listeners;
+use listeners::{Endpoint, Listeners};
 mod units;
 
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -102,6 +104,7 @@ async fn wait_shutdown(mut rx: watch::Receiver<bool>) {
 }
 
 struct MenuHandles {
+    listeners: Listeners,
     phones: Arc<units::phones::Registry>,
     settings_url: String,
     config_dir: String,
@@ -115,25 +118,29 @@ async fn run_server(
     shutdown_rx: watch::Receiver<bool>,
     restart_requested: Arc<AtomicBool>,
     menu_ready: Option<oneshot::Sender<MenuHandles>>,
-) {
+) -> Result<(), String> {
     let (config_path, explicit_config) = resolve_config_path(&args);
     let config_dir = config_path
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(pb_config::paths::config_dir);
     if !explicit_config && !config_path.exists() {
-        let _ = std::fs::create_dir_all(&config_dir);
+        std::fs::create_dir_all(&config_dir)
+            .map_err(|e| format!("Cannot create settings folder: {e}"))?;
         let default_json = pb_config::jsonc::to_dotnet_json(
             &serde_json::Value::Object(pb_config::default_config_object()),
             true,
             false,
         );
-        let _ = pb_config::paths::write_all_private(&config_path, default_json.as_bytes());
+        pb_config::paths::write_all_private(&config_path, default_json.as_bytes())
+            .map_err(|e| format!("Cannot create settings: {e}"))?;
     }
     let data_path = config_dir.join("data.json");
 
     let config_store = Arc::new(pb_config::ConfigStore::new(config_path.clone()));
-    config_store.persist_generated();
+    config_store
+        .persist_generated()
+        .map_err(|e| format!("Cannot persist settings: {e}"))?;
     let (live, _) = config_store.get_live();
 
     let cli_port = args
@@ -162,27 +169,57 @@ async fn run_server(
         .unwrap_or(false);
     let lan_port = installer::wifi_port(&live);
 
-    let lan_port_problem = if lan_enabled && lan_port != port {
-        pb_tls::lan::port_problem(lan_port, IpAddr::V4(Ipv4Addr::UNSPECIFIED)).map(str::to_string)
-    } else {
-        None
-    };
-
+    // Claim the required socket before starting background work or announcing readiness.
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .map_err(|e| format!("Cannot bind local HTTP port {port}: {e}. Choose another --port."))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let host_name = machine_name();
-    let shared_cert = pb_tls::cert::load_or_create_cert(&config_dir, &host_name)
-        .ok()
-        .map(Arc::new);
-    let lan_cert = if lan_enabled && lan_port != port && lan_port_problem.is_none() {
-        shared_cert.clone()
-    } else {
-        None
+    let tls = pb_tls::cert::load_or_create_cert(&config_dir, &host_name)
+        .and_then(|cert| Ok((cert.server_config()?, Arc::new(cert))))
+        .map_err(|e| {
+            eprintln!("TLS unavailable: {e}");
+            "certificate"
+        });
+    let prepare = |socket: std::net::TcpListener| {
+        let (cfg, _) = tls.as_ref().map_err(|err| *err)?;
+        socket.set_nonblocking(true).map_err(|_| "failed")?;
+        axum_server::from_tcp_rustls(socket, RustlsConfig::from_config(cfg.clone())).map_err(|e| {
+            eprintln!("TLS listener setup failed: {e}");
+            "failed"
+        })
     };
-
-    // Pre-bind loopback USB TLS listener (zero TOCTOU)
-    let usb_bound = pb_tls::usb::bind_free_loopback(port).ok();
-    let usb_port = usb_bound.as_ref().map(|(_, p)| *p).unwrap_or(0);
+    let lan = if !lan_enabled {
+        Ok(None)
+    } else if lan_port == port {
+        Err("local-port")
+    } else {
+        std::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], lan_port)))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AddrInUse => "in-use",
+                std::io::ErrorKind::PermissionDenied => "reserved",
+                _ => "failed",
+            })
+            .and_then(prepare)
+            .map(Some)
+    };
+    let usb = pb_tls::usb::bind_free_loopback(port)
+        .map_err(|e| {
+            eprintln!("Cannot bind USB: {e}");
+            "failed"
+        })
+        .and_then(|(socket, p)| prepare(socket).map(|srv| (srv, p)));
+    let usb_port = usb.as_ref().map(|(_, p)| *p).unwrap_or_default();
+    let listeners = Listeners {
+        local: port,
+        usb: Endpoint::new(usb_port, true, usb.as_ref().err().copied()),
+        lan: Endpoint::new(lan_port, lan_enabled, lan.as_ref().err().copied()),
+    };
+    let shared_cert = tls.as_ref().ok().map(|(_, cert)| cert.clone());
+    let lan_cert = shared_cert.clone().filter(|_| listeners.lan.active());
     let usb_pin = shared_cert
         .as_ref()
+        .filter(|_| listeners.usb.active())
         .map(|c| c.fingerprint.clone())
         .unwrap_or_default();
     let usb_link = Arc::new(pb_tls::usb::UsbLink::new(usb_port, usb_pin));
@@ -226,15 +263,19 @@ async fn run_server(
     );
 
     let phones = Arc::new(units::phones::Registry::default());
-    if let Some(tx) = menu_ready {
-        let _ = tx.send(MenuHandles {
-            phones: phones.clone(),
-            settings_url: format!("http://127.0.0.1:{port}"),
-            config_dir: config_dir.to_string_lossy().into_owned(),
-            adb: adb_tracker.clone(),
-            approvals: approval_store.clone(),
-        });
-    }
+    let handles = menu_ready.map(|tx| {
+        (
+            tx,
+            MenuHandles {
+                listeners: listeners.clone(),
+                phones: phones.clone(),
+                settings_url: format!("http://127.0.0.1:{port}"),
+                config_dir: config_dir.to_string_lossy().into_owned(),
+                adb: adb_tracker.clone(),
+                approvals: approval_store.clone(),
+            },
+        )
+    });
 
     let state_poke = Arc::new(tokio::sync::Notify::new());
     {
@@ -299,7 +340,9 @@ async fn run_server(
 
     let stock_service = Arc::new(pb_widgets::stocks::StockService::new(config_store.clone()));
     let guba_feed = Arc::new(pb_widgets::guba::GubaFeed::new(config_store.clone()));
-    let command_runner = Arc::new(pb_widgets::command::CommandRunner::new(config_store.clone()));
+    let command_runner = Arc::new(pb_widgets::command::CommandRunner::new(
+        config_store.clone(),
+    ));
     let calendar_monitor = Arc::new(pb_widgets::calendar::CalendarMonitor::new(
         config_store.clone(),
     ));
@@ -496,6 +539,7 @@ async fn run_server(
         on_refresh,
     };
     let bridge = units::pb_bridge::BridgeState {
+        listeners: listeners.clone(),
         phones,
         adb: adb_tracker,
         wifi_adb,
@@ -588,7 +632,7 @@ async fn run_server(
         codes: Arc::new(pb_pair::pairing::PairingCodes::new()),
         lan_cert: lan_cert.clone(),
         lan_port_initial: lan_port,
-        lan_port_problem,
+        lan_status: listeners.lan.clone(),
         local_port: port,
         port_from_arg,
         machine_name: host_name,
@@ -606,43 +650,31 @@ async fn run_server(
         widgets,
     });
 
-    // Spawn USB loopback TLS listener
     let mut tls_handles = Vec::new();
-    if let (Some((usb_std_listener, _up)), Some(cert)) = (usb_bound, shared_cert.as_ref())
-        && let Ok(srv_cfg) = cert.server_config()
-    {
+    for (kind, server, status) in [
+        (
+            ListenerKind::UsbTls,
+            usb.ok().map(|(server, _)| server),
+            listeners.usb.clone(),
+        ),
+        (
+            ListenerKind::LanTls,
+            lan.ok().flatten(),
+            listeners.lan.clone(),
+        ),
+    ] {
+        let Some(server) = server else { continue };
         let handle = axum_server::Handle::new();
-        let h_clone = handle.clone();
-        let usb_app = base_router.clone().layer(Extension(ListenerCtx {
-            kind: ListenerKind::UsbTls,
+        let srv = server.handle(handle.clone());
+        let app = base_router.clone().layer(Extension(ListenerCtx {
+            kind,
             is_https: true,
         }));
-        let tls_cfg = RustlsConfig::from_config(srv_cfg);
         tokio::spawn(async move {
-            if let Ok(srv) = axum_server::from_tcp_rustls(usb_std_listener, tls_cfg) {
-                let _ = srv.handle(h_clone).serve(usb_app.into_make_service()).await;
+            if let Err(e) = srv.serve(app.into_make_service()).await {
+                status.failed();
+                eprintln!("{kind:?} listener stopped: {e}. Check the port and restart.");
             }
-        });
-        tls_handles.push(handle);
-    }
-
-    // Spawn optional LAN / Tailscale TLS listener (:8766)
-    if let Some(cert) = lan_cert.as_ref()
-        && let Ok(srv_cfg) = cert.server_config()
-    {
-        let handle = axum_server::Handle::new();
-        let h_clone = handle.clone();
-        let lan_app = base_router.clone().layer(Extension(ListenerCtx {
-            kind: ListenerKind::LanTls,
-            is_https: true,
-        }));
-        let tls_cfg = RustlsConfig::from_config(srv_cfg);
-        let addr = SocketAddr::from(([0, 0, 0, 0], lan_port));
-        tokio::spawn(async move {
-            let _ = axum_server::bind_rustls(addr, tls_cfg)
-                .handle(h_clone)
-                .serve(lan_app.into_make_service())
-                .await;
         });
         tls_handles.push(handle);
     }
@@ -651,12 +683,13 @@ async fn run_server(
         kind: ListenerKind::LocalHttp,
         is_https: false,
     }));
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
-        .await
-        .expect("binding the port");
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
     });
+    if let Some((tx, handles)) = handles {
+        let _ = tx.send(handles);
+    }
+    println!("{}", listeners.summary());
     println!(
         "PhoneBox agent {} ready on http://127.0.0.1:{}, phone USB port {} (config: {})",
         pb_config::paths::VERSION,
@@ -673,7 +706,7 @@ async fn run_server(
             let _ = stop_tx.send(true);
         })
         .await
-        .expect("serving");
+        .map_err(|e| format!("Local HTTP stopped: {e}"))?;
     for h in &tls_handles {
         h.graceful_shutdown(Some(Duration::from_secs(2)));
     }
@@ -684,6 +717,12 @@ async fn run_server(
     if let Err(e) = push_store.flush() {
         eprintln!("saving push data on shutdown: {e}");
     }
+    Ok(())
+}
+
+fn fatal(error: String) -> ! {
+    eprintln!("{error}");
+    std::process::exit(1)
 }
 
 fn main() {
@@ -721,13 +760,15 @@ fn main() {
             .enable_all()
             .build()
             .expect("build tokio runtime");
-        rt.block_on(run_server(
+        if let Err(error) = rt.block_on(run_server(
             args.clone(),
             shutdown_tx,
             shutdown_rx,
             restart_requested.clone(),
             None,
-        ));
+        )) {
+            fatal(error)
+        }
         if restart_requested.load(Ordering::SeqCst) {
             if std::env::var("XPC_SERVICE_NAME").as_deref() == Ok("net.oxog.phonebox.agent") {
                 std::process::exit(75);
@@ -762,13 +803,15 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
-            rt.block_on(run_server(
+            if let Err(error) = rt.block_on(run_server(
                 server_args,
                 shutdown_tx_bg,
                 shutdown_rx,
                 rr_bg,
                 Some(ready_tx),
-            ));
+            )) {
+                fatal(error)
+            }
             server_done_bg.store(true, Ordering::SeqCst);
             pb_mac::menubar::stop();
         })
@@ -791,6 +834,7 @@ fn main() {
             settings_url: handles.settings_url,
             log_path,
             config_dir: handles.config_dir,
+            listener_status: Arc::new(move || handles.listeners.summary()),
             phone_via: Arc::new(move || {
                 let connected = adb.snapshot().connected || handles.phones.usb_connected();
                 approvals.link_via(connected).map(str::to_string)

@@ -282,12 +282,10 @@ fn playlist_of(item: &Value) -> Option<(String, Value)> {
 
 fn format_refusal(status: u16, body: &[u8]) -> String {
     let reason = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
-        let raw = v
-            .get("error")
-            .and_then(|e| {
-                e.as_str()
-                    .or_else(|| e.get("message").and_then(Value::as_str))
-            })?;
+        let raw = v.get("error").and_then(|e| {
+            e.as_str()
+                .or_else(|| e.get("message").and_then(Value::as_str))
+        })?;
         let cleaned: String = raw
             .chars()
             .map(|c| {
@@ -321,7 +319,9 @@ fn format_refusal(status: u16, body: &[u8]) -> String {
     }
 }
 
-fn token_post_sync(params: &[(&str, &str)]) -> Result<(String, Option<String>, i64, Option<String>), String> {
+fn token_post_sync(
+    params: &[(&str, &str)],
+) -> Result<(String, Option<String>, i64, Option<String>), String> {
     let body = form_encode(params);
     let hdrs = [("Content-Type", "application/x-www-form-urlencoded")];
     let mut opts = CurlOptions::get(ACCOUNTS_TOKEN_URL);
@@ -585,14 +585,12 @@ impl SpotifyControl {
                 g.token = Some(disk);
                 g.token_is_manual = false;
             }
-            if let Some(ref tok) = g.token {
-                if !cid.is_empty() && tok.client_id != cid {
-                    g.token = None;
-                    g.token_is_manual = false;
-                } else if g.token_is_manual && tok.access != manual {
-                    g.token = None;
-                    g.token_is_manual = false;
-                }
+            if let Some(ref tok) = g.token
+                && ((!cid.is_empty() && tok.client_id != cid)
+                    || (g.token_is_manual && tok.access != manual))
+            {
+                g.token = None;
+                g.token_is_manual = false;
             }
             if g.token.is_none() && !manual.is_empty() {
                 g.token = Some(DiskToken {
@@ -770,7 +768,8 @@ impl SpotifyControl {
                 }
             };
             if p_status != 204 && !(200..300).contains(&p_status) {
-                let mut obj = json!({ "connected": false, "error": format_refusal(p_status, &p_body) });
+                let mut obj =
+                    json!({ "connected": false, "error": format_refusal(p_status, &p_body) });
                 if lib_reconn {
                     obj["libraryReconnect"] = json!(true);
                 }
@@ -783,7 +782,11 @@ impl SpotifyControl {
             };
 
             let q_res = self
-                .api_request("GET", "me/player/queue?additional_types=track,episode", None)
+                .api_request(
+                    "GET",
+                    "me/player/queue?additional_types=track,episode",
+                    None,
+                )
                 .await;
             let q_val = match q_res {
                 Ok((200..=299, b)) => serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null),
@@ -936,9 +939,7 @@ impl SpotifyControl {
             };
             let shown = {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.library
-                    .values()
-                    .any(|e| e.uris.iter().any(|u| u == pid))
+                g.library.values().any(|e| e.uris.iter().any(|u| u == pid))
             };
             if !shown {
                 return json!({
@@ -1056,12 +1057,7 @@ impl SpotifyControl {
     }
 
     /// `POST /api/controls/spotify/action/{action}?id=&playlist=`.
-    pub async fn act(
-        &self,
-        action: &str,
-        id: Option<&str>,
-        playlist: Option<&str>,
-    ) -> DeckResult {
+    pub async fn act(&self, action: &str, id: Option<&str>, playlist: Option<&str>) -> DeckResult {
         let (live, _) = self.cfg.get_cached();
         let needs_buttons = matches!(
             action,
@@ -1092,7 +1088,11 @@ impl SpotifyControl {
                 {
                     return DeckResult::err("The song changed, try again");
                 }
-                let method = if action == "favorite" { "PUT" } else { "DELETE" };
+                let method = if action == "favorite" {
+                    "PUT"
+                } else {
+                    "DELETE"
+                };
                 match self
                     .api_request(
                         method,
@@ -1166,10 +1166,7 @@ impl SpotifyControl {
                 let (in_queue, ctx_uri) = {
                     let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     match g.snapshot.as_ref() {
-                        Some(s) => (
-                            s.queue_uris.iter().any(|u| u == uri),
-                            s.context_uri.clone(),
-                        ),
+                        Some(s) => (s.queue_uris.iter().any(|u| u == uri), s.context_uri.clone()),
                         None => (false, None),
                     }
                 };
@@ -1318,7 +1315,9 @@ mod tests {
         assert!(is_playback_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
         assert!(is_playlist_uri("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"));
         assert!(!is_playback_uri("spotify:user:bad"));
-        assert!(is_safe_spotify_image("https://i.scdn.co/image/ab67616d0000b2731234"));
+        assert!(is_safe_spotify_image(
+            "https://i.scdn.co/image/ab67616d0000b2731234"
+        ));
         assert!(!is_safe_spotify_image("https://evil.example/a.png"));
         assert!(
             format_refusal(403, br#"{"error":{"message":"Premium required"}}"#)

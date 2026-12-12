@@ -494,8 +494,16 @@ impl SteamMonitor {
                 SteamSnapshot {
                     connected: g.published.connected,
                     error: g.published.error.clone(),
-                    total_friends: if inc_friends { g.published.total_friends } else { 0 },
-                    online_count: if inc_friends { g.published.online_count } else { 0 },
+                    total_friends: if inc_friends {
+                        g.published.total_friends
+                    } else {
+                        0
+                    },
+                    online_count: if inc_friends {
+                        g.published.online_count
+                    } else {
+                        0
+                    },
                     updated: None,
                     friends: online,
                     activity: if inc_activity {
@@ -632,7 +640,9 @@ impl SteamMonitor {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.reset(
                 Some(creds),
-                Some("Add your SteamID64 and Web API key in Settings › General › Steam".to_string()),
+                Some(
+                    "Add your SteamID64 and Web API key in Settings › General › Steam".to_string(),
+                ),
             );
             return;
         };
@@ -640,7 +650,10 @@ impl SteamMonitor {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.reset(
                 Some(creds),
-                Some("Save the Steam profile URL in Settings to resolve it to a SteamID64".to_string()),
+                Some(
+                    "Save the Steam profile URL in Settings to resolve it to a SteamID64"
+                        .to_string(),
+                ),
             );
             return;
         }
@@ -735,10 +748,8 @@ impl SteamMonitor {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        let state = p
-                            .get("personastate")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(-1) as i32;
+                        let state =
+                            p.get("personastate").and_then(Value::as_i64).unwrap_or(-1) as i32;
                         let game = p
                             .get("gameextrainfo")
                             .and_then(Value::as_str)
@@ -849,7 +860,11 @@ impl SteamMonitor {
                     let ob = b.state > 0;
                     ob.cmp(&oa)
                         .then_with(|| b.game.is_some().cmp(&a.game.is_some()))
-                        .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                        .then_with(|| {
+                            a.name
+                                .to_ascii_lowercase()
+                                .cmp(&b.name.to_ascii_lowercase())
+                        })
                 });
                 let total_friends = friends.len();
                 let online_count = friends.iter().filter(|f| f.state > 0).count();
@@ -1062,7 +1077,11 @@ pub fn is_app_id(s: &str) -> bool {
     (1..=10).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-pub fn decode_state_flags(flags: u64, downloaded: u64, to_download: u64) -> (&'static str, Option<f64>) {
+pub fn decode_state_flags(
+    flags: u64,
+    downloaded: u64,
+    to_download: u64,
+) -> (&'static str, Option<f64>) {
     let progress = if to_download > 0 {
         let p = ((downloaded as f64) / (to_download as f64)).clamp(0.0, 1.0);
         Some((p * 1000.0).round() / 1000.0)
@@ -1141,7 +1160,11 @@ fn read_bounded_text(p: &Path, max_bytes: u64) -> Option<String> {
 fn safe_cover_under(cache_root: &Path, candidate: &Path) -> Option<PathBuf> {
     let canon_root = fs::canonicalize(cache_root).ok()?;
     let meta = fs::symlink_metadata(candidate).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 || meta.len() > MAX_COVER_BYTES {
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_COVER_BYTES
+    {
         return None;
     }
     // Verify no symlink along path from candidate up to cache_root
@@ -1221,7 +1244,9 @@ fn find_cover_in_dir(cache_root: &Path, app_id: &str) -> Option<PathBuf> {
 
 fn read_running_app_id(root: &Path) -> Option<String> {
     let candidates = [
-        pb_config::paths::home_dir().join(".steam").join("registry.vdf"),
+        pb_config::paths::home_dir()
+            .join(".steam")
+            .join("registry.vdf"),
         root.join("registry.vdf"),
     ];
     for p in candidates {
@@ -1298,7 +1323,11 @@ fn read_localconfig_last_played(root: &Path) -> HashMap<String, i64> {
 fn scan_steam_library_sync(root: &Path) -> Vec<SteamGame> {
     let mut folders = vec![root.to_path_buf()];
     let mut seen_folders: HashSet<String> = HashSet::new();
-    seen_folders.insert(root.to_string_lossy().trim_end_matches('/').to_ascii_lowercase());
+    seen_folders.insert(
+        root.to_string_lossy()
+            .trim_end_matches('/')
+            .to_ascii_lowercase(),
+    );
 
     for vdf_path in [
         root.join("steamapps").join("libraryfolders.vdf"),
@@ -1422,9 +1451,11 @@ fn scan_steam_library_sync(root: &Path) -> Vec<SteamGame> {
 
     let mut list: Vec<SteamGame> = by_id.into_values().collect();
     list.sort_by(|a, b| {
-        b.last_played
-            .cmp(&a.last_played)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        b.last_played.cmp(&a.last_played).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     list
 }
@@ -1443,9 +1474,10 @@ fn find_steam_library_widget(
     let selected: Option<HashSet<&str>> = device_id
         .filter(|d| !d.is_empty())
         .and_then(|dev| {
-            cfg.get("phones")?.as_array()?.iter().find(|p| {
-                p.get("id").and_then(Value::as_str) == Some(dev)
-            })
+            cfg.get("phones")?
+                .as_array()?
+                .iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(dev))
         })
         .and_then(|p| p.get("pages").and_then(Value::as_array))
         .map(|arr| arr.iter().filter_map(Value::as_str).collect::<HashSet<_>>())
@@ -1609,7 +1641,7 @@ impl SteamLibrary {
     /// `GET /api/steam/games` (local-only, Settings favorites picker).
     pub async fn games_picker_json(&self) -> Value {
         let (_, mut games) = self.scan_if_needed(false).await;
-        games.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        games.sort_by_key(|a| a.name.to_ascii_lowercase());
         let rows: Vec<Value> = games
             .into_iter()
             .map(|g| json!({ "id": g.id, "name": g.name }))
@@ -1794,7 +1826,13 @@ mod tests {
         assert!(parse_vdf(r#""AppState" { "appid" "730""#).is_none());
 
         assert_eq!(decode_state_flags(4, 0, 0), ("ready", None));
-        assert_eq!(decode_state_flags(1 << 10, 500, 1000), ("updating", Some(0.5)));
-        assert_eq!(decode_state_flags(1 << 9, 250, 1000), ("paused", Some(0.25)));
+        assert_eq!(
+            decode_state_flags(1 << 10, 500, 1000),
+            ("updating", Some(0.5))
+        );
+        assert_eq!(
+            decode_state_flags(1 << 9, 250, 1000),
+            ("paused", Some(0.25))
+        );
     }
 }

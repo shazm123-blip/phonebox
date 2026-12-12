@@ -238,9 +238,7 @@ impl PhotoFrame {
                 g.by_id.clear();
                 g.failed_scales.clear();
             }
-            let stale = g
-                .scanned_at
-                .is_none_or(|t| t.elapsed() >= SCAN_EVERY);
+            let stale = g.scanned_at.is_none_or(|t| t.elapsed() >= SCAN_EVERY);
             if stale && !g.scanning {
                 g.scanning = true;
                 trigger_scan = Some((g.generation, spec.clone(), key.clone()));
@@ -248,7 +246,11 @@ impl PhotoFrame {
             let first_scanning = g.scanning && g.scanned_at.is_none() && g.entries.is_empty();
             PhotosListResponse {
                 ids: g.entries.iter().map(|e| e.id().to_string()).collect(),
-                error: if first_scanning { None } else { g.error.clone() },
+                error: if first_scanning {
+                    None
+                } else {
+                    g.error.clone()
+                },
                 scanning: first_scanning,
             }
         };
@@ -309,7 +311,12 @@ impl PhotoFrame {
     }
 
     /// `GET /api/photos/{id}/name?widget=...` (`Program.cs:857`).
-    pub fn photo_name(&self, id: &str, device_id: Option<&str>, widget: Option<&str>) -> Option<String> {
+    pub fn photo_name(
+        &self,
+        id: &str,
+        device_id: Option<&str>,
+        widget: Option<&str>,
+    ) -> Option<String> {
         let (live, _) = self.cfg.get_cached();
         let opts = find_panel_widget_options(&live, device_id, widget, "photos")?;
         if opts.get("filename").and_then(Value::as_bool) != Some(true) {
@@ -370,13 +377,14 @@ impl PhotoFrame {
     fn run_scan_blocking(&self, spec: &SourceSpec, generation: u64, key: &str) {
         let result: Result<Vec<PhotoEntry>, (String, bool)> = match spec {
             SourceSpec::Unconfigured => Ok(Vec::new()),
-            SourceSpec::Folder { folder, subfolders } => {
-                self.scan_folder(folder, *subfolders)
-                    .map_err(|e| (e, false))
-            }
-            SourceSpec::Immich { url, key: api_key, album } => {
-                self.scan_immich(url, api_key, album)
-            }
+            SourceSpec::Folder { folder, subfolders } => self
+                .scan_folder(folder, *subfolders)
+                .map_err(|e| (e, false)),
+            SourceSpec::Immich {
+                url,
+                key: api_key,
+                album,
+            } => self.scan_immich(url, api_key, album),
         };
 
         let mut keep_cache_files: Option<HashSet<String>> = None;
@@ -611,8 +619,8 @@ impl PhotoFrame {
         expected_len: u64,
     ) -> Result<PhotoPayload, String> {
         verify_no_symlink_ancestors(root, path)?;
-        let meta =
-            fs::symlink_metadata(path).map_err(|_| "That photo is no longer available".to_string())?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|_| "That photo is no longer available".to_string())?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("That photo is no longer available".to_string());
         }
@@ -790,29 +798,47 @@ fn is_photos_shown(cfg: &serde_json::Map<String, Value>) -> bool {
 /// Exact port of `PhotoFrame.RefuseRoot` on macOS.
 pub fn validate_photo_root(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.starts_with("//") || trimmed.starts_with("\\\\") {
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\\\")
+    {
         return Err("Choose a valid local folder for photos".to_string());
     }
     let p = PathBuf::from(trimmed);
     if !p.is_absolute() {
         return Err("Choose a full path to a folder".to_string());
     }
-    let canon = fs::canonicalize(&p).map_err(|_| "That photo folder could not be found".to_string())?;
+    let canon =
+        fs::canonicalize(&p).map_err(|_| "That photo folder could not be found".to_string())?;
     if !canon.is_dir() {
         return Err("That photo folder could not be found".to_string());
     }
-    let home = fs::canonicalize(pb_config::paths::home_dir()).unwrap_or_else(|_| pb_config::paths::home_dir());
+    let home = fs::canonicalize(pb_config::paths::home_dir())
+        .unwrap_or_else(|_| pb_config::paths::home_dir());
     let home_parent = home.parent().map(Path::to_path_buf);
-    let cfg_dir = fs::canonicalize(pb_config::paths::config_dir()).unwrap_or_else(|_| pb_config::paths::config_dir());
+    let cfg_dir = fs::canonicalize(pb_config::paths::config_dir())
+        .unwrap_or_else(|_| pb_config::paths::config_dir());
 
     if canon == Path::new("/")
         || canon == home
         || home_parent.as_deref() == Some(canon.as_path())
         || canon.starts_with(&cfg_dir)
     {
-        return Err("Choose a subfolder for photos rather than a home or system folder".to_string());
+        return Err(
+            "Choose a subfolder for photos rather than a home or system folder".to_string(),
+        );
     }
-    for blocked in ["/etc", "/proc", "/sys", "/dev", "/System", "/Library", "/usr", "/private/etc"] {
+    for blocked in [
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/System",
+        "/Library",
+        "/usr",
+        "/private/etc",
+    ] {
         let bp = Path::new(blocked);
         if canon == bp || canon.starts_with(bp) {
             return Err("Choose a subfolder for photos rather than a system folder".to_string());
@@ -869,10 +895,8 @@ fn prune_orphan_cache(dir: &Path, keep: &HashSet<String>) {
 }
 
 fn scale_via_macos_sips(path: &Path) -> Result<Vec<u8>, ()> {
-    let out_path = std::env::temp_dir().join(format!(
-        "phonebox-photo-{}.jpg",
-        pb_config::new_token()
-    ));
+    let out_path =
+        std::env::temp_dir().join(format!("phonebox-photo-{}.jpg", pb_config::new_token()));
     let src_s = path.to_string_lossy().into_owned();
     let out_s = out_path.to_string_lossy().into_owned();
     let res = pb_ai::http_client::run_command_bounded(
@@ -1071,10 +1095,7 @@ fn classify_immich_error(status: u16, body: &[u8]) -> (String, bool) {
                     .take(40)
                     .collect();
                 if !perm.is_empty() {
-                    return (
-                        format!("Immich key needs the {perm} permission"),
-                        false,
-                    );
+                    return (format!("Immich key needs the {perm} permission"), false);
                 }
             }
             ("Immich rejected the API key".to_string(), false)
@@ -1125,14 +1146,18 @@ fn fetch_immich_albums(server: &str, api_key: &str) -> Result<Vec<ImmichAlbum>, 
         let count = obj.get("assetCount").and_then(Value::as_i64).unwrap_or(0);
         albums.push(ImmichAlbum {
             id: id.to_string(),
-            name: if name.is_empty() { id.to_string() } else { name },
+            name: if name.is_empty() {
+                id.to_string()
+            } else {
+                name
+            },
             count,
         });
         if albums.len() >= 500 {
             break;
         }
     }
-    albums.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    albums.sort_by_key(|a| a.name.to_lowercase());
     Ok(albums)
 }
 
@@ -1194,7 +1219,10 @@ mod tests {
         png[12..16].copy_from_slice(b"IHDR");
         png[16..20].copy_from_slice(&1280u32.to_be_bytes());
         png[20..24].copy_from_slice(&720u32.to_be_bytes());
-        assert_eq!(sniff_image_and_dims(&png), Some(("image/png", Some((1280, 720)))));
+        assert_eq!(
+            sniff_image_and_dims(&png),
+            Some(("image/png", Some((1280, 720))))
+        );
 
         assert_eq!(
             parse_immich_server("https://immich.local:2283/"),

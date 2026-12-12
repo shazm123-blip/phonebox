@@ -120,8 +120,11 @@ pub fn read_llamaswap_config(cfg: &serde_json::Map<String, Value>) -> (String, u
     let refresh = obj
         .get("refreshSeconds")
         .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+            v.as_i64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.round() as i64)
+            })
         })
         .unwrap_or(60)
         .clamp(10, 3600) as u64;
@@ -193,10 +196,7 @@ struct ActivitySummary {
     last_request_at: Option<String>,
 }
 
-fn parse_activity_pages<F>(
-    local_midnight_ms: i64,
-    mut fetch_page: F,
-) -> ActivitySummary
+fn parse_activity_pages<F>(local_midnight_ms: i64, mut fetch_page: F) -> ActivitySummary
 where
     F: FnMut(usize, bool) -> Option<Value>,
 {
@@ -251,10 +251,10 @@ where
             if let Some(id) = ro.get("id").and_then(Value::as_i64) {
                 if page_no == 1 && newest_id.is_none() {
                     newest_id = Some(id);
-                } else if page_no > 1 {
-                    if newest_id.is_some_and(|n| id > n) || seen_ids.contains(&id) {
-                        continue;
-                    }
+                } else if page_no > 1
+                    && (newest_id.is_some_and(|n| id > n) || seen_ids.contains(&id))
+                {
+                    continue;
                 }
                 seen_ids.insert(id);
             }
@@ -354,7 +354,10 @@ fn extract_id_string(v: &Value) -> Option<String> {
     }
 }
 
-fn parse_inflight_entry(obj: &serde_json::Map<String, Value>, now: Instant) -> Option<InflightEntry> {
+fn parse_inflight_entry(
+    obj: &serde_json::Map<String, Value>,
+    now: Instant,
+) -> Option<InflightEntry> {
     let id = extract_id_string(obj.get("id")?)?;
     let model = obj
         .get("model")
@@ -522,7 +525,9 @@ impl LlamaSwapMonitor {
             g.inflight.clear();
             return;
         }
-        let gen_before = self.addr_generation.load(std::sync::atomic::Ordering::Relaxed);
+        let gen_before = self
+            .addr_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
         let u_clone = url.clone();
         let res = tokio::time::timeout(
             REST_CALL_TIMEOUT,
@@ -530,7 +535,9 @@ impl LlamaSwapMonitor {
         )
         .await;
 
-        let gen_after = self.addr_generation.load(std::sync::atomic::Ordering::Relaxed);
+        let gen_after = self
+            .addr_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
         if gen_after != gen_before {
             return;
         }
@@ -683,7 +690,9 @@ impl LlamaSwapMonitor {
             return false;
         };
         let is_tls = parsed.scheme() == "https";
-        let port = parsed.port_or_known_default().unwrap_or(if is_tls { 443 } else { 80 });
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if is_tls { 443 } else { 80 });
         let req_path = match parsed.query() {
             Some(q) => format!("{}?{q}", parsed.path()),
             None => parsed.path().to_string(),
@@ -696,9 +705,11 @@ impl LlamaSwapMonitor {
             "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: {PHONEBOX_UA}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
         );
 
-        let Ok(Ok(tcp)) =
-            tokio::time::timeout(SSE_HEADER_TIMEOUT, TcpStream::connect((host.as_str(), port)))
-                .await
+        let Ok(Ok(tcp)) = tokio::time::timeout(
+            SSE_HEADER_TIMEOUT,
+            TcpStream::connect((host.as_str(), port)),
+        )
+        .await
         else {
             return false;
         };
@@ -803,7 +814,10 @@ impl LlamaSwapMonitor {
 
         loop {
             if *sd.borrow()
-                || self.addr_generation.load(std::sync::atomic::Ordering::SeqCst) != expected_gen
+                || self
+                    .addr_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != expected_gen
             {
                 return true;
             }
@@ -891,10 +905,7 @@ async fn read_chunked_sse_line<R: tokio::io::AsyncBufRead + Unpin>(
 fn poll_llamaswap_sync(base_url: &str) -> Option<LlamaSnapshot> {
     let ver_url = resolve_rel(base_url, "api/version")?;
     let ver_json = fetch_json(&ver_url)?;
-    let version = ver_json
-        .get("version")
-        .and_then(Value::as_str)?
-        .to_string();
+    let version = ver_json.get("version").and_then(Value::as_str)?.to_string();
 
     let loaded_models = resolve_rel(base_url, "v1/models")
         .and_then(|u| fetch_json(&u))
@@ -954,7 +965,10 @@ mod tests {
 
     #[test]
     fn normalizes_llamaswap_urls_and_handles_sse_ops() {
-        assert_eq!(normalize_llamaswap_url("127.0.0.1:8080"), "http://127.0.0.1:8080");
+        assert_eq!(
+            normalize_llamaswap_url("127.0.0.1:8080"),
+            "http://127.0.0.1:8080"
+        );
         assert_eq!(
             normalize_llamaswap_url("HTTPS://llm.local:8443/sub/path///?a=1#h"),
             "https://llm.local:8443/sub/path/"

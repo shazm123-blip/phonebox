@@ -204,7 +204,11 @@ impl AppCatalog {
         if needs_scan {
             self.rescan()
         } else {
-            self.cache.lock().unwrap_or_else(|e| e.into_inner()).apps.clone()
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apps
+                .clone()
         }
     }
 
@@ -276,7 +280,8 @@ impl AppCatalog {
             generated
         };
         let mut g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        g.icons.insert(id.to_string(), (png.clone(), Instant::now()));
+        g.icons
+            .insert(id.to_string(), (png.clone(), Instant::now()));
         png
     }
 }

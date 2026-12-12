@@ -118,7 +118,10 @@ fn now_epoch_ms() -> i64 {
 }
 
 fn is_local_or_private_host(host: &str) -> bool {
-    let bare = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if bare.is_empty() {
         return false;
     }
@@ -155,7 +158,11 @@ pub fn clean_host(raw: Option<&str>) -> Option<String> {
         return None;
     }
     let host = u.host_str().filter(|h| !h.is_empty())?;
-    if !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some() {
+    if !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
         return None;
     }
     if scheme == "http" && !is_local_or_private_host(host) {
@@ -173,7 +180,10 @@ pub fn same_host(a: Option<&str>, b: Option<&str>) -> bool {
         return false;
     };
     ua.scheme().eq_ignore_ascii_case(ub.scheme())
-        && ua.host_str().unwrap_or("").eq_ignore_ascii_case(ub.host_str().unwrap_or(""))
+        && ua
+            .host_str()
+            .unwrap_or("")
+            .eq_ignore_ascii_case(ub.host_str().unwrap_or(""))
         && ua.port_or_known_default() == ub.port_or_known_default()
         && ua.path().trim_end_matches('/') == ub.path().trim_end_matches('/')
 }
@@ -308,7 +318,10 @@ impl GiteaErr {
 fn gitea_get(host: &str, token: &str, path: &str) -> Result<(Value, i64), GiteaErr> {
     let url = format!("{host}{path}");
     let auth = format!("token {token}");
-    let headers = [("Authorization", auth.as_str()), ("Accept", "application/json")];
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Accept", "application/json"),
+    ];
     let mut opts = CurlOptions::get(&url);
     opts.headers = &headers;
     opts.user_agent = PHONEBOX_UA;
@@ -346,7 +359,11 @@ fn parse_prs(val: &Value) -> Vec<GiteaPr> {
         return out;
     };
     for item in arr {
-        let Some(number) = item.get("number").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()) else {
+        let Some(number) = item
+            .get("number")
+            .and_then(Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+        else {
             continue;
         };
         let Some(repo) = item
@@ -466,7 +483,11 @@ impl GiteaMonitor {
         let (live, _) = self.cfg.get_cached();
         let (enabled, h, t, _) = read_gitea_cfg(&live);
         let (wanted, _) = gitea_widget_flags(&live);
-        let acc = format!("{}:{}", h.as_deref().unwrap_or(""), t.as_deref().unwrap_or(""));
+        let acc = format!(
+            "{}:{}",
+            h.as_deref().unwrap_or(""),
+            t.as_deref().unwrap_or("")
+        );
         enabled && wanted && acc == account
     }
 
@@ -518,7 +539,10 @@ impl GiteaMonitor {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.reset(
                 Some(account),
-                Some("The Gitea address or access token does not look right. See docs/GITEA.md.".to_string()),
+                Some(
+                    "The Gitea address or access token does not look right. See docs/GITEA.md."
+                        .to_string(),
+                ),
             );
             return;
         };
@@ -526,7 +550,10 @@ impl GiteaMonitor {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.reset(
                 Some(account),
-                Some("The Gitea address or access token does not look right. See docs/GITEA.md.".to_string()),
+                Some(
+                    "The Gitea address or access token does not look right. See docs/GITEA.md."
+                        .to_string(),
+                ),
             );
             return;
         }
@@ -550,9 +577,10 @@ impl GiteaMonitor {
         }
 
         let me = Arc::clone(self);
-        let _ =
-            tokio::task::spawn_blocking(move || me.poll_sync(&host, &token, &account, notes_wanted))
-                .await;
+        let _ = tokio::task::spawn_blocking(move || {
+            me.poll_sync(&host, &token, &account, notes_wanted)
+        })
+        .await;
     }
 
     fn poll_sync(&self, host: &str, token: &str, account: &str, notes_wanted: bool) {
@@ -669,12 +697,7 @@ impl GiteaMonitor {
         let mut ci_map: HashMap<(String, i32), Option<String>> = HashMap::new();
         for pr in my_prs.iter().take(MAX_CI) {
             ensure()?;
-            let parts: Vec<String> = pr
-                .repo
-                .split('/')
-                .take(2)
-                .map(percent_encode_seg)
-                .collect();
+            let parts: Vec<String> = pr.repo.split('/').take(2).map(percent_encode_seg).collect();
             if parts.len() < 2 {
                 continue;
             }

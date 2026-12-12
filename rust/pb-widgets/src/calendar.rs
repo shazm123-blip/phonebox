@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Weekday};
 use jiff::tz::{Disambiguation, TimeZone};
-use jiff::Timestamp;
 use pb_ai::time_util::now_epoch_ms;
 use pb_config::ConfigStore;
 use serde::Serialize;
@@ -295,8 +295,7 @@ fn matches_names(ev: &CalendarEvent, names: Option<&[String]>) -> bool {
     if list.is_empty() {
         return true;
     }
-    list.iter()
-        .any(|n| n.eq_ignore_ascii_case(&ev.calendar))
+    list.iter().any(|n| n.eq_ignore_ascii_case(&ev.calendar))
 }
 
 fn rewrite_webcal(url: &str) -> String {
@@ -597,7 +596,11 @@ fn parse_ics_datetime(
         let d: i8 = s[6..8].parse().ok()?;
         let date = Date::new(y, m, d).ok()?;
         let dt = date.at(0, 0, 0, 0);
-        let ms = dt.to_zoned(TimeZone::UTC).ok()?.timestamp().as_millisecond();
+        let ms = dt
+            .to_zoned(TimeZone::UTC)
+            .ok()?
+            .timestamp()
+            .as_millisecond();
         return Some((ms, true, dt, TimeZone::UTC));
     }
     if s.len() < 15 || s.as_bytes()[8] != b'T' {
@@ -918,7 +921,8 @@ fn add_days(date: Date, days: i64) -> Option<Date> {
 }
 
 fn start_of_week(date: Date, wkst: Weekday) -> Date {
-    let diff = (date.weekday().to_monday_zero_offset() - wkst.to_monday_zero_offset()).rem_euclid(7);
+    let diff =
+        (date.weekday().to_monday_zero_offset() - wkst.to_monday_zero_offset()).rem_euclid(7);
     add_days(date, -(diff as i64)).unwrap_or(date)
 }
 
@@ -1142,7 +1146,10 @@ END:VCALENDAR\r
         let to = from + 10 * 86_400_000;
         let evs = parse_ics(ics, "Work", "#60a5fa", "abc", from, to);
         assert_eq!(evs.len(), 4); // Dec 12, Dec 14 override, Dec 15 standup, Dec 15 all-day
-        assert!(evs.iter().any(|e| e.title == "Daily Standup" && e.location.as_deref() == Some("Room, A")));
+        assert!(
+            evs.iter()
+                .any(|e| e.title == "Daily Standup" && e.location.as_deref() == Some("Room, A"))
+        );
         assert!(evs.iter().any(|e| e.title == "Standup Moved"));
         assert!(evs.iter().any(|e| e.title == "Holiday" && e.all_day));
     }

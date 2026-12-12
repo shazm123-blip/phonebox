@@ -24,7 +24,11 @@ const MISS_TTL: Duration = Duration::from_secs(30 * 60);
 const FIRST_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-const LRCLIB_UA: &str = concat!("PhoneBox/", "0.11.0", " (+https://github.com/ersinkoc/phonebox)");
+const LRCLIB_UA: &str = concat!(
+    "PhoneBox/",
+    "0.11.0",
+    " (+https://github.com/ersinkoc/phonebox)"
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,11 +94,7 @@ pub fn clean_query(title: &str, artist: Option<&str>) -> (String, String) {
             let left_lc = left.to_ascii_lowercase();
             let a_lc = a.to_ascii_lowercase();
             let no_spaces_eq = remove_ws(&left_lc) == remove_ws(&a_lc);
-            if a.is_empty()
-                || left_lc.contains(&a_lc)
-                || a_lc.contains(&left_lc)
-                || no_spaces_eq
-            {
+            if a.is_empty() || left_lc.contains(&a_lc) || a_lc.contains(&left_lc) || no_spaces_eq {
                 a = left.to_string();
                 t = right.to_string();
             }
@@ -243,7 +243,12 @@ pub fn from_entry(e: &Value) -> Option<LyricsResult> {
     })
 }
 
-pub fn best_result(results: &Value, seconds: i32, title: &str, artist: &str) -> Option<LyricsResult> {
+pub fn best_result(
+    results: &Value,
+    seconds: i32,
+    title: &str,
+    artist: &str,
+) -> Option<LyricsResult> {
     let arr = results.as_array()?;
     fn field<'a>(e: &'a Value, k: &str) -> &'a str {
         e.get(k).and_then(Value::as_str).unwrap_or("").trim()
@@ -262,9 +267,11 @@ pub fn best_result(results: &Value, seconds: i32, title: &str, artist: &str) -> 
         if seconds > 0 && off > 5.0 {
             continue;
         }
-        let same = i32::from(!title.is_empty() && field(e, "trackName").eq_ignore_ascii_case(title))
-            * 2
-            + i32::from(!artist.is_empty() && field(e, "artistName").eq_ignore_ascii_case(artist));
+        let same =
+            i32::from(!title.is_empty() && field(e, "trackName").eq_ignore_ascii_case(title)) * 2
+                + i32::from(
+                    !artist.is_empty() && field(e, "artistName").eq_ignore_ascii_case(artist),
+                );
         let has_synced = res.synced.is_some();
         let rank_off = if seconds > 0 { off } else { 0.0 };
         scored.push((same, has_synced, rank_off, res));
@@ -435,7 +442,14 @@ impl LyricsService {
                 let alb_bg = album.clone();
                 let comb_bg = combined.clone();
                 tokio::task::spawn_blocking(move || {
-                    let res = me.perform_lookup(&k_bg, &t_bg, &a_bg, &alb_bg, seconds, comb_bg.as_deref());
+                    let res = me.perform_lookup(
+                        &k_bg,
+                        &t_bg,
+                        &a_bg,
+                        &alb_bg,
+                        seconds,
+                        comb_bg.as_deref(),
+                    );
                     let mut g = me.gate.lock().unwrap_or_else(|e| e.into_inner());
                     g.pending.remove(&k_bg);
                     drop(g);
@@ -620,7 +634,10 @@ mod tests {
             Some(("Glocky".to_string(), "Northside Melodies".to_string()))
         );
         assert_eq!(
-            clean_query("Daft Punk - Get Lucky (Official Video)", Some("DaftPunkVEVO")),
+            clean_query(
+                "Daft Punk - Get Lucky (Official Video)",
+                Some("DaftPunkVEVO")
+            ),
             ("Get Lucky".to_string(), "Daft Punk".to_string())
         );
         assert_eq!(
@@ -629,7 +646,10 @@ mod tests {
         );
 
         let qs = queries("Song (Live)", "Alice / Bob");
-        assert_eq!(qs[0], ("Song (Live)".to_string(), "Alice / Bob".to_string()));
+        assert_eq!(
+            qs[0],
+            ("Song (Live)".to_string(), "Alice / Bob".to_string())
+        );
         assert!(qs.contains(&("Song".to_string(), "Alice".to_string())));
         assert_eq!(qs.last(), Some(&("Song".to_string(), String::new())));
 

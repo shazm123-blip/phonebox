@@ -4,6 +4,8 @@
 //! reads Claude Code `~/.claude/sessions/*.json` + optional Cursor/Pi/Gentle Shell sessions,
 //! and refreshes lazily on demand (2 s TTL) so idle CPU & wakeups stay at 0.
 
+mod hermes;
+mod work;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -27,7 +29,7 @@ const MAX_TITLE_CHARS: usize = 200;
 const TITLE_TAIL_BYTES: u64 = 512 * 1024;
 const TRANSCRIPT_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSession {
     pub id: String,
@@ -107,7 +109,11 @@ struct TitleCacheEntry {
 
 /// Exact port of `SessionMonitor.ForEachLine`: reads in bounded chunks (64 KiB -> max `max_line` bytes),
 /// skipping oversized lines unread, and returns total bytes consumed by complete `\n`-terminated lines.
-pub fn for_each_line<R: Read, F: FnMut(&[u8])>(reader: &mut R, max_line: usize, mut on_line: F) -> u64 {
+pub fn for_each_line<R: Read, F: FnMut(&[u8])>(
+    reader: &mut R,
+    max_line: usize,
+    mut on_line: F,
+) -> u64 {
     let most = max_line + 1;
     let mut buf = vec![0u8; most.min(64 * 1024)];
     let mut len = 0usize;
@@ -312,7 +318,10 @@ fn read_codex_details(path: &Path, prev: Option<&CodexDetails>, start_offset: u6
                 d.context_window =
                     i64_prop(token_info, "model_context_window").or(d.context_window);
             }
-            if matches!(ev_type, Some("task_started" | "task_complete" | "turn_aborted")) {
+            if matches!(
+                ev_type,
+                Some("task_started" | "task_complete" | "turn_aborted")
+            ) {
                 let ev = ev_type.unwrap_or("");
                 let turn = str_prop(payload, "turn_id").map(str::to_string);
                 if ev == "task_started" {
@@ -321,11 +330,10 @@ fn read_codex_details(path: &Path, prev: Option<&CodexDetails>, start_offset: u6
                     d.turn_started_at = ts;
                     return;
                 }
-                let failed = ev == "task_complete"
-                    && payload.get("error").is_some_and(|e| !e.is_null());
-                let current_turn = turn.is_none()
-                    || d.active_turn.is_none()
-                    || turn == d.active_turn;
+                let failed =
+                    ev == "task_complete" && payload.get("error").is_some_and(|e| !e.is_null());
+                let current_turn =
+                    turn.is_none() || d.active_turn.is_none() || turn == d.active_turn;
                 if ev == "task_complete"
                     && !failed
                     && let Some(at) = ts
@@ -436,6 +444,7 @@ pub struct SessionMonitor {
     codex_root: PathBuf,
     home_dir: PathBuf,
     cache: Mutex<MonitorCache>,
+    extra: Mutex<work::Cache>,
     github: Mutex<Option<Arc<crate::github::GitHubMonitor>>>,
     ai_activity: Mutex<Option<Arc<crate::ai_activity::AiActivityTracker>>>,
 }
@@ -454,6 +463,7 @@ impl SessionMonitor {
             config,
             codex_root,
             home_dir,
+            extra: Mutex::default(),
             cache: Mutex::new(MonitorCache {
                 sessions: Vec::new(),
                 last_refresh: None,
@@ -484,7 +494,7 @@ impl SessionMonitor {
     }
 
     pub fn snapshot(&self) -> Vec<AgentSession> {
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
         let share_claude_titles = live
             .get("claude")
             .and_then(|c| c.get("shareSessionTitles"))
@@ -508,9 +518,8 @@ impl SessionMonitor {
         let mut g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let agy_setting_changed =
             g.last_agy_enabled != watch_antigravity || g.last_agy_titles != share_agy_titles;
-        let stale = agy_setting_changed
-            || g.last_refresh
-                .is_none_or(|t| t.elapsed() >= REFRESH_TTL);
+        let stale =
+            agy_setting_changed || g.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH_TTL);
         if stale {
             let mut list = Vec::new();
             self.read_claude_into(&mut g.claude_titles, share_claude_titles, &mut list);
@@ -738,8 +747,7 @@ impl SessionMonitor {
             let need_meta = match g.codex_meta.get(&path) {
                 None => true,
                 Some(m) => {
-                    (m.len != len || m.mtime_ms != mtime_ms)
-                        && (m.auto_review || len <= m.len)
+                    (m.len != len || m.mtime_ms != mtime_ms) && (m.auto_review || len <= m.len)
                 }
             };
             let (cwd, auto_review) = if need_meta {
@@ -940,7 +948,7 @@ impl SessionMonitor {
         }
     }
 
-    /// Exact port of `WorkFeed.Build` (`SessionMonitor.cs:1586-1613`).
+    /// Builds the polling and streaming work frame (`SessionMonitor.cs:1586-1613`).
     pub fn build_work_feed(&self, workbuddy_hook_installed: bool) -> Value {
         let mut rows = self.snapshot();
         if let Ok(g) = self.ai_activity.lock()
@@ -948,7 +956,13 @@ impl SessionMonitor {
         {
             tracker.annotate(&mut rows, now_epoch_ms());
         }
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
+        let extra = self
+            .extra
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.home_dir, &live);
+        rows.extend(extra.rows);
         let wb = live.get("workBuddy").and_then(Value::as_object);
         let wb_approvals = wb
             .and_then(|m| m.get("phoneApprovals"))
@@ -976,22 +990,22 @@ impl SessionMonitor {
         json!({
             "sessions": rows,
             "github": github_val,
-            "hermes": Value::Null,
+            "hermes": extra.office,
             "workbuddy": {
                 "installed": workbuddy_hook_installed,
                 "approvals": wb_approvals,
                 "sessions": wb_sessions,
                 "progressDetail": wb_detail,
-                "usage": Value::Null,
+                "usage": extra.usage,
             },
-            "progress": {},
-            "changes": {},
+            "progress": extra.progress,
+            "changes": extra.changes,
         })
     }
 
     /// Exact port of `ClaudeTranscript.ForPhone` (`ClaudeTranscript.cs:81-89`).
     pub fn conversation_for_phone(&self, id: &str) -> Value {
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
         let enabled = live
             .get("claude")
             .and_then(|c| c.get("shareConversation"))
@@ -1055,7 +1069,9 @@ fn read_conversation_messages(path: &Path) -> Vec<Value> {
             Some("assistant") => "assistant",
             _ => continue,
         };
-        let at = str_prop(&v, "timestamp").and_then(parse_iso_ms).unwrap_or(0);
+        let at = str_prop(&v, "timestamp")
+            .and_then(parse_iso_ms)
+            .unwrap_or(0);
         let content = v.get("message").and_then(|m| m.get("content"));
         let msg_text = match content {
             Some(Value::String(s)) => s.trim().to_string(),

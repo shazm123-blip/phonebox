@@ -31,7 +31,11 @@ pub struct OctoPrintTestResult {
     pub state: Option<String>,
 }
 
-fn map_octoprint_status(raw_state: Option<&str>, has_file: bool, completion: Option<f64>) -> String {
+fn map_octoprint_status(
+    raw_state: Option<&str>,
+    has_file: bool,
+    completion: Option<f64>,
+) -> String {
     let Some(s) = raw_state.map(str::trim).filter(|s| !s.is_empty()) else {
         return "offline".to_string();
     };
@@ -69,7 +73,9 @@ pub fn parse_octoprint_report(
     let jo = job_doc.as_object().ok_or("notOctoPrint")?;
     let job_obj = jo.get("job").and_then(Value::as_object);
     let prog = jo.get("progress").and_then(Value::as_object);
-    let file_obj = job_obj.and_then(|j| j.get("file")).and_then(Value::as_object);
+    let file_obj = job_obj
+        .and_then(|j| j.get("file"))
+        .and_then(Value::as_object);
 
     let raw_file = file_obj
         .and_then(|f| f.get("display").and_then(Value::as_str))
@@ -441,8 +447,12 @@ async fn run_octoprint_worker(
             let job_doc =
                 local_http_get_json(&host, port, key.as_deref(), "/api/job", "notOctoPrint")?;
             let seen = now_epoch_ms();
-            let (p_status, p_body) =
-                local_http_get_raw(&host, port, key.as_deref(), "/api/printer?exclude=sd,history")?;
+            let (p_status, p_body) = local_http_get_raw(
+                &host,
+                port,
+                key.as_deref(),
+                "/api/printer?exclude=sd,history",
+            )?;
             let printer_doc = match p_status {
                 200..=299 => {
                     let v: Value = serde_json::from_slice(&p_body).map_err(|_| "notOctoPrint")?;

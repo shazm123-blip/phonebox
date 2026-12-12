@@ -238,9 +238,9 @@ fn find_widget_mut<'a>(
     widget_id: &str,
 ) -> Option<&'a mut Map<String, Value>> {
     let pages = cfg.get_mut("pages")?.as_array_mut()?;
-    let page = pages.iter_mut().find(|p| {
-        p.get("id").and_then(Value::as_str) == Some(page_id)
-    })?;
+    let page = pages
+        .iter_mut()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(page_id))?;
     let widgets = page.get_mut("widgets")?.as_array_mut()?;
     widgets
         .iter_mut()
@@ -284,11 +284,7 @@ pub fn find_panel_widget_options(
                 .iter()
                 .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
                 .and_then(|p| p.get("pages").and_then(Value::as_array))
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                })
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
                 .filter(|v| !v.is_empty())
         });
     let filtered = selected.as_ref().is_some_and(|sel| {
@@ -309,11 +305,7 @@ pub fn find_panel_widget_options(
         let Some(pid) = pobj.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if filtered
-            && selected
-                .as_ref()
-                .is_some_and(|sel| !sel.contains(&pid))
-        {
+        if filtered && selected.as_ref().is_some_and(|sel| !sel.contains(&pid)) {
             continue;
         }
         let Some(widgets) = pobj.get("widgets").and_then(Value::as_array) else {
@@ -422,26 +414,69 @@ mod tests {
         assert_eq!(bad.status, 400);
         // Too long -> 400
         let long = "a".repeat(501);
-        assert_eq!(apply_note_edit(&store, "p1", "n1", Some(&long), None, &[8765]).status, 400);
+        assert_eq!(
+            apply_note_edit(&store, "p1", "n1", Some(&long), None, &[8765]).status,
+            400
+        );
 
         // Checklist add -> rename -> remove
         let (_, ver2) = store.get_live();
-        let add = apply_checklist_edit(&store, "p1", "c1", Some("add"), None, Some("Buy milk"), None, Some(ver2), &[8765]);
+        let add = apply_checklist_edit(
+            &store,
+            "p1",
+            "c1",
+            Some("add"),
+            None,
+            Some("Buy milk"),
+            None,
+            Some(ver2),
+            &[8765],
+        );
         assert_eq!(add.status, 200);
         assert_eq!(add.items.as_ref().unwrap().len(), 4);
         assert_eq!(add.items.as_ref().unwrap()[3], "Buy milk");
 
         let ver3: i64 = add.version.unwrap().parse().unwrap();
         // Wrong expect -> 409
-        let conflict = apply_checklist_edit(&store, "p1", "c1", Some("rename"), Some("3"), Some("Buy oat milk"), Some("Wrong"), Some(ver3), &[8765]);
+        let conflict = apply_checklist_edit(
+            &store,
+            "p1",
+            "c1",
+            Some("rename"),
+            Some("3"),
+            Some("Buy oat milk"),
+            Some("Wrong"),
+            Some(ver3),
+            &[8765],
+        );
         assert_eq!(conflict.status, 409);
 
-        let ren = apply_checklist_edit(&store, "p1", "c1", Some("rename"), Some("3"), Some("Buy oat milk"), Some("Buy milk"), Some(ver3), &[8765]);
+        let ren = apply_checklist_edit(
+            &store,
+            "p1",
+            "c1",
+            Some("rename"),
+            Some("3"),
+            Some("Buy oat milk"),
+            Some("Buy milk"),
+            Some(ver3),
+            &[8765],
+        );
         assert_eq!(ren.status, 200);
         assert_eq!(ren.items.as_ref().unwrap()[3], "Buy oat milk");
 
         let ver4: i64 = ren.version.unwrap().parse().unwrap();
-        let rem = apply_checklist_edit(&store, "p1", "c1", Some("remove"), Some("3"), None, Some("Buy oat milk"), Some(ver4), &[8765]);
+        let rem = apply_checklist_edit(
+            &store,
+            "p1",
+            "c1",
+            Some("remove"),
+            Some("3"),
+            None,
+            Some("Buy oat milk"),
+            Some(ver4),
+            &[8765],
+        );
         assert_eq!(rem.status, 200);
         assert_eq!(rem.items.as_ref().unwrap().len(), 3);
 

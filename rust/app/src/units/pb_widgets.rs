@@ -258,10 +258,7 @@ pub async fn get_photos(State(w): State<WidgetsState>) -> Response {
 }
 
 /// `GET /api/photos/{id}` (`Program.cs:848`).
-pub async fn get_photo_by_id(
-    State(w): State<WidgetsState>,
-    Path(id): Path<String>,
-) -> Response {
+pub async fn get_photo_by_id(State(w): State<WidgetsState>, Path(id): Path<String>) -> Response {
     match w.photos.fetch(&id).await {
         Ok(payload) => Response::builder()
             .status(StatusCode::OK)
@@ -439,7 +436,10 @@ pub async fn get_slack(State(w): State<WidgetsState>) -> Response {
 /// `GET /api/slack/scopes` (local-only, `Program.cs`).
 pub async fn get_slack_scopes(State(w): State<WidgetsState>) -> Response {
     let scopes = w.slack.extra_scopes();
-    no_store(json_value(StatusCode::OK, &json!({ "extraScopes": scopes })))
+    no_store(json_value(
+        StatusCode::OK,
+        &json!({ "extraScopes": scopes }),
+    ))
 }
 
 /// `POST /api/slack/refresh` (`Program.cs`).
@@ -501,10 +501,7 @@ pub async fn get_ha_dashboards(State(w): State<WidgetsState>) -> Response {
 }
 
 /// `POST /api/ha/toggle/{id}`.
-pub async fn post_ha_toggle(
-    State(w): State<WidgetsState>,
-    Path(id): Path<String>,
-) -> Response {
+pub async fn post_ha_toggle(State(w): State<WidgetsState>, Path(id): Path<String>) -> Response {
     match w.ha.toggle(&id).await {
         Ok(()) => no_store(json_value(StatusCode::OK, &json!({ "ok": true }))),
         Err(error) => no_store(json_value(
@@ -536,7 +533,13 @@ pub async fn post_conversation_process(State(w): State<WidgetsState>, req: Reque
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .map(|s| {
+            s.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
         .unwrap_or_default();
     let json_ct = media_type == "application/json"
         || (media_type.starts_with("application/") && media_type.ends_with("+json"));
@@ -634,10 +637,7 @@ pub async fn post_mqtt_action(
         Ok(()) => no_store(json_value(StatusCode::OK, &json!({ "ok": true }))),
         Err((status_u16, code, msg)) => {
             let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_REQUEST);
-            no_store(json_value(
-                status,
-                &json!({ "error": msg, "code": code }),
-            ))
+            no_store(json_value(status, &json!({ "error": msg, "code": code })))
         }
     }
 }
@@ -707,10 +707,7 @@ pub async fn post_controls_obs_action(
     let id = query_param(q, "id");
     let value = query_param(q, "value").and_then(|s| s.parse::<i64>().ok());
     let enabled = parse_opt_bool_query(query_param(q, "enabled").as_deref());
-    let res = w
-        .obs
-        .deck_act(&action, id.as_deref(), value, enabled)
-        .await;
+    let res = w.obs.deck_act(&action, id.as_deref(), value, enabled).await;
     no_store(json_serialize(StatusCode::OK, &res))
 }
 
@@ -726,7 +723,10 @@ pub async fn get_jellyfin_poster(State(w): State<WidgetsState>, req: Request) ->
     match w.jellyfin.poster(id.as_deref()).await {
         Some(p) => Response::builder()
             .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, HeaderValue::from_static(p.content_type))
+            .header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(p.content_type),
+            )
             .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
             .header(
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -1011,8 +1011,7 @@ pub async fn post_widget_discord_favorite(
         .unwrap_or(pb_config::endpoint::DEFAULT_PORT as u64) as u16;
     let ours = [w.local_port, saved_port];
     let (code, body) = w.discord.edit_favorite(
-        &page_id,
-        &widget_id,
+        (&page_id, &widget_id),
         kind.as_deref(),
         id.as_deref(),
         on,
@@ -1395,10 +1394,7 @@ pub async fn get_plex_check(State(w): State<WidgetsState>) -> Response {
 
 /// `GET /api/controls/plex/playlists` (local-only).
 pub async fn get_plex_playlists(State(w): State<WidgetsState>) -> Response {
-    no_store(json_value(
-        StatusCode::OK,
-        &w.plex.playlists_json().await,
-    ))
+    no_store(json_value(StatusCode::OK, &w.plex.playlists_json().await))
 }
 
 /// `GET /api/console?widget=`.
@@ -1452,11 +1448,7 @@ pub async fn get_camera(
         ListenerKind::LocalHttp => pb_widgets::camera::CameraRoute::Local,
         ListenerKind::UsbTls => {
             let serials = w.usb.serials_of(auth);
-            if !serials.is_empty()
-                && !serials
-                    .iter()
-                    .any(|s| pb_tls::usb::is_network_serial(s))
-            {
+            if !serials.is_empty() && !serials.iter().any(|s| pb_tls::usb::is_network_serial(s)) {
                 pb_widgets::camera::CameraRoute::Usb
             } else {
                 pb_widgets::camera::CameraRoute::Wifi
@@ -1522,8 +1514,7 @@ pub async fn post_camera_tab(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let id = query_param(req.uri().query(), "id");
-    let Ok(bytes) =
-        axum::body::to_bytes(req.into_body(), pb_widgets::camera::MAX_TAB_FRAME).await
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), pb_widgets::camera::MAX_TAB_FRAME).await
     else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -1594,7 +1585,7 @@ pub async fn get_update_changelog(State(w): State<WidgetsState>, req: Request) -
     let include_android = !is_ios_req(&req);
     match w.update.changelog(include_android).await {
         Ok(cl) => no_store(json_serialize(StatusCode::OK, &cl)),
-        Err(()) => no_store(json_value(
+        Err(_) => no_store(json_value(
             StatusCode::BAD_GATEWAY,
             &json!({ "error": "Could not read the release notes from GitHub." }),
         )),
@@ -1633,8 +1624,9 @@ pub async fn get_app_apk(State(w): State<WidgetsState>, req: Request) -> Respons
                 return StatusCode::NOT_FOUND.into_response();
             };
             let cd = format!("attachment; filename=\"{filename}\"");
-            let cd_val = HeaderValue::from_str(&cd)
-                .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"PhoneBox.apk\""));
+            let cd_val = HeaderValue::from_str(&cd).unwrap_or_else(|_| {
+                HeaderValue::from_static("attachment; filename=\"PhoneBox.apk\"")
+            });
             Response::builder()
                 .status(StatusCode::OK)
                 .header(

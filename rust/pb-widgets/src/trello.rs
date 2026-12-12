@@ -2,6 +2,8 @@
 //! Uses OAuth header auth (`Authorization: OAuth oauth_consumer_key=..., oauth_token=...`),
 //! local-midnight bucketing, strict `https://trello.com/c/...` card opening, and 401/403 lockout.
 
+type CardLists = (Vec<TrelloCard>, Vec<TrelloCard>, HashMap<String, String>);
+
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -270,10 +272,7 @@ pub fn widget_open_allowed(
                 let cid = child.get("id").and_then(Value::as_str).unwrap_or("");
                 let ctype = child.get("type").and_then(Value::as_str).unwrap_or("");
                 let c_enabled = child.get("enabled").and_then(Value::as_bool) != Some(false);
-                if c_enabled
-                    && ctype == "trello"
-                    && format!("{id}:{cid}") == wid
-                {
+                if c_enabled && ctype == "trello" && format!("{id}:{cid}") == wid {
                     return child
                         .get("options")
                         .and_then(|o| o.get("open"))
@@ -344,11 +343,7 @@ fn trello_get(key: &str, token: &str, path: &str) -> Result<Value, TrelloErr> {
     serde_json::from_slice(&resp.body).map_err(|_| TrelloErr::BadJson)
 }
 
-pub fn shape_trello_cards(
-    cards_val: &Value,
-    boards_val: &Value,
-    end_today_ms: i64,
-) -> (Vec<TrelloCard>, Vec<TrelloCard>, HashMap<String, String>) {
+pub fn shape_trello_cards(cards_val: &Value, boards_val: &Value, end_today_ms: i64) -> CardLists {
     let mut board_names: HashMap<String, String> = HashMap::new();
     let mut list_names: HashMap<String, String> = HashMap::new();
     if let Some(boards) = boards_val.as_array() {
@@ -407,8 +402,7 @@ pub fn shape_trello_cards(
             if let Some(larr) = c.get("labels").and_then(Value::as_array) {
                 for l in larr.iter().take(MAX_LABELS) {
                     labels.push(TrelloLabel {
-                        name: clean_text(l.get("name").and_then(Value::as_str))
-                            .unwrap_or_default(),
+                        name: clean_text(l.get("name").and_then(Value::as_str)).unwrap_or_default(),
                         color: clean_color(l.get("color").and_then(Value::as_str)),
                     });
                 }
@@ -574,9 +568,11 @@ impl TrelloMonitor {
             .filter(|c| !c.done && c.due.is_some_and(|d| d < cutoff))
             .filter(|c| match boards {
                 None | Some([]) => true,
-                Some(bs) => bs
-                    .iter()
-                    .any(|b| c.board.to_ascii_lowercase().contains(&b.to_ascii_lowercase())),
+                Some(bs) => bs.iter().any(|b| {
+                    c.board
+                        .to_ascii_lowercase()
+                        .contains(&b.to_ascii_lowercase())
+                }),
             })
             .cloned()
             .collect();
@@ -587,7 +583,11 @@ impl TrelloMonitor {
     fn is_still_active(&self, account: &str) -> bool {
         let (live, _) = self.cfg.get_cached();
         let (enabled, k, t) = read_trello_cfg(&live);
-        let acc = format!("{}:{}", k.as_deref().unwrap_or(""), t.as_deref().unwrap_or(""));
+        let acc = format!(
+            "{}:{}",
+            k.as_deref().unwrap_or(""),
+            t.as_deref().unwrap_or("")
+        );
         enabled && trello_wanted(&live) && acc == account
     }
 
@@ -626,7 +626,10 @@ impl TrelloMonitor {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.reset(
                 Some(account),
-                Some("Paste your Trello API key and token in Settings › General › Trello.".to_string()),
+                Some(
+                    "Paste your Trello API key and token in Settings › General › Trello."
+                        .to_string(),
+                ),
             );
             return;
         };
@@ -634,7 +637,10 @@ impl TrelloMonitor {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.reset(
                 Some(account),
-                Some("The Trello API key or token does not look right. See docs/TRELLO.md.".to_string()),
+                Some(
+                    "The Trello API key or token does not look right. See docs/TRELLO.md."
+                        .to_string(),
+                ),
             );
             return;
         }
@@ -655,7 +661,7 @@ impl TrelloMonitor {
     }
 
     fn poll_sync(&self, key: &str, token: &str, account: &str) {
-        let res = (|| -> Result<(Vec<TrelloCard>, Vec<TrelloCard>, HashMap<String, String>), TrelloErr> {
+        let res = (|| -> Result<CardLists, TrelloErr> {
             let cards = trello_get(
                 key,
                 token,
@@ -738,7 +744,10 @@ mod tests {
         );
         assert_eq!(safe_card_link(Some("http://trello.com/c/abc123")), None);
         assert_eq!(safe_card_link(Some("https://evil.com/c/abc123")), None);
-        assert_eq!(safe_card_link(Some("https://user@trello.com/c/abc123")), None);
+        assert_eq!(
+            safe_card_link(Some("https://user@trello.com/c/abc123")),
+            None
+        );
 
         let boards = json!([
             {"id": "b1", "name": "Work", "lists": [{"id": "l1", "name": "Doing"}]}
@@ -753,6 +762,9 @@ mod tests {
         assert_eq!(kept[0].name, "Soon");
         assert_eq!(kept[1].name, "Later");
         assert_eq!(dated.len(), 2);
-        assert_eq!(links["0123456789abcdef01234562"], "https://trello.com/c/soon");
+        assert_eq!(
+            links["0123456789abcdef01234562"],
+            "https://trello.com/c/soon"
+        );
     }
 }

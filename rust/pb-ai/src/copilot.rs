@@ -47,14 +47,15 @@ struct CopilotEntry {
 
 impl CopilotEntry {
     fn is_pending(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status
-            == "pending"
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).status == "pending"
     }
 
-    fn finish(&self, status: &'static str, decision: Option<&'static str>, reason: Option<&'static str>) -> bool {
+    fn finish(
+        &self,
+        status: &'static str,
+        decision: Option<&'static str>,
+        reason: Option<&'static str>,
+    ) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.status != "pending" {
             return false;
@@ -263,10 +264,7 @@ impl CopilotApprovals {
             });
         };
 
-        let raw_id = obj
-            .get("request_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let raw_id = obj.get("request_id").and_then(Value::as_str).unwrap_or("");
         if !is_uuid_d(raw_id) {
             return Err(CreateError {
                 status: 400,
@@ -367,7 +365,8 @@ impl CopilotApprovals {
         let me = Arc::clone(self);
         let bg_entry = Arc::clone(&entry);
         tokio::spawn(async move {
-            me.run_async(bg_entry, req_json, timeout_sec, cancel_rx).await;
+            me.run_async(bg_entry, req_json, timeout_sec, cancel_rx)
+                .await;
         });
 
         Ok(entry.poll_json())
@@ -483,10 +482,7 @@ impl CopilotApprovals {
 
     pub fn history(&self) -> Value {
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let mut items: Vec<(i64, Value)> = map
-            .values()
-            .filter_map(|e| e.history_item())
-            .collect();
+        let mut items: Vec<(i64, Value)> = map.values().filter_map(|e| e.history_item()).collect();
         items.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         items.truncate(50);
         let out: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();

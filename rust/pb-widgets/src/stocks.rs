@@ -405,7 +405,7 @@ fn fetch_minutes_blocking(code: &str) -> Result<MinuteResult, ()> {
     parse_minutes_json(&resp.body, &symbol, now_epoch_ms())
 }
 
-pub fn parse_minutes_json(body: &[u8], symbol: &str, now_ms: i64) -> Result<MinuteResult, ()> {
+fn parse_minutes_json(body: &[u8], symbol: &str, now_ms: i64) -> Result<MinuteResult, ()> {
     let root: Value = serde_json::from_slice(body).map_err(|_| ())?;
     let sym_obj = root.get("data").and_then(|d| d.get(symbol)).ok_or(())?;
     let data_obj = sym_obj.get("data").ok_or(())?;
@@ -414,10 +414,7 @@ pub fn parse_minutes_json(body: &[u8], symbol: &str, now_ms: i64) -> Result<Minu
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let arr = data_obj
-        .get("data")
-        .and_then(Value::as_array)
-        .ok_or(())?;
+    let arr = data_obj.get("data").and_then(Value::as_array).ok_or(())?;
     let mut points = Vec::new();
     for entry in arr {
         let Some(line) = entry.as_str() else {
@@ -444,7 +441,11 @@ pub fn parse_minutes_json(body: &[u8], symbol: &str, now_ms: i64) -> Result<Minu
         .and_then(|q| q.get(symbol))
         .and_then(Value::as_array)
         .and_then(|arr| arr.get(4))
-        .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| v.as_f64())
+        })
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(0.0);
 

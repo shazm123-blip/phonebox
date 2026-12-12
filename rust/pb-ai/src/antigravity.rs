@@ -319,7 +319,10 @@ fn widget_includes_provider(
     id: &str,
     default_providers: &[&str],
 ) -> bool {
-    if let Some(arr) = opts.and_then(|o| o.get("providers")).and_then(Value::as_array) {
+    if let Some(arr) = opts
+        .and_then(|o| o.get("providers"))
+        .and_then(Value::as_array)
+    {
         return arr.iter().any(|e| e.as_str() == Some(id));
     }
     default_providers.contains(&id)
@@ -440,7 +443,10 @@ pub fn parse_endpoint_from_cmdline(cmd: &str) -> Option<(u16, String)> {
     }
     let hub_port = antigravity_flag(cmd, &["hub-port", "hub_port", "port"]);
     let csrf = if hub_port.is_none() {
-        antigravity_flag(cmd, &["extension_server_csrf_token", "csrf_token", "csrfToken"])
+        antigravity_flag(
+            cmd,
+            &["extension_server_csrf_token", "csrf_token", "csrfToken"],
+        )
     } else {
         antigravity_flag(cmd, &["csrf_token", "csrfToken"])
     }?;
@@ -456,7 +462,10 @@ pub fn parse_https_server_from_cmdline(cmd: &str) -> Option<(u16, String)> {
     if cmd.trim().is_empty() {
         return None;
     }
-    let csrf = antigravity_flag(cmd, &["csrf_token", "csrfToken", "extension_server_csrf_token"])?;
+    let csrf = antigravity_flag(
+        cmd,
+        &["csrf_token", "csrfToken", "extension_server_csrf_token"],
+    )?;
     let port_str = antigravity_flag(cmd, &["https_server_port", "https-server-port"])?;
     let port: u16 = port_str.parse().ok()?;
     if csrf.trim().is_empty() {
@@ -949,13 +958,12 @@ fn antigravity_installed_here() -> bool {
     if Path::new("/Applications/Antigravity.app").is_dir() {
         return true;
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        if home.join(".gemini/antigravity").is_dir()
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && (home.join(".gemini/antigravity").is_dir()
             || home.join(".gemini/antigravity-cli").is_dir()
-            || home.join("Applications/Antigravity.app").is_dir()
-        {
-            return true;
-        }
+            || home.join("Applications/Antigravity.app").is_dir())
+    {
+        return true;
     }
     false
 }
@@ -1152,7 +1160,14 @@ pub fn read_antigravity_cli(cli_path: &Path) -> AntigravityCliRead {
 
     let Some(usage) = run_command_bounded(
         &prog,
-        &["-p", "/usage", "--output-format", "json", "--print-timeout", "15s"],
+        &[
+            "-p",
+            "/usage",
+            "--output-format",
+            "json",
+            "--print-timeout",
+            "15s",
+        ],
         &envs,
         Duration::from_secs(20),
         MAX_CLI_STDOUT_BYTES,
@@ -1497,13 +1512,16 @@ mod tests {
             ]
         );
 
-        let eps = find_antigravity_endpoints_from(
-            &[("language_server", 1086, cmd1.to_string())],
-            |_| listeners.clone(),
-        );
+        let eps =
+            find_antigravity_endpoints_from(&[("language_server", 1086, cmd1.to_string())], |_| {
+                listeners.clone()
+            });
         // Named 127.0.0.1:51234 comes first as HTTP; dynamic skips already-named 51234 and adds 51999 & [::1]:52000 as HTTPS
         assert_eq!(eps.len(), 3);
-        assert_eq!(eps[0], AntigravityEndpoint::http(51234, "tok123".to_string()));
+        assert_eq!(
+            eps[0],
+            AntigravityEndpoint::http(51234, "tok123".to_string())
+        );
         assert_eq!(
             eps[1],
             AntigravityEndpoint::https(51999, "tok123".to_string(), "127.0.0.1".to_string())
@@ -1552,8 +1570,14 @@ mod tests {
 
     #[test]
     fn auth_prompt_and_version_check_and_config_gate_work() {
-        assert!(is_antigravity_auth_prompt("Authentication required. Please visit the URL to log in.", false));
-        assert!(!is_antigravity_auth_prompt(r#"{"status":"SUCCESS"}"#, false));
+        assert!(is_antigravity_auth_prompt(
+            "Authentication required. Please visit the URL to log in.",
+            false
+        ));
+        assert!(!is_antigravity_auth_prompt(
+            r#"{"status":"SUCCESS"}"#,
+            false
+        ));
         assert!(parse_version_ge_1_1_11("1.5.29"));
         assert!(parse_version_ge_1_1_11("v1.1.11"));
         assert!(!parse_version_ge_1_1_11("1.1.10"));

@@ -240,7 +240,11 @@ fn push_window(
     labels: Option<&Value>,
     pace: Option<&Value>,
 ) {
-    if window.get("isSyntheticPlaceholder").and_then(Value::as_bool) == Some(true) {
+    if window
+        .get("isSyntheticPlaceholder")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
         return;
     }
     let Some(raw_pct) = window
@@ -357,7 +361,9 @@ pub fn parse_cost(
                 .or_else(|| f64_opt(totals.and_then(|t| t.get("totalTokens"))))
                 .unwrap_or(0.0)
                 > 0.0
-            || daily.and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            || daily
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
         if !has_data {
             continue;
         }
@@ -438,32 +444,31 @@ pub fn parse_cost(
         let hist_days = f64_opt(item.get("historyDays"))
             .filter(|&h| h >= 1.0)
             .map(|h| h as i32);
-        let (raw_cost, raw_tok) = if hist_days == Some(window_days)
-            || (hist_days.is_none() && window_days == 30)
-        {
-            (
-                f64_opt(item.get("last30DaysCostUSD"))
-                    .or_else(|| f64_opt(totals.and_then(|t| t.get("totalCost"))))
-                    .or_else(|| has_filtered_daily.then_some(daily_cost)),
-                f64_opt(item.get("last30DaysTokens"))
-                    .or_else(|| f64_opt(totals.and_then(|t| t.get("totalTokens"))))
-                    .map(|t| t as i64)
-                    .or_else(|| has_filtered_daily.then_some(daily_tok)),
-            )
-        } else if hist_days.is_some_and(|h| h > 30) && window_days == 30 {
-            (
-                f64_opt(item.get("last30DaysCostUSD"))
-                    .or_else(|| has_filtered_daily.then_some(daily_cost)),
-                f64_opt(item.get("last30DaysTokens"))
-                    .map(|t| t as i64)
-                    .or_else(|| has_filtered_daily.then_some(daily_tok)),
-            )
-        } else {
-            if !has_filtered_daily {
-                continue;
-            }
-            (Some(daily_cost), Some(daily_tok))
-        };
+        let (raw_cost, raw_tok) =
+            if hist_days == Some(window_days) || (hist_days.is_none() && window_days == 30) {
+                (
+                    f64_opt(item.get("last30DaysCostUSD"))
+                        .or_else(|| f64_opt(totals.and_then(|t| t.get("totalCost"))))
+                        .or_else(|| has_filtered_daily.then_some(daily_cost)),
+                    f64_opt(item.get("last30DaysTokens"))
+                        .or_else(|| f64_opt(totals.and_then(|t| t.get("totalTokens"))))
+                        .map(|t| t as i64)
+                        .or_else(|| has_filtered_daily.then_some(daily_tok)),
+                )
+            } else if hist_days.is_some_and(|h| h > 30) && window_days == 30 {
+                (
+                    f64_opt(item.get("last30DaysCostUSD"))
+                        .or_else(|| has_filtered_daily.then_some(daily_cost)),
+                    f64_opt(item.get("last30DaysTokens"))
+                        .map(|t| t as i64)
+                        .or_else(|| has_filtered_daily.then_some(daily_tok)),
+                )
+            } else {
+                if !has_filtered_daily {
+                    continue;
+                }
+                (Some(daily_cost), Some(daily_tok))
+            };
 
         if raw_cost.is_none() && raw_tok.is_none() {
             continue;
@@ -509,7 +514,9 @@ pub fn parse_cost(
 
     let mut cur_groups: HashMap<String, (usize, f64)> = HashMap::new();
     for s in &subs {
-        let e = cur_groups.entry(s.currency_code.clone()).or_insert((0, 0.0));
+        let e = cur_groups
+            .entry(s.currency_code.clone())
+            .or_insert((0, 0.0));
         e.0 += 1;
         e.1 += s.cost;
     }
@@ -536,7 +543,11 @@ pub fn parse_cost(
     subs.sort_by(|a, b| {
         (b.currency_code == overview_currency)
             .cmp(&(a.currency_code == overview_currency))
-            .then_with(|| b.cost.partial_cmp(&a.cost).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| {
+                b.cost
+                    .partial_cmp(&a.cost)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| b.tokens.cmp(&a.tokens))
     });
     let mut top_models: Vec<QuotaTopModelCost> = models
@@ -676,7 +687,8 @@ pub fn grok_select(
     let fresh_ext = external.is_some_and(|e| {
         e.error.is_none()
             && !e.limits.is_empty()
-            && e.updated_at.is_some_and(|u| now_ms - u <= FRESH_EXTERNAL_MS)
+            && e.updated_at
+                .is_some_and(|u| now_ms - u <= FRESH_EXTERNAL_MS)
     });
     if !fresh_ext
         && let Some(ref loc) = local
@@ -697,7 +709,8 @@ pub fn antigravity_select(
     let fresh_ext = external.is_some_and(|e| {
         e.error.is_none()
             && !e.limits.is_empty()
-            && e.updated_at.is_some_and(|u| now_ms - u <= FRESH_EXTERNAL_MS)
+            && e.updated_at
+                .is_some_and(|u| now_ms - u <= FRESH_EXTERNAL_MS)
     });
     if fresh_ext
         && let Some(ext) = external

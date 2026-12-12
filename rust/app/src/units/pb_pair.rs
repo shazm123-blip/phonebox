@@ -15,7 +15,7 @@ pub struct PairState {
     pub codes: Arc<pb_pair::pairing::PairingCodes>,
     pub lan_cert: Option<Arc<pb_tls::cert::AgentTlsCert>>,
     pub lan_port_initial: u16,
-    pub lan_port_problem: Option<String>,
+    pub lan_status: crate::listeners::Endpoint,
     pub local_port: u16,
     pub port_from_arg: bool,
     pub machine_name: String,
@@ -71,8 +71,8 @@ fn lan_fields(live: &serde_json::Map<String, Value>) -> (bool, u16, String, Vec<
 pub async fn get_lan(State(ps): State<PairState>) -> Response {
     let (live, _) = ps.config.get_live();
     let (configured, cur_lan_port, _, extras) = lan_fields(&live);
-    let active = ps.lan_cert.is_some();
-    let restart_needed = if ps.lan_port_problem.is_some() {
+    let active = ps.lan_status.active();
+    let restart_needed = if ps.lan_status.problem().is_some() {
         configured && cur_lan_port != ps.lan_port_initial
     } else {
         configured != active || (active && cur_lan_port != ps.lan_port_initial)
@@ -94,7 +94,7 @@ pub async fn get_lan(State(ps): State<PairState>) -> Response {
         "active": active,
         "port": ps.lan_port_initial,
         "restartNeeded": restart_needed,
-        "portProblem": ps.lan_port_problem,
+        "portProblem": ps.lan_status.problem(),
         "hosts": hosts,
         "fingerprint": fingerprint,
         "localPortRestart": local_port_restart,
@@ -118,7 +118,10 @@ pub async fn get_pair(
     if listener.kind != ListenerKind::UsbTls {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let session = req.extensions().get::<super::pb_gate::PhoneSession>().cloned();
+    let session = req
+        .extensions()
+        .get::<super::pb_gate::PhoneSession>()
+        .cloned();
     let (live, _) = ps.config.get_live();
     if let Some(ref s) = session
         && !s.allowed()
@@ -126,7 +129,11 @@ pub async fn get_pair(
         return StatusCode::FORBIDDEN.into_response();
     }
     let (enabled, _, token, extras) = lan_fields(&live);
-    let Some(cert) = ps.lan_cert.as_ref().filter(|_| enabled) else {
+    let Some(cert) = ps
+        .lan_cert
+        .as_ref()
+        .filter(|_| ps.lan_status.active() && enabled)
+    else {
         return json_resp(
             StatusCode::OK,
             &json!({ "enabled": false, "pc": ps.machine_name }),
@@ -148,7 +155,11 @@ pub async fn get_pair(
 pub async fn post_pair_start(State(ps): State<PairState>) -> Response {
     let (live, _) = ps.config.get_live();
     let (enabled, _, _, extras) = lan_fields(&live);
-    let Some(cert) = ps.lan_cert.as_ref().filter(|_| enabled) else {
+    let Some(cert) = ps
+        .lan_cert
+        .as_ref()
+        .filter(|_| ps.lan_status.active() && enabled)
+    else {
         return json_resp(
             StatusCode::OK,
             &json!({ "enabled": false, "configured": enabled }),
@@ -161,7 +172,8 @@ pub async fn post_pair_start(State(ps): State<PairState>) -> Response {
     let fp = &cert.fingerprint;
     let url = pb_pair::pairing::link(&ps.machine_name, fp, ps.lan_port_initial, &hosts, &code);
     let ver = pb_config::paths::VERSION;
-    let apk = format!("https://github.com/ersinkoc/phonebox/releases/download/v{ver}/PhoneBox-{ver}.apk");
+    let apk =
+        format!("https://github.com/ersinkoc/phonebox/releases/download/v{ver}/PhoneBox-{ver}.apk");
     let qr = pb_pair::pairing::qr_svg(&url).unwrap_or_default();
     let app_qr = pb_pair::pairing::qr_svg(&apk).unwrap_or_default();
     let payload = json!({
@@ -183,14 +195,11 @@ pub async fn post_pair_start(State(ps): State<PairState>) -> Response {
 
 /// `POST /api/pair/cancel` (`Program.cs:432`).
 pub async fn post_pair_cancel(State(ps): State<PairState>, req: Request) -> Response {
-    let attempt = req
-        .uri()
-        .query()
-        .and_then(|q| {
-            form_urlencoded::parse(q.as_bytes())
-                .find(|(k, _)| k.eq_ignore_ascii_case("attempt"))
-                .and_then(|(_, v)| v.parse::<i64>().ok())
-        });
+    let attempt = req.uri().query().and_then(|q| {
+        form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k.eq_ignore_ascii_case("attempt"))
+            .and_then(|(_, v)| v.parse::<i64>().ok())
+    });
     let Some(a) = attempt else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -207,7 +216,11 @@ pub async fn get_pair_status(State(ps): State<PairState>) -> Response {
 pub async fn post_pair_claim(State(ps): State<PairState>, req: Request) -> Response {
     let (live_before, _) = ps.config.get_live();
     let (enabled_before, _, _, _) = lan_fields(&live_before);
-    let Some(cert) = ps.lan_cert.as_ref().filter(|_| enabled_before) else {
+    let Some(cert) = ps
+        .lan_cert
+        .as_ref()
+        .filter(|_| ps.lan_status.active() && enabled_before)
+    else {
         return StatusCode::FORBIDDEN.into_response();
     };
     let is_json = req
@@ -235,7 +248,8 @@ pub async fn post_pair_claim(State(ps): State<PairState>, req: Request) -> Respo
 
     let (live_after, _) = ps.config.get_live();
     let (enabled_after, _, token, extras) = lan_fields(&live_after);
-    if !enabled_after || token.trim().is_empty() || !ps.codes.claim(code.as_deref(), now_epoch_ms()) {
+    if !enabled_after || token.trim().is_empty() || !ps.codes.claim(code.as_deref(), now_epoch_ms())
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     let payload = json!({

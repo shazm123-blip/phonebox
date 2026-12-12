@@ -90,7 +90,8 @@ pub async fn read_length_prefixed<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
         .await
         .map_err(|e| format!("adb len read: {e}"))?;
     let len_str = std::str::from_utf8(&len_buf).map_err(|_| "non-utf8 adb len".to_string())?;
-    let len = usize::from_str_radix(len_str, 16).map_err(|_| format!("bad adb hex len: {len_str}"))?;
+    let len =
+        usize::from_str_radix(len_str, 16).map_err(|_| format!("bad adb hex len: {len_str}"))?;
     if len > 1024 * 1024 {
         return Err(format!("adb payload too large: {len}"));
     }
@@ -214,7 +215,11 @@ impl AdbTracker {
         });
         // Prime cached adb path once without spawning any process
         let adb = tracker.resolve_adb();
-        tracker.snapshot.lock().unwrap_or_else(|e| e.into_inner()).adb = adb;
+        tracker
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adb = adb;
         tracker
     }
 
@@ -240,7 +245,11 @@ impl AdbTracker {
 
     pub fn snapshot(&self) -> AdbSnapshot {
         let adb = self.resolve_adb();
-        let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut snap = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         snap.adb = adb;
         snap
     }
@@ -261,7 +270,10 @@ impl AdbTracker {
                 match TcpStream::connect(&addr).await {
                     Ok(mut stream) => {
                         backoff_secs = 2;
-                        if send_command(&mut stream, "host:track-devices").await.is_ok() {
+                        if send_command(&mut stream, "host:track-devices")
+                            .await
+                            .is_ok()
+                        {
                             loop {
                                 tokio::select! {
                                     payload = read_length_prefixed(&mut stream) => match payload {
@@ -349,7 +361,8 @@ impl AdbTracker {
             }
             if (force_refresh_key || !self.usb.has_key(serial))
                 && let Ok(dumpsys) =
-                    shell_command(serial, &format!("dumpsys package {}", pb_tls::usb::PACKAGE)).await
+                    shell_command(serial, &format!("dumpsys package {}", pb_tls::usb::PACKAGE))
+                        .await
             {
                 if pb_tls::usb::owns_key_provider(&dumpsys) {
                     if !pin.is_empty() {
@@ -363,8 +376,11 @@ impl AdbTracker {
                         )
                         .await;
                     }
-                    if let Ok(key_out) =
-                        shell_command(serial, &format!("content query --uri {}", pb_tls::usb::KEY_URI)).await
+                    if let Ok(key_out) = shell_command(
+                        serial,
+                        &format!("content query --uri {}", pb_tls::usb::KEY_URI),
+                    )
+                    .await
                         && let Some(key) = pb_tls::usb::parse_key(&key_out)
                     {
                         self.usb.set_key(serial, &key);
@@ -408,7 +424,15 @@ impl AdbTracker {
 
         for d in devices {
             for args in [
-                ["-s", d.as_str(), "shell", "input", "keyevent", "KEYCODE_WAKEUP"].as_slice(),
+                [
+                    "-s",
+                    d.as_str(),
+                    "shell",
+                    "input",
+                    "keyevent",
+                    "KEYCODE_WAKEUP",
+                ]
+                .as_slice(),
                 [
                     "-s",
                     d.as_str(),

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "platform": "macos",
+  "features": ["off", "active", "counts", "no_progress", "no_sessions"],
+  "work": {
+    "session": "sample-session",
+    "step": "private subject",
+    "file": "private-file.rs",
+    "title": "private session",
+    "task": "private task",
+    "usage": {"calls": 2, "total": 123, "credit": 0.25},
+    "board": "sample-board"
+  },
+  "settings": {"deviceSerial": "fixture-none", "mqtt": {"passwordSet": false}, "pages": [{"id": "home"}]},
+  "hooks": {
+    "claude": ["installed", "path", "paths"],
+    "codex": ["installed", "path"],
+    "cursor": ["installed", "paths"],
+    "pi": ["installed", "path", "paths"],
+    "workbuddy": ["installed", "path"]
+  },
+  "apps": {"supported": true, "canOpen": false},
+  "first_cpu_p95_ms": 1200
+}

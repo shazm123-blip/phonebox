@@ -23,7 +23,8 @@ const IFM_ACTIVE: i32 = 0x2;
 unsafe extern "C" {
     // Non-variadic Darwin syscall entry avoiding arm64 varargs ABI mismatch (`MacNetwork.cs:126`).
     #[link_name = "__ioctl"]
-    fn darwin_ioctl(fd: libc::c_int, request: libc::c_ulong, arg: *mut libc::c_void) -> libc::c_int;
+    fn darwin_ioctl(fd: libc::c_int, request: libc::c_ulong, arg: *mut libc::c_void)
+    -> libc::c_int;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +135,16 @@ fn read_iflist2_raw(st: &mut NetState) -> Option<usize> {
     if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
         let mut needed: usize = 0;
         // SAFETY: querying required buffer size with NULL `oldp`.
-        if unsafe { libc::sysctl(mib.as_mut_ptr(), 6, ptr::null_mut(), &mut needed, ptr::null_mut(), 0) } != 0
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                6,
+                ptr::null_mut(),
+                &mut needed,
+                ptr::null_mut(),
+                0,
+            )
+        } != 0
             || needed == 0
         {
             return None;
@@ -176,8 +186,10 @@ pub fn parse_iflist2_entries(buf: &[u8]) -> Vec<(String, IfaceKind, i32, u64, u6
         }
         let end = off + msglen;
         if buf[off + 3] == RTM_IFINFO2 && msglen >= 160 {
-            let flags = i32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
-            let addrs = i32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+            let flags =
+                i32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
+            let addrs =
+                i32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
             if (flags & IFF_UP) != 0 && (addrs & RTA_IFP) != 0 {
                 let mut sa = off + 160;
                 let mut bit = 1i32;
@@ -196,7 +208,9 @@ pub fn parse_iflist2_entries(buf: &[u8]) -> Vec<(String, IfaceKind, i32, u64, u6
                     let name_len = buf[sa + 5] as usize;
                     if sa + 8 + name_len <= end {
                         let raw_name = &buf[sa + 8..sa + 8 + name_len];
-                        let name = String::from_utf8_lossy(raw_name).trim_end_matches('\0').to_string();
+                        let name = String::from_utf8_lossy(raw_name)
+                            .trim_end_matches('\0')
+                            .to_string();
                         if !name.is_empty() {
                             let kind = match buf[off + 32] {
                                 0x6 | 0x7 => IfaceKind::Ethernet,
@@ -204,8 +218,12 @@ pub fn parse_iflist2_entries(buf: &[u8]) -> Vec<(String, IfaceKind, i32, u64, u6
                                 0x18 => IfaceKind::Loopback,
                                 _ => IfaceKind::Unknown,
                             };
-                            let rx = u64::from_le_bytes(buf[off + 96..off + 104].try_into().expect("8B"));
-                            let tx = u64::from_le_bytes(buf[off + 104..off + 112].try_into().expect("8B"));
+                            let rx = u64::from_le_bytes(
+                                buf[off + 96..off + 104].try_into().expect("8B"),
+                            );
+                            let tx = u64::from_le_bytes(
+                                buf[off + 104..off + 112].try_into().expect("8B"),
+                            );
                             out.push((name, kind, flags, rx, tx));
                         }
                     }

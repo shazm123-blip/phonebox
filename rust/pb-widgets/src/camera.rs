@@ -178,7 +178,9 @@ pub fn parse_camera_config(cfg: &Map<String, Value>) -> CameraConfig {
             } else {
                 "tcp".to_string()
             };
-            let fps_raw = field_ci(o, "fps").and_then(Value::as_i64).unwrap_or(DEFAULT_FPS);
+            let fps_raw = field_ci(o, "fps")
+                .and_then(Value::as_i64)
+                .unwrap_or(DEFAULT_FPS);
             let fps = if (1..=MAX_FPS).contains(&fps_raw) {
                 fps_raw
             } else {
@@ -202,8 +204,8 @@ pub fn parse_camera_config(cfg: &Map<String, Value>) -> CameraConfig {
             let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let norm = normalize_extension_origin(raw)
-                .unwrap_or_else(|| raw.chars().take(100).collect());
+            let norm =
+                normalize_extension_origin(raw).unwrap_or_else(|| raw.chars().take(100).collect());
             if seen_ext.insert(norm.clone()) {
                 extensions.push(norm);
             }
@@ -327,7 +329,9 @@ pub fn mask_camera_log(text: &str, url: &str) -> String {
         .into_owned();
     static SECRET_RE: OnceLock<Regex> = OnceLock::new();
     out = SECRET_RE
-        .get_or_init(|| Regex::new(r"(?i)(pass(?:word)?|pwd|token|key|auth|secret)=[^&\s]*").unwrap())
+        .get_or_init(|| {
+            Regex::new(r"(?i)(pass(?:word)?|pwd|token|key|auth|secret)=[^&\s]*").unwrap()
+        })
         .replace_all(&out, "$1=***")
         .into_owned();
     if let Ok(u) = Url::parse(url)
@@ -481,7 +485,13 @@ impl CameraFeeds {
                     continue;
                 }
                 let stalled = f.running
-                    && now - if f.got_frame { f.frame_at } else { f.started_at } > STALL_MS;
+                    && now
+                        - if f.got_frame {
+                            f.frame_at
+                        } else {
+                            f.started_at
+                        }
+                        > STALL_MS;
                 if stalled {
                     if let Some(tx) = f.cancel_tx.take() {
                         let _ = tx.send(true);
@@ -541,9 +551,12 @@ impl CameraFeeds {
         let Some(wkey) = widget.map(str::trim).filter(|s| !s.is_empty()) else {
             return CameraReply::Error(404, "unknown");
         };
-        let Some(opts) =
-            pb_config::widget_edits::find_panel_widget_options(&live, device_id, Some(wkey), "camera")
-        else {
+        let Some(opts) = pb_config::widget_edits::find_panel_widget_options(
+            &live,
+            device_id,
+            Some(wkey),
+            "camera",
+        ) else {
             return CameraReply::Error(404, "unknown");
         };
         let cam_id = opts
@@ -594,7 +607,11 @@ impl CameraFeeds {
                     .values()
                     .filter(|f| (f.source.kind == "tab") == is_tab)
                     .count();
-                let limit = if is_tab { MAX_RUNNING_TABS } else { MAX_RUNNING };
+                let limit = if is_tab {
+                    MAX_RUNNING_TABS
+                } else {
+                    MAX_RUNNING
+                };
                 if count_bucket >= limit {
                     return CameraReply::Error(503, "busy");
                 }
@@ -689,7 +706,11 @@ impl CameraFeeds {
         };
         let (live, _) = self.cfg.get_cached();
         let cam = parse_camera_config(&live);
-        let Some(src) = cam.sources.into_iter().find(|s| s.id == cid && s.kind == "tab") else {
+        let Some(src) = cam
+            .sources
+            .into_iter()
+            .find(|s| s.id == cid && s.kind == "tab")
+        else {
             return (404, json!({ "wanted": false }));
         };
         if !cam.desktop {
@@ -755,11 +776,12 @@ fn spawn_rtsp_feed(
             }
             return;
         };
-        let rtsp_transport = if src.transport == "udp" && !src.url.to_ascii_lowercase().starts_with("rtsps:") {
-            "udp"
-        } else {
-            "tcp"
-        };
+        let rtsp_transport =
+            if src.transport == "udp" && !src.url.to_ascii_lowercase().starts_with("rtsps:") {
+                "udp"
+            } else {
+                "tcp"
+            };
         let vf = format!("fps={},scale='min(1280,iw)':-2", src.fps);
         let mut cmd = tokio::process::Command::new(ffmpeg);
         cmd.args([
@@ -909,13 +931,20 @@ mod tests {
         // Minimal structurally valid JPEG (SOI + SOF0 1x1 + SOS + EOI)
         let valid_jpg: Vec<u8> = vec![
             0xFF, 0xD8, // SOI
-            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, // SOF0
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+            0x00, // SOF0
             0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
             0x00, // scan byte
             0xFF, 0xD9, // EOI
         ];
         assert!(is_valid_jpeg(&valid_jpg));
         assert!(!is_valid_jpeg(&[0xFF, 0xD8, 0x00, 0xFF, 0xD9])); // missing SOF/SOS
-        assert!(mask_camera_log("rtsp://user:secret@10.0.0.5/live", "rtsp://user:secret@10.0.0.5/live").contains("<camera>"));
+        assert!(
+            mask_camera_log(
+                "rtsp://user:secret@10.0.0.5/live",
+                "rtsp://user:secret@10.0.0.5/live"
+            )
+            .contains("<camera>")
+        );
     }
 }

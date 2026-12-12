@@ -317,14 +317,16 @@ async fn run_one_pipe(
 
     let rotate_idle = candidates.len() > PIPE_COUNT;
     for device_id in candidates {
-        let Ok(Ok(mut phone)) =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_usbmuxd()).await
+        let Ok(Ok(mut phone)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_usbmuxd()).await
         else {
             continue;
         };
-        if write_all_flush(&mut phone, &encode_plist_message(&connect_plist(device_id), 2))
-            .await
-            .is_err()
+        if write_all_flush(
+            &mut phone,
+            &encode_plist_message(&connect_plist(device_id), 2),
+        )
+        .await
+        .is_err()
         {
             continue;
         }
@@ -345,14 +347,20 @@ async fn run_one_pipe(
             continue;
         };
         let auth_line = format!("AUTH {}\n", compute_auth(token, &nonce));
-        if write_all_flush(&mut phone, auth_line.as_bytes()).await.is_err() {
+        if write_all_flush(&mut phone, auth_line.as_bytes())
+            .await
+            .is_err()
+        {
             continue;
         }
         let go_line = if rotate_idle {
-            tokio::time::timeout(Duration::from_secs(30), read_line_unbuffered(&mut phone, 16))
-                .await
-                .ok()
-                .flatten()
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                read_line_unbuffered(&mut phone, 16),
+            )
+            .await
+            .ok()
+            .flatten()
         } else {
             read_line_unbuffered(&mut phone, 16).await
         };

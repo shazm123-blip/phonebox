@@ -511,6 +511,14 @@ the Android app removes everything on the phone.
 The Water intake widget stores the current local day's total and the next reminder in panel storage on that device.
 It sends no intake data to the desktop agent or an external service.
 
+**macOS Rust Agent.** The WorkBuddy and Hermes switches below apply independently. The Rust Agent reuses a
+work summary for up to two seconds between requests. A change to these switches invalidates that summary on the
+next request. With WorkBuddy sessions enabled, it checks transcript metadata and reads at most the last
+512 KiB of each transcript modified within the last three hours. It discards incomplete leading records.
+A live status row keeps the workspace folder name. A transcript-only row may use a chat title when sharing
+is enabled. Older files may be opened to check their metadata but their contents are skipped. The variable
+transcript window and file-by-file caching described below apply to the .NET Agent.
+
 WorkBuddy sessions and phone approvals are off by default. When enabled, WorkBuddy session cards use local status files,
 the chat transcripts beside them and workspace names. The status files are read first, and a chat whose status row is
 listed wins — a listed row is never replaced by its transcript, but while chat-title sharing is on the row may be

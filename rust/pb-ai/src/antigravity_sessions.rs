@@ -195,8 +195,8 @@ impl AntigravitySessionCache {
 
             let mut project = "Antigravity".to_string();
             if cand.is_cli {
-                let map = cli_projects
-                    .get_or_insert_with(|| self.read_cli_projects(&cli_root, now_inst));
+                let map =
+                    cli_projects.get_or_insert_with(|| self.read_cli_projects(&cli_root, now_inst));
                 if let Some(mapped) = map.get(&cand.conv_id)
                     && !mapped.is_empty()
                 {
@@ -205,8 +205,7 @@ impl AntigravitySessionCache {
             }
 
             let title = if share_titles {
-                ann.title
-                    .filter(|t| !t.is_empty() && t != &project)
+                ann.title.filter(|t| !t.is_empty() && t != &project)
             } else {
                 None
             };
@@ -232,9 +231,8 @@ impl AntigravitySessionCache {
             let input = has_tokens.then(|| details.input_tokens.unwrap_or(0));
             let output = has_tokens.then(|| details.output_tokens.unwrap_or(0));
             let cached = has_tokens.then(|| details.cached_input_tokens.unwrap_or(0));
-            let total = has_tokens.then(|| {
-                input.unwrap_or(0) + output.unwrap_or(0) + cached.unwrap_or(0)
-            });
+            let total =
+                has_tokens.then(|| input.unwrap_or(0) + output.unwrap_or(0) + cached.unwrap_or(0));
 
             if seen_ids.insert(cand.conv_id.clone()) {
                 emitted.push(AgentSession {
@@ -281,7 +279,8 @@ impl AntigravitySessionCache {
         self.details.retain(|k, _| active_paths.contains(k));
         self.headers.retain(|k, _| active_paths.contains(k));
         self.truncated.retain(|k, _| active_paths.contains(k));
-        self.annotations.retain(|k, _| active_annotations.contains(k));
+        self.annotations
+            .retain(|k, _| active_annotations.contains(k));
 
         emitted.sort_by_key(|s| std::cmp::Reverse(s.since));
         out.extend(emitted.into_iter().take(AGY_MAX_SESSIONS));
@@ -602,9 +601,7 @@ pub fn parse_pbtxt_annotation(raw_text: &str, read_title: bool) -> (bool, Option
                         }
                         skip_ws_and_comments(&chars, &mut i);
                     }
-                    if read_title
-                        && let Some(clean) = sanitize_title(&combined)
-                    {
+                    if read_title && let Some(clean) = sanitize_title(&combined) {
                         title = Some(clean);
                     }
                 }
@@ -776,7 +773,10 @@ fn parse_cli_history_projects(path: &Path) -> HashMap<String, String> {
         };
     }
     while pos < read {
-        let nl = slice[pos..].iter().position(|&b| b == b'\n').map(|r| pos + r);
+        let nl = slice[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|r| pos + r);
         let end = nl.unwrap_or(read);
         if end > pos {
             let mut line = &slice[pos..end];
@@ -895,10 +895,11 @@ fn read_details(path: &Path, previous: Option<&AgyDetails>, has_prior_chunks: bo
     };
 
     let mut parse_from = 0usize;
-    if jumped && start > 0 {
-        if let Some(first_nl) = data[..=last_nl].iter().position(|&b| b == b'\n') {
-            parse_from = first_nl + 1;
-        }
+    if jumped
+        && start > 0
+        && let Some(first_nl) = data[..=last_nl].iter().position(|&b| b == b'\n')
+    {
+        parse_from = first_nl + 1;
     }
 
     let has_trailing_partial = last_nl < read - 1;
@@ -963,8 +964,7 @@ fn read_details(path: &Path, previous: Option<&AgyDetails>, has_prior_chunks: bo
                             let outp = rec.get("output_tokens").and_then(Value::as_i64);
                             let cache = rec.get("cache_read_tokens").and_then(Value::as_i64);
                             if inp.is_some() || outp.is_some() || cache.is_some() {
-                                input_tokens =
-                                    Some(input_tokens.unwrap_or(0) + inp.unwrap_or(0));
+                                input_tokens = Some(input_tokens.unwrap_or(0) + inp.unwrap_or(0));
                                 output_tokens =
                                     Some(output_tokens.unwrap_or(0) + outp.unwrap_or(0));
                                 cached_input_tokens =

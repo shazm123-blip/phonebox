@@ -32,10 +32,7 @@ pub mod port {
         if !allowed {
             return None;
         }
-        let ext = file
-            .rsplit_once('.')
-            .map(|(_, e)| e)
-            .unwrap_or("");
+        let ext = file.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         Some(match ext {
             "html" => "text/html; charset=utf-8",
             "js" => "text/javascript; charset=utf-8",
@@ -103,11 +100,26 @@ mod tests {
 
     #[test]
     fn panel_allowlist_matches_csharp() {
-        assert_eq!(panel_content_type("index.html"), Some("text/html; charset=utf-8"));
-        assert_eq!(panel_content_type("main.js"), Some("text/javascript; charset=utf-8"));
-        assert_eq!(panel_content_type("style.css"), Some("text/css; charset=utf-8"));
-        assert_eq!(panel_content_type("widgets/clock.js"), Some("text/javascript; charset=utf-8"));
-        assert_eq!(panel_content_type("fonts/JetBrainsMono-Regular.woff2"), Some("font/woff2"));
+        assert_eq!(
+            panel_content_type("index.html"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            panel_content_type("main.js"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            panel_content_type("style.css"),
+            Some("text/css; charset=utf-8")
+        );
+        assert_eq!(
+            panel_content_type("widgets/clock.js"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            panel_content_type("fonts/JetBrainsMono-Regular.woff2"),
+            Some("font/woff2")
+        );
         assert_eq!(panel_content_type("fonts/foo.bar.ttf"), Some("font/ttf"));
 
         // Rejections matching PanelFiles.cs

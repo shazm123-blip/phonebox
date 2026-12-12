@@ -2,6 +2,8 @@
 //! and dual-transport local camera proxy (port 6000 TLS binary JPEG vs port 322 RTSPS via ffmpeg).
 //! Exact port of `BambuConfig.cs`, `BambuMonitor.cs`, and `BambuCamera.cs`.
 
+type PrinterTls = (TlsConnector, Arc<Mutex<Option<String>>>);
+
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
@@ -266,7 +268,8 @@ pub fn parse_bambu_config(cfg: &Map<String, Value>) -> (bool, Vec<BambuPrinter>)
                 }
             }
             let access_code = clean_access_code(field_ci(po, "accessCode").and_then(Value::as_str));
-            let fingerprint = clean_fingerprint(field_ci(po, "fingerprint").and_then(Value::as_str));
+            let fingerprint =
+                clean_fingerprint(field_ci(po, "fingerprint").and_then(Value::as_str));
             printers.push(BambuPrinter {
                 name: final_name,
                 host,
@@ -287,10 +290,7 @@ pub fn resolve_bambu_local_sync(host: &str, port: u16) -> Result<IpAddr, &'stati
             Ok(ip)
         };
     }
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| "dns")?
-        .collect();
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(|_| "dns")?.collect();
     if addrs.is_empty() {
         return Err("dns");
     }
@@ -322,10 +322,10 @@ impl ServerCertVerifier for BambuPinVerifier {
         let digest = Sha256::digest(end_entity.as_ref());
         let hex_fp = hex::encode(digest);
         *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(hex_fp);
-        if let Some(pin) = self.expected {
-            if !bool::from(digest.as_slice().ct_eq(&pin)) {
-                return Err(rustls::Error::General("bambu-pin-mismatch".to_string()));
-            }
+        if let Some(pin) = self.expected
+            && !bool::from(digest.as_slice().ct_eq(&pin))
+        {
+            return Err(rustls::Error::General("bambu-pin-mismatch".to_string()));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -376,9 +376,7 @@ impl ServerCertVerifier for BambuPinVerifier {
 }
 
 #[allow(deprecated)]
-fn bambu_tls_connector(
-    pin_hex: Option<&str>,
-) -> Result<(TlsConnector, Arc<Mutex<Option<String>>>), &'static str> {
+fn bambu_tls_connector(pin_hex: Option<&str>) -> Result<PrinterTls, &'static str> {
     let expected = match pin_hex {
         Some(h) => {
             let b = hex::decode(h).map_err(|_| "config")?;
@@ -392,14 +390,13 @@ fn bambu_tls_connector(
         expected,
         seen: Arc::clone(&seen),
     });
-    let cfg = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| "tls")?
-    .dangerous()
-    .with_custom_certificate_verifier(verifier)
-    .with_no_client_auth();
+    let cfg =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| "tls")?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
     Ok((TlsConnector::from(Arc::new(cfg)), seen))
 }
 
@@ -603,7 +600,11 @@ fn parse_bambu_i64(v: Option<&Value>) -> Option<i64> {
     val.as_i64().or_else(|| {
         val.as_str()
             .and_then(|s| s.trim().parse::<i64>().ok())
-            .or_else(|| val.as_f64().filter(|d| d.is_finite()).map(|d| d.round() as i64))
+            .or_else(|| {
+                val.as_f64()
+                    .filter(|d| d.is_finite())
+                    .map(|d| d.round() as i64)
+            })
     })
 }
 
@@ -730,9 +731,7 @@ impl BambuReport {
         Some(BambuJob {
             status: self.status.clone(),
             percent: self.percent,
-            remaining_min: self
-                .remaining_min
-                .map(|m| (m * 100.0).round() / 100.0),
+            remaining_min: self.remaining_min.map(|m| (m * 100.0).round() / 100.0),
             remaining_at: self.remaining_at,
             layer: self.layer,
             layers: self.layers,
@@ -875,16 +874,15 @@ impl BambuMonitor {
             clean_fingerprint(field_ci(sent, "fingerprint").and_then(Value::as_str));
 
         // Cross-cert pin rule: omitted accessCode only reuses stored code when stored printer ALSO has a pin!
-        if !typed_code {
-            if let Some(sp) = stored
+        if !typed_code
+            && let Some(sp) = stored
                 .iter()
                 .find(|p| p.serial == serial && p.host.eq_ignore_ascii_case(&host))
-                && let (Some(sc), Some(sf)) = (sp.access_code.as_ref(), sp.fingerprint.as_ref())
-            {
-                access_code = Some(sc.clone());
-                if fingerprint.is_none() {
-                    fingerprint = Some(sf.clone());
-                }
+            && let (Some(sc), Some(sf)) = (sp.access_code.as_ref(), sp.fingerprint.as_ref())
+        {
+            access_code = Some(sc.clone());
+            if fingerprint.is_none() {
+                fingerprint = Some(sf.clone());
             }
         }
 
@@ -984,9 +982,7 @@ impl BambuMonitor {
             let pkt = build_connect_pkt(&cid, "bblp", &code, 30);
             tls.write_all(&pkt).await.map_err(|_| "protocol")?;
             tls.flush().await.map_err(|_| "protocol")?;
-            let (hdr, body) = read_mqtt_packet(&mut tls)
-                .await
-                .map_err(|_| "protocol")?;
+            let (hdr, body) = read_mqtt_packet(&mut tls).await.map_err(|_| "protocol")?;
             if (hdr & 0xF0) != 0x20 || body.len() < 2 {
                 return Err("protocol");
             }
@@ -1159,16 +1155,9 @@ async fn run_bambu_worker(
         };
 
         let started_up = Instant::now();
-        let (err_kind, was_connected) = run_bambu_mqtt_session(
-            &printer,
-            &sig,
-            code,
-            pin,
-            &links,
-            &mut cancel_rx,
-            global_sd,
-        )
-        .await;
+        let (err_kind, was_connected) =
+            run_bambu_mqtt_session(&printer, &sig, code, pin, &links, &mut cancel_rx, global_sd)
+                .await;
 
         if *cancel_rx.borrow() || *global_sd.borrow() {
             break;
@@ -1205,13 +1194,14 @@ async fn run_bambu_mqtt_session(
     global_sd: &mut watch::Receiver<bool>,
 ) -> (&'static str, bool) {
     let h = printer.host.clone();
-    let ip = match tokio::task::spawn_blocking(move || resolve_bambu_local_sync(&h, BAMBU_MQTT_PORT))
-        .await
-    {
-        Ok(Ok(ip)) => ip,
-        Ok(Err(ek)) => return (ek, false),
-        Err(_) => return ("other", false),
-    };
+    let ip =
+        match tokio::task::spawn_blocking(move || resolve_bambu_local_sync(&h, BAMBU_MQTT_PORT))
+            .await
+        {
+            Ok(Ok(ip)) => ip,
+            Ok(Err(ek)) => return (ek, false),
+            Err(_) => return ("other", false),
+        };
 
     let Ok((connector, seen_arc)) = bambu_tls_connector(Some(pin)) else {
         return ("config", false);
@@ -1264,7 +1254,8 @@ async fn run_bambu_mqtt_session(
         if (shdr & 0xF0) != 0x90 || sbody.len() < 3 || sbody[2] >= 0x80 {
             return Err("config");
         }
-        let pushall = br#"{"pushing":{"sequence_id":"0","command":"pushall","version":1,"push_target":1}}"#;
+        let pushall =
+            br#"{"pushing":{"sequence_id":"0","command":"pushall","version":1,"push_target":1}}"#;
         let pub_pkt = build_publish_qos0(&req_topic, pushall);
         tls.write_all(&pub_pkt).await.map_err(|_| "protocol")?;
         tls.flush().await.map_err(|_| "protocol")?;
@@ -1486,9 +1477,11 @@ impl BambuCamera {
             spawn_bambu_camera_race(
                 Arc::clone(&self.feeds),
                 name,
-                host,
-                serial,
-                code,
+                CameraSource {
+                    host,
+                    serial,
+                    access_code: code,
+                },
                 gen_id,
                 ffmpeg_cfg.clone(),
                 rx,
@@ -1521,9 +1514,12 @@ impl BambuCamera {
         let Some(wkey) = widget_key.map(str::trim).filter(|s| !s.is_empty()) else {
             return BambuCameraReply::Error(404, "unknown");
         };
-        let Some(opts) =
-            pb_config::widget_edits::find_panel_widget_options(&live, device_id, Some(wkey), "bambu")
-        else {
+        let Some(opts) = pb_config::widget_edits::find_panel_widget_options(
+            &live,
+            device_id,
+            Some(wkey),
+            "bambu",
+        ) else {
             return BambuCameraReply::Error(404, "unknown");
         };
         let cam_mode = opts
@@ -1633,9 +1629,11 @@ impl BambuCamera {
             spawn_bambu_camera_race(
                 Arc::clone(&self.feeds),
                 key,
-                host,
-                serial,
-                code,
+                CameraSource {
+                    host,
+                    serial,
+                    access_code: code,
+                },
                 gen_id,
                 ffmpeg_cfg,
                 rx,
@@ -1645,12 +1643,20 @@ impl BambuCamera {
     }
 }
 
-fn spawn_bambu_camera_race(
-    feeds: Arc<Mutex<HashMap<String, CamFeed>>>,
-    key: String,
+struct CameraSource {
     host: String,
     serial: String,
     access_code: String,
+}
+
+fn spawn_bambu_camera_race(
+    feeds: Arc<Mutex<HashMap<String, CamFeed>>>,
+    key: String,
+    CameraSource {
+        host,
+        serial,
+        access_code,
+    }: CameraSource,
     gen_id: u64,
     ffmpeg_cfg: Option<String>,
     mut cancel_rx: watch::Receiver<bool>,
@@ -1695,7 +1701,20 @@ fn spawn_bambu_camera_race(
         let mut sd1 = cancel_rx.clone();
         let j_win = win_rtsp_tx.clone();
         let t_jpeg = tokio::spawn(async move {
-            let err = run_bambu_jpeg_stream(ip, &s1, &c1, &f1, &k1, gen_id, &j_win, &mut sd1, &mut win_jpeg_rx).await;
+            let err = run_bambu_jpeg_stream(
+                ip,
+                &s1,
+                &c1,
+                CameraTarget {
+                    feeds: &f1,
+                    key: &k1,
+                    gen_id,
+                },
+                &j_win,
+                &mut sd1,
+                &mut win_jpeg_rx,
+            )
+            .await;
             let mut g = f1.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(f) = g.get_mut(&k1)
                 && f.generation == gen_id
@@ -1711,7 +1730,20 @@ fn spawn_bambu_camera_race(
         let mut sd2 = cancel_rx.clone();
         let r_win = win_jpeg_tx.clone();
         let t_rtsp = tokio::spawn(async move {
-            let err = run_bambu_rtsps_stream(ip, &c2, ffmpeg_cfg.as_deref(), &f2, &k2, gen_id, &r_win, &mut sd2, &mut win_rtsp_rx).await;
+            let err = run_bambu_rtsps_stream(
+                ip,
+                &c2,
+                ffmpeg_cfg.as_deref(),
+                CameraTarget {
+                    feeds: &f2,
+                    key: &k2,
+                    gen_id,
+                },
+                &r_win,
+                &mut sd2,
+                &mut win_rtsp_rx,
+            )
+            .await;
             let mut g = f2.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(f) = g.get_mut(&k2)
                 && f.generation == gen_id
@@ -1739,13 +1771,17 @@ fn build_bambu_jpeg_login_packet(access_code: &str) -> [u8; 80] {
     pkt
 }
 
+struct CameraTarget<'a> {
+    feeds: &'a Arc<Mutex<HashMap<String, CamFeed>>>,
+    key: &'a str,
+    gen_id: u64,
+}
+
 async fn run_bambu_jpeg_stream(
     ip: IpAddr,
     serial: &str,
     access_code: &str,
-    feeds: &Arc<Mutex<HashMap<String, CamFeed>>>,
-    key: &str,
-    gen_id: u64,
+    CameraTarget { feeds, key, gen_id }: CameraTarget<'_>,
     cancel_other: &watch::Sender<bool>,
     cancel_rx: &mut watch::Receiver<bool>,
     lost_rx: &mut watch::Receiver<bool>,
@@ -1838,9 +1874,7 @@ async fn run_bambu_rtsps_stream(
     ip: IpAddr,
     access_code: &str,
     ffmpeg_cfg: Option<&str>,
-    feeds: &Arc<Mutex<HashMap<String, CamFeed>>>,
-    key: &str,
-    gen_id: u64,
+    CameraTarget { feeds, key, gen_id }: CameraTarget<'_>,
     cancel_other: &watch::Sender<bool>,
     cancel_rx: &mut watch::Receiver<bool>,
     lost_rx: &mut watch::Receiver<bool>,
@@ -1972,7 +2006,10 @@ mod tests {
 
     #[test]
     fn merges_bambu_reports_h2_packed_temps_and_splits_jpegs() {
-        assert_eq!(clean_serial(Some(" 01p00a1234 ")).as_deref(), Some("01P00A1234"));
+        assert_eq!(
+            clean_serial(Some(" 01p00a1234 ")).as_deref(),
+            Some("01P00A1234")
+        );
         assert!(clean_serial(Some("01P/BAD#")).is_none());
         assert_eq!(
             clean_fingerprint(Some("AA:BB-cc 00".repeat(8).as_str())).map(|s| s.len()),
@@ -2006,7 +2043,11 @@ mod tests {
         assert_eq!(job.error_code, None);
 
         // Leaving RUNNING deducts elapsed time cleanly
-        assert!(rep_x1.merge(&json!({"print": {"gcode_state": "PAUSE"}}), "00M00A0001", 190_000));
+        assert!(rep_x1.merge(
+            &json!({"print": {"gcode_state": "PAUSE"}}),
+            "00M00A0001",
+            190_000
+        ));
         let job2 = rep_x1.to_job().unwrap();
         assert_eq!(job2.status.as_deref(), Some("PAUSE"));
         assert_eq!(job2.remaining_min, Some(98.5));
@@ -2045,7 +2086,10 @@ mod tests {
 
         let mut sp = JpegSplitter::new(1024);
         let mut frames = Vec::new();
-        sp.push(&[0x00, 0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9, 0xFF, 0xD8, 0x33], |f| frames.push(f));
+        sp.push(
+            &[0x00, 0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9, 0xFF, 0xD8, 0x33],
+            |f| frames.push(f),
+        );
         sp.push(&[0xFF, 0xD9], |f| frames.push(f));
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0], vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]);

@@ -12,10 +12,12 @@ mod tests {
     fn self_signed_cert_pfx_roundtrip_and_rustls_config() {
         let generated = cert::generate_self_signed("test-mac").expect("generate cert");
         assert_eq!(generated.fingerprint.len(), 64);
-        assert!(generated
-            .fingerprint
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert!(
+            generated
+                .fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
 
         let pfx = cert::export_pfx_bytes(&generated).expect("export pfx");
         let reloaded = cert::load_pfx_bytes(&pfx).expect("reload pfx");
@@ -44,7 +46,14 @@ mod tests {
             webhook_token: "hook-key".to_string(),
         };
         assert_eq!(
-            lan::authorize_request(&cfg, "GET", "/api/state", "", Some("Bearer phone-key"), None),
+            lan::authorize_request(
+                &cfg,
+                "GET",
+                "/api/state",
+                "",
+                Some("Bearer phone-key"),
+                None
+            ),
             lan::LanAccess::Phone
         );
         assert_eq!(
@@ -56,7 +65,14 @@ mod tests {
             lan::LanAccess::PairingClaim
         );
         assert_eq!(
-            lan::authorize_request(&cfg, "GET", "/api/settings", "", Some("Bearer phone-key"), None),
+            lan::authorize_request(
+                &cfg,
+                "GET",
+                "/api/settings",
+                "",
+                Some("Bearer phone-key"),
+                None
+            ),
             lan::LanAccess::Denied
         );
         // Shared key demotes token to webhook-only
@@ -70,7 +86,14 @@ mod tests {
             lan::LanAccess::Denied
         );
         assert_eq!(
-            lan::authorize_request(&shared, "POST", "/api/notify", "", Some("Bearer same"), None),
+            lan::authorize_request(
+                &shared,
+                "POST",
+                "/api/notify",
+                "",
+                Some("Bearer same"),
+                None
+            ),
             lan::LanAccess::Webhook
         );
 
@@ -124,7 +147,14 @@ mod tests {
             lan::LanAccess::Denied
         );
         assert_eq!(
-            lan::authorize_request(&cfg, "GET", "/api/pets/cat", "", Some("Bearer phone-key"), None),
+            lan::authorize_request(
+                &cfg,
+                "GET",
+                "/api/pets/cat",
+                "",
+                Some("Bearer phone-key"),
+                None
+            ),
             lan::LanAccess::Phone
         );
         assert_eq!(
@@ -162,7 +192,14 @@ mod tests {
             "/api/phone-mic/setup",
         ] {
             assert_eq!(
-                lan::authorize_request(&cfg, "POST", local_only, "", Some("Bearer phone-key"), None),
+                lan::authorize_request(
+                    &cfg,
+                    "POST",
+                    local_only,
+                    "",
+                    Some("Bearer phone-key"),
+                    None
+                ),
                 lan::LanAccess::Denied,
                 "must block over LAN: {local_only}"
             );

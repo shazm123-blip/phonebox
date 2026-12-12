@@ -61,7 +61,9 @@ fn hook_config_resp(res: Result<(), String>) -> Response {
 }
 
 async fn read_json_body(req: Request) -> Option<Value> {
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.ok()?;
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+        .await
+        .ok()?;
     serde_json::from_slice::<Value>(&bytes).ok()
 }
 
@@ -70,7 +72,10 @@ fn optional_hook_output(output: Option<Value>) -> Response {
         Some(v) => json_resp(StatusCode::OK, &v),
         None => Response::builder()
             .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))
+            .header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::OK.into_response()),
     }
@@ -158,12 +163,20 @@ pub async fn get_claude_hook(State(st): State<AiState>) -> Response {
 
 pub async fn post_claude_hook(State(st): State<AiState>) -> Response {
     let (live, _) = st.config.get_live();
-    hook_config_resp(pb_ai::hooks::claude_configure_all(true, st.local_port, &live))
+    hook_config_resp(pb_ai::hooks::claude_configure_all(
+        true,
+        st.local_port,
+        &live,
+    ))
 }
 
 pub async fn delete_claude_hook(State(st): State<AiState>) -> Response {
     let (live, _) = st.config.get_live();
-    hook_config_resp(pb_ai::hooks::claude_configure_all(false, st.local_port, &live))
+    hook_config_resp(pb_ai::hooks::claude_configure_all(
+        false,
+        st.local_port,
+        &live,
+    ))
 }
 
 pub async fn get_codex_hook() -> Response {
@@ -355,13 +368,9 @@ pub async fn post_hook_workbuddy_permission(State(st): State<AiState>, req: Requ
     let Some(input) = read_json_body(req).await else {
         return optional_hook_output(None);
     };
-    let out = pb_ai::hooks::handle_workbuddy_permission(
-        &input,
-        &st.config,
-        &st.approvals,
-        &st.sessions,
-    )
-    .await;
+    let out =
+        pb_ai::hooks::handle_workbuddy_permission(&input, &st.config, &st.approvals, &st.sessions)
+            .await;
     optional_hook_output(out)
 }
 
@@ -370,7 +379,8 @@ pub async fn post_hook_claude_stop(State(st): State<AiState>, req: Request) -> R
     let Some(input) = read_json_body(req).await else {
         return optional_hook_output(None);
     };
-    let out = pb_ai::hooks::handle_claude_stop(&input, &st.config, &st.approvals, &st.sessions).await;
+    let out =
+        pb_ai::hooks::handle_claude_stop(&input, &st.config, &st.approvals, &st.sessions).await;
     optional_hook_output(out)
 }
 
@@ -390,13 +400,9 @@ pub async fn post_hook_workbuddy_elicitation(State(st): State<AiState>, req: Req
     let Some(input) = read_json_body(req).await else {
         return optional_hook_output(None);
     };
-    let out = pb_ai::hooks::handle_workbuddy_elicitation(
-        &input,
-        &st.config,
-        &st.approvals,
-        &st.sessions,
-    )
-    .await;
+    let out =
+        pb_ai::hooks::handle_workbuddy_elicitation(&input, &st.config, &st.approvals, &st.sessions)
+            .await;
     optional_hook_output(out)
 }
 

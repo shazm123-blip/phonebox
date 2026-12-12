@@ -43,7 +43,10 @@ mod tests {
             seen.push(String::from_utf8_lossy(line).into_owned());
         });
         assert_eq!(seen, vec!["line1", "line3"]);
-        assert_eq!(consumed as usize, b"line1\n0123456789overflow\nline3\n".len());
+        assert_eq!(
+            consumed as usize,
+            b"line1\n0123456789overflow\nline3\n".len()
+        );
     }
 
     #[test]
@@ -116,8 +119,14 @@ mod tests {
         p_only.extra = Some("Limit reached".to_string());
         assert_eq!(quotas::rolled(p_only, 2500).extra, None);
         let json_str = serde_json::to_string(&r).expect("json");
-        assert!(json_str.contains("\"percent\":100,"), "no .0 on integer percent: {json_str}");
-        assert!(json_str.contains("\"percent\":0,"), "no .0 on 0 percent: {json_str}");
+        assert!(
+            json_str.contains("\"percent\":100,"),
+            "no .0 on integer percent: {json_str}"
+        );
+        assert!(
+            json_str.contains("\"percent\":0,"),
+            "no .0 on 0 percent: {json_str}"
+        );
 
         let mon = quotas::QuotaMonitor::new();
         let resp = mon.api_response();
@@ -187,7 +196,10 @@ mod tests {
         ];
         for (file, actual_val) in checks {
             assert!(
-                actual_val.get("installed").and_then(|v| v.as_bool()).is_some(),
+                actual_val
+                    .get("installed")
+                    .and_then(|v| v.as_bool())
+                    .is_some(),
                 "missing installed bool for {file}"
             );
             let recorded_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -207,10 +219,16 @@ mod tests {
         std::fs::write(&claude_f, r#"{"theme":"dark"}"#).expect("seed");
         hooks::configure_claude_style(true, 8765, 120, &claude_f, hooks::CLAUDE_ENDPOINT)
             .expect("install");
-        assert!(hooks::claude_style_installed(&claude_f, hooks::CLAUDE_ENDPOINT));
+        assert!(hooks::claude_style_installed(
+            &claude_f,
+            hooks::CLAUDE_ENDPOINT
+        ));
         hooks::configure_claude_style(false, 8765, 120, &claude_f, hooks::CLAUDE_ENDPOINT)
             .expect("remove");
-        assert!(!hooks::claude_style_installed(&claude_f, hooks::CLAUDE_ENDPOINT));
+        assert!(!hooks::claude_style_installed(
+            &claude_f,
+            hooks::CLAUDE_ENDPOINT
+        ));
 
         let cursor_f = tmp.join("hooks.json");
         hooks::cursor_configure(true, 8765, 120, &cursor_f).expect("cursor install");
@@ -457,7 +475,10 @@ mod tests {
         )
         .expect("write cfg_q");
         let cfg_q = Arc::new(pb_config::ConfigStore::new(cfg_q_path));
-        let appr_q = approvals::ApprovalStore::new(pb_push::PushStore::new(tmp.join("data_q.json")), Arc::clone(&cfg_q));
+        let appr_q = approvals::ApprovalStore::new(
+            pb_push::PushStore::new(tmp.join("data_q.json")),
+            Arc::clone(&cfg_q),
+        );
         let sess_q = sessions::SessionMonitor::new(Arc::clone(&cfg_q));
         appr_q.mark_phone_seen();
 
@@ -520,7 +541,10 @@ mod tests {
         assert!(wb_cards[0].always);
         assert!(appr_q.decide(&wb_cards[0].id, "deny", None));
         let wb_perm_res = wb_perm_task.await.expect("join wbp").expect("wbp json");
-        assert_eq!(wb_perm_res["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert_eq!(
+            wb_perm_res["hookSpecificOutput"]["decision"]["behavior"],
+            "deny"
+        );
         assert_eq!(
             wb_perm_res["hookSpecificOutput"]["decision"]["message"],
             "Denied from the PhoneBox panel."

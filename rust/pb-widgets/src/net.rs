@@ -52,9 +52,10 @@ pub enum FetchError {
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FetchError::Dns(m) | FetchError::Tls(m) | FetchError::Refused(m) | FetchError::Other(m) => {
-                f.write_str(m)
-            }
+            FetchError::Dns(m)
+            | FetchError::Tls(m)
+            | FetchError::Refused(m)
+            | FetchError::Other(m) => f.write_str(m),
             FetchError::BlockedIp => f.write_str("blocked target address"),
             FetchError::Timeout => f.write_str("request timed out"),
             FetchError::TooLarge => f.write_str("response too large"),
@@ -96,7 +97,11 @@ pub fn is_feed_allowed_address(ip: IpAddr, allow_private: bool) -> bool {
 
 /// Exact port of `FeedHttp.IsLocalName` (`FeedMonitor.cs`).
 pub fn is_local_hostname(host: &str) -> bool {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if h.is_empty() {
         return false;
     }
@@ -107,9 +112,16 @@ pub fn is_local_hostname(host: &str) -> bool {
         return true;
     }
     let lc = h.to_ascii_lowercase();
-    [".local", ".lan", ".home", ".internal", ".home.arpa", ".ts.net"]
-        .iter()
-        .any(|suf| lc.ends_with(suf))
+    [
+        ".local",
+        ".lan",
+        ".home",
+        ".internal",
+        ".home.arpa",
+        ".ts.net",
+    ]
+    .iter()
+    .any(|suf| lc.ends_with(suf))
 }
 
 fn unwrap_v4_mapped(ip: IpAddr) -> IpAddr {
@@ -171,7 +183,8 @@ fn is_public_v6(v6: Ipv6Addr) -> bool {
         return false;
     }
     // 2001:0002:0000::/48 (benchmarking)
-    if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00 {
+    if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00
+    {
         return false;
     }
     // 2001:0db8::/32 (documentation)
@@ -436,12 +449,22 @@ fn run_curl_process(
 
 fn classify_curl_exit(exit: i32, msg: String) -> FetchError {
     match exit {
-        6 => FetchError::Dns(if msg.is_empty() { "DNS resolution failed".into() } else { msg }),
-        7 => FetchError::Refused(if msg.is_empty() { "connection refused".into() } else { msg }),
+        6 => FetchError::Dns(if msg.is_empty() {
+            "DNS resolution failed".into()
+        } else {
+            msg
+        }),
+        7 => FetchError::Refused(if msg.is_empty() {
+            "connection refused".into()
+        } else {
+            msg
+        }),
         28 => FetchError::Timeout,
-        35 | 51 | 58 | 60 | 77 | 83 | 90 | 91 => {
-            FetchError::Tls(if msg.is_empty() { "TLS error".into() } else { msg })
-        }
+        35 | 51 | 58 | 60 | 77 | 83 | 90 | 91 => FetchError::Tls(if msg.is_empty() {
+            "TLS error".into()
+        } else {
+            msg
+        }),
         _ => FetchError::Other(if msg.is_empty() {
             format!("curl exit {exit}")
         } else {
@@ -499,7 +522,9 @@ fn parse_raw_http_response(raw: &[u8]) -> Result<RawHttpResponse, FetchError> {
             rest = tail;
             continue;
         }
-        if status_line.to_ascii_lowercase().contains("connection established")
+        if status_line
+            .to_ascii_lowercase()
+            .contains("connection established")
             && tail.starts_with(b"HTTP/")
         {
             rest = tail;
@@ -744,12 +769,24 @@ mod tests {
         assert!(!is_public_address("2002:0a00:0001::1".parse().unwrap()));
         assert!(is_public_address("2606:4700:4700::1111".parse().unwrap()));
 
-        assert!(is_feed_allowed_address("192.168.1.50".parse().unwrap(), true));
-        assert!(is_feed_allowed_address("100.100.1.2".parse().unwrap(), true));
+        assert!(is_feed_allowed_address(
+            "192.168.1.50".parse().unwrap(),
+            true
+        ));
+        assert!(is_feed_allowed_address(
+            "100.100.1.2".parse().unwrap(),
+            true
+        ));
         assert!(is_feed_allowed_address("fd12::1".parse().unwrap(), true));
-        assert!(!is_feed_allowed_address("192.168.1.50".parse().unwrap(), false));
+        assert!(!is_feed_allowed_address(
+            "192.168.1.50".parse().unwrap(),
+            false
+        ));
         assert!(!is_feed_allowed_address("127.0.0.1".parse().unwrap(), true));
-        assert!(!is_feed_allowed_address("169.254.1.1".parse().unwrap(), true));
+        assert!(!is_feed_allowed_address(
+            "169.254.1.1".parse().unwrap(),
+            true
+        ));
 
         assert!(is_local_hostname("nas.local"));
         assert!(is_local_hostname("freshrss"));

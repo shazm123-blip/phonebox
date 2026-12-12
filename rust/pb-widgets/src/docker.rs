@@ -191,7 +191,11 @@ fn run_cli_sync(cli: &Path, args: &[&str], timeout: Duration) -> (i32, String, S
         });
     }
     let Ok(mut child) = cmd.spawn() else {
-        return (-1, String::new(), "failed to launch docker/podman".to_string());
+        return (
+            -1,
+            String::new(),
+            "failed to launch docker/podman".to_string(),
+        );
     };
     let pid = child.id() as libc::pid_t;
     let out_pipe = child.stdout.take();
@@ -259,7 +263,8 @@ impl DockerMonitor {
     }
 
     pub async fn snapshot(self: &Arc<Self>) -> DockerResponse {
-        self.last_request_ms.store(monotonic_ms(), Ordering::Relaxed);
+        self.last_request_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
         let updated = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.snap.updated
@@ -313,10 +318,7 @@ impl DockerMonitor {
         let (known, cli) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let known = g.snap.containers.iter().any(|c| c.id == id);
-            let cli = g
-                .active_cli
-                .clone()
-                .or_else(|| all_clis().first().cloned());
+            let cli = g.active_cli.clone().or_else(|| all_clis().first().cloned());
             (known, cli)
         };
         if !known {
@@ -341,7 +343,8 @@ impl DockerMonitor {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.stats_at = None;
         }
-        self.last_request_ms.store(monotonic_ms(), Ordering::Relaxed);
+        self.last_request_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
         if let Ok(Ok(_permit)) =
             tokio::time::timeout(ACT_REFRESH_WAIT, self.gate.clone().acquire_owned()).await
         {
@@ -375,8 +378,11 @@ impl DockerMonitor {
             return;
         };
 
-        let (mut code, mut stdout, mut stderr) =
-            run_cli_sync(&cli, &["ps", "-a", "--format", format_arg(&cli)], CMD_TIMEOUT);
+        let (mut code, mut stdout, mut stderr) = run_cli_sync(
+            &cli,
+            &["ps", "-a", "--format", format_arg(&cli)],
+            CMD_TIMEOUT,
+        );
 
         if code != 0 && clis.len() > 1 {
             for alt in clis {
@@ -490,7 +496,8 @@ impl DockerMonitor {
                 if active {
                     if let Ok(_permit) = me.gate.clone().try_acquire_owned() {
                         let m = Arc::clone(&me);
-                        let _ = tokio::task::spawn_blocking(move || m.refresh_core_sync(true)).await;
+                        let _ =
+                            tokio::task::spawn_blocking(move || m.refresh_core_sync(true)).await;
                     }
                     tokio::select! {
                         _ = tokio::time::sleep(POLL_ACTIVE) => {}
@@ -549,10 +556,7 @@ fn first_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Opti
 }
 
 fn format_uptime(started_secs: i64) -> Option<String> {
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs() as i64;
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     let diff = (now_secs - started_secs).max(0);
     if diff >= 86_400 {
         Some(format!("Up {} days", diff / 86_400))
@@ -600,8 +604,7 @@ fn extract_project(obj: &serde_json::Map<String, Value>) -> Option<String> {
                 for part in s.split(',') {
                     if let Some((k, v)) = part.split_once('=') {
                         let k = k.trim();
-                        if (k == "com.docker.compose.project"
-                            || k == "io.podman.compose.project")
+                        if (k == "com.docker.compose.project" || k == "io.podman.compose.project")
                             && !v.trim().is_empty()
                         {
                             return Some(v.trim().to_string());
@@ -615,10 +618,7 @@ fn extract_project(obj: &serde_json::Map<String, Value>) -> Option<String> {
     first_str(obj, &["PodName"]).map(str::to_string)
 }
 
-pub fn parse_containers(
-    raw: &str,
-    stats: &HashMap<String, ContainerStat>,
-) -> Vec<ContainerInfo> {
+pub fn parse_containers(raw: &str, stats: &HashMap<String, ContainerStat>) -> Vec<ContainerInfo> {
     let mut out = Vec::new();
     for obj in enumerate_json(raw) {
         if obj.get("IsInfra").and_then(Value::as_bool) == Some(true) {
@@ -711,8 +711,11 @@ pub fn parse_containers(
     out.sort_by(|a, b| {
         let ra = if a.state == "running" { 0u8 } else { 1u8 };
         let rb = if b.state == "running" { 0u8 } else { 1u8 };
-        ra.cmp(&rb)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        ra.cmp(&rb).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     out
 }

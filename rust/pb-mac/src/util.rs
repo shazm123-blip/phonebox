@@ -101,13 +101,7 @@ pub fn process_name_by_pid(pid: i32) -> Option<String> {
     }
     let mut path_buf = [0u8; 4096];
     // SAFETY: `proc_pidpath` writes up to `path_buf.len()` bytes of NUL-terminated path.
-    let len = unsafe {
-        proc_pidpath(
-            pid,
-            path_buf.as_mut_ptr().cast(),
-            path_buf.len() as u32,
-        )
-    };
+    let len = unsafe { proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
     if len > 0
         && let Ok(path_str) = std::str::from_utf8(&path_buf[..len as usize])
         && let Some(stem) = Path::new(path_str).file_name().and_then(|s| s.to_str())
@@ -117,13 +111,7 @@ pub fn process_name_by_pid(pid: i32) -> Option<String> {
     }
     let mut name_buf = [0u8; 256];
     // SAFETY: `proc_name` writes a NUL-terminated name up to `name_buf.len()` bytes.
-    let nlen = unsafe {
-        proc_name(
-            pid,
-            name_buf.as_mut_ptr().cast(),
-            name_buf.len() as u32,
-        )
-    };
+    let nlen = unsafe { proc_name(pid, name_buf.as_mut_ptr().cast(), name_buf.len() as u32) };
     if nlen > 0
         && let Ok(cstr) = CStr::from_bytes_until_nul(&name_buf)
         && let Ok(s) = cstr.to_str()

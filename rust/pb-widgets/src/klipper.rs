@@ -114,8 +114,11 @@ pub(crate) fn now_epoch_ms() -> i64 {
 }
 
 pub(crate) fn field_ci<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
-    obj.get(key)
-        .or_else(|| obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v))
+    obj.get(key).or_else(|| {
+        obj.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    })
 }
 
 pub(crate) fn clean_text_max(raw: Option<&str>, max_len: usize) -> Option<String> {
@@ -237,8 +240,11 @@ pub(crate) fn json_f64(v: Option<&Value>) -> Option<f64> {
 
 pub(crate) fn json_i64(v: Option<&Value>) -> Option<i64> {
     v.and_then(|x| {
-        x.as_i64()
-            .or_else(|| x.as_f64().filter(|d| d.is_finite()).map(|d| d.round() as i64))
+        x.as_i64().or_else(|| {
+            x.as_f64()
+                .filter(|d| d.is_finite())
+                .map(|d| d.round() as i64)
+        })
     })
 }
 
@@ -585,9 +591,7 @@ pub fn parse_klipper_report(
             .filter(|&est| est > 0.0)
             .and_then(|est| elapsed_raw.map(|el| (est - el).max(0.0)));
         let pace = match (p, elapsed_raw) {
-            (Some(pv), Some(el)) if pv > 0.01 && pv < 1.0 && el > 0.0 => {
-                Some(el * (1.0 - pv) / pv)
-            }
+            (Some(pv), Some(el)) if pv > 0.01 && pv < 1.0 && el > 0.0 => Some(el * (1.0 - pv) / pv),
             _ => None,
         };
         let blended = match (slicer, pace, p) {
@@ -602,8 +606,12 @@ pub fn parse_klipper_report(
     };
     let remaining_at = remaining_sec.map(|_| seen_ms);
 
-    let info = print_stats.and_then(|o| o.get("info")).and_then(Value::as_object);
-    let layer = info.and_then(|o| json_i64(o.get("current_layer"))).filter(|&n| n >= 0);
+    let info = print_stats
+        .and_then(|o| o.get("info"))
+        .and_then(Value::as_object);
+    let layer = info
+        .and_then(|o| json_i64(o.get("current_layer")))
+        .filter(|&n| n >= 0);
     let layers = info
         .and_then(|o| json_i64(o.get("total_layer")))
         .filter(|&n| n >= 0)
@@ -633,20 +641,30 @@ pub fn parse_klipper_report(
         None
     };
 
-    let bed = heater_bed.and_then(|o| json_f64(o.get("temperature"))).and_then(round1);
-    let bed_target = heater_bed.and_then(|o| json_f64(o.get("target"))).and_then(round1);
+    let bed = heater_bed
+        .and_then(|o| json_f64(o.get("temperature")))
+        .and_then(round1);
+    let bed_target = heater_bed
+        .and_then(|o| json_f64(o.get("target")))
+        .and_then(round1);
     let chamber = chamber_obj
         .and_then(|c| st.get(c))
         .and_then(Value::as_object)
         .and_then(|o| json_f64(o.get("temperature")))
         .and_then(round1);
 
-    let active_extruder = toolhead.and_then(|o| o.get("extruder")).and_then(Value::as_str);
-    let fil_exist = task_cfg.and_then(|o| o.get("filament_exist")).and_then(Value::as_array);
+    let active_extruder = toolhead
+        .and_then(|o| o.get("extruder"))
+        .and_then(Value::as_str);
+    let fil_exist = task_cfg
+        .and_then(|o| o.get("filament_exist"))
+        .and_then(Value::as_array);
     let fil_rgba = task_cfg
         .and_then(|o| o.get("filament_color_rgba"))
         .and_then(Value::as_array);
-    let fil_type = task_cfg.and_then(|o| o.get("filament_type")).and_then(Value::as_array);
+    let fil_type = task_cfg
+        .and_then(|o| o.get("filament_type"))
+        .and_then(Value::as_array);
 
     let mut tools = Vec::new();
     for ename in extruders {
@@ -660,17 +678,17 @@ pub fn parse_klipper_report(
             continue;
         };
         let target = json_f64(eo.get("target")).and_then(round1);
-        let loaded = fil_exist
-            .and_then(|a| a.get(idx))
-            .and_then(Value::as_bool)
-            != Some(false);
+        let loaded = fil_exist.and_then(|a| a.get(idx)).and_then(Value::as_bool) != Some(false);
         let color = if loaded {
             parse_rgba_hex(fil_rgba.and_then(|a| a.get(idx)).and_then(Value::as_str))
         } else {
             None
         };
         let material = if loaded {
-            clean_text_max(fil_type.and_then(|a| a.get(idx)).and_then(Value::as_str), 12)
+            clean_text_max(
+                fil_type.and_then(|a| a.get(idx)).and_then(Value::as_str),
+                12,
+            )
         } else {
             None
         };
@@ -951,8 +969,7 @@ async fn run_klipper_worker(
         let cur_query = query_str.clone();
         let cur_last_file = last_file.clone();
         let cur_meta = file_meta.clone();
-        let should_try_meta = !meta_final
-            && meta_retry_at.is_none_or(|t| Instant::now() >= t);
+        let should_try_meta = !meta_final && meta_retry_at.is_none_or(|t| Instant::now() >= t);
 
         let poll_res = tokio::task::spawn_blocking(move || {
             let (exts, ch, q) = if need_discover {
@@ -1098,11 +1115,7 @@ mod tests {
 
     #[test]
     fn dedups_names_and_parses_klipper_report_with_blended_eta() {
-        let mut names = vec![
-            "Desk".to_string(),
-            "Desk".to_string(),
-            "Desk 2".to_string(),
-        ];
+        let mut names = vec!["Desk".to_string(), "Desk".to_string(), "Desk 2".to_string()];
         dedup_printer_names(&mut names);
         assert_eq!(names, vec!["Desk", "Desk 3", "Desk 2"]);
 

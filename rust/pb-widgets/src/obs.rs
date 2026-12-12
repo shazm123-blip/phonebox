@@ -3,6 +3,8 @@
 //! stream/record/scene/mic state every 2s, and serves `/api/obs*`, `/api/obs-test`, and
 //! `/api/controls/obs*`.
 
+type PendingReplies = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -245,10 +247,13 @@ async fn open_obs_ws(raw_url: &str) -> Result<ObsWs, String> {
         "Sec-WebSocket-Protocol",
         WsHeaderValue::from_static("obswebsocket.json"),
     );
-    let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::client_async(req, stream))
-        .await
-        .map_err(|_| "OBS is not running or its WebSocket server is off".to_string())?
-        .map_err(|_| "OBS is not running or its WebSocket server is off".to_string())?;
+    let (ws, _) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::client_async(req, stream),
+    )
+    .await
+    .map_err(|_| "OBS is not running or its WebSocket server is off".to_string())?
+    .map_err(|_| "OBS is not running or its WebSocket server is off".to_string())?;
     Ok(ws)
 }
 
@@ -300,7 +305,10 @@ async fn handshake_obs(
         "rpcVersion": 1,
         "eventSubscriptions": 0,
     });
-    if let Some(auth_obj) = d.and_then(|o| o.get("authentication")).and_then(Value::as_object) {
+    if let Some(auth_obj) = d
+        .and_then(|o| o.get("authentication"))
+        .and_then(Value::as_object)
+    {
         let Some(pw) = password.filter(|s| !s.is_empty()) else {
             return Err(if for_test {
                 "OBS asks for a password".to_string()
@@ -659,7 +667,9 @@ impl ObsMonitor {
 
         let (transition, duration) = match self.call_rpc("GetCurrentSceneTransition", None).await {
             Ok(v) => (
-                v.get("transitionName").and_then(Value::as_str).map(str::to_string),
+                v.get("transitionName")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 v.get("transitionDuration").and_then(Value::as_i64),
             ),
             Err(_) => (None, None),
@@ -669,7 +679,9 @@ impl ObsMonitor {
             match self.call_rpc("GetReplayBufferStatus", None).await {
                 Ok(v) => (
                     true,
-                    v.get("outputActive").and_then(Value::as_bool).unwrap_or(false),
+                    v.get("outputActive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 ),
                 Err(_) => (false, false),
             };
@@ -678,7 +690,9 @@ impl ObsMonitor {
             match self.call_rpc("GetVirtualCamStatus", None).await {
                 Ok(v) => (
                     true,
-                    v.get("outputActive").and_then(Value::as_bool).unwrap_or(false),
+                    v.get("outputActive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 ),
                 Err(_) => (false, false),
             };
@@ -755,7 +769,10 @@ impl ObsMonitor {
         let rpc_res = match action {
             "volume" => {
                 if let (Some(v), Some(inp_id)) = (value.filter(|v| (0..=100).contains(v)), id)
-                    && state.inputs.iter().any(|i| i.id == inp_id && i.volume.is_some())
+                    && state
+                        .inputs
+                        .iter()
+                        .any(|i| i.id == inp_id && i.volume.is_some())
                 {
                     self.call_rpc(
                         "SetInputVolume",
@@ -768,7 +785,10 @@ impl ObsMonitor {
             }
             "mute" => {
                 if let (Some(en), Some(inp_id)) = (enabled, id)
-                    && state.inputs.iter().any(|i| i.id == inp_id && i.muted.is_some())
+                    && state
+                        .inputs
+                        .iter()
+                        .any(|i| i.id == inp_id && i.muted.is_some())
                 {
                     self.call_rpc(
                         "SetInputMute",
@@ -811,9 +831,10 @@ impl ObsMonitor {
             }
             "transition" => {
                 if let Some(tr) = id
-                    && state.transitions.iter().any(|t| {
-                        t.get("transitionName").and_then(Value::as_str) == Some(tr)
-                    })
+                    && state
+                        .transitions
+                        .iter()
+                        .any(|t| t.get("transitionName").and_then(Value::as_str) == Some(tr))
                 {
                     self.call_rpc(
                         "SetCurrentSceneTransition",
@@ -879,7 +900,9 @@ impl ObsMonitor {
                     continue;
                 }
 
-                let err = me.run_connection(&url, password.as_deref(), &mut shutdown).await;
+                let err = me
+                    .run_connection(&url, password.as_deref(), &mut shutdown)
+                    .await;
                 if *shutdown.borrow() {
                     break;
                 }
@@ -927,8 +950,7 @@ impl ObsMonitor {
         }
 
         let (mut ws_sink, mut ws_stream) = ws.split();
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
         let mut req_seq: u64 = 0;
 
         let (poll_stop_tx, mut poll_stop_rx) = watch::channel(false);

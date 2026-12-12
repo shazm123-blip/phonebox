@@ -2,6 +2,8 @@
 //! Zero background polling: only queries Jellyfin when `/api/jellyfin` is called and an enabled
 //! page displays a `jellyfin` widget. Enforces local-network-only addresses for plain `http://`.
 
+type UserLists = (Vec<JellyfinItem>, Vec<JellyfinItem>, Option<String>);
+
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -160,8 +162,7 @@ pub fn parse_server(raw: Option<&str>) -> Option<Url> {
     let t = raw?.trim();
     if t.is_empty()
         || t.len() > MAX_URL
-        || t.chars()
-            .any(|c| c <= ' ' || matches!(c, '?' | '#' | '\\'))
+        || t.chars().any(|c| c <= ' ' || matches!(c, '?' | '#' | '\\'))
     {
         return None;
     }
@@ -292,7 +293,13 @@ pub fn validate_jellyfin_settings(
 
 fn read_jellyfin_state(
     cfg: &serde_json::Map<String, Value>,
-) -> (bool, Option<String>, Option<String>, Option<String>, Option<Sections>) {
+) -> (
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<Sections>,
+) {
     let obj = cfg.get("jellyfin").and_then(Value::as_object);
     let enabled = obj.is_some_and(|o| matches!(o.get("enabled"), Some(Value::Bool(true))));
     let url = obj
@@ -575,7 +582,7 @@ fn fetch_lists_sync(
     user_id: &str,
     want_resume: bool,
     want_latest: bool,
-) -> Result<(Vec<JellyfinItem>, Vec<JellyfinItem>, Option<String>), &'static str> {
+) -> Result<UserLists, &'static str> {
     let mut resume = Vec::new();
     if want_resume {
         let started_res = jellyfin_get_json(
@@ -695,23 +702,23 @@ impl JellyfinMonitor {
         }
     }
 
-    fn current_job(&self) -> Result<(JobKey, Url), JellyfinSnapshot> {
+    fn current_job(&self) -> Result<(JobKey, Url), &'static str> {
         let (live, _) = self.cfg.get_cached();
         let (enabled, url_opt, key_opt, user_id, sections_opt) = read_jellyfin_state(&live);
         let Some(sections) = sections_opt else {
             self.clear_caches();
-            return Err(empty_snap("off", None));
+            return Err("off");
         };
         if !enabled {
             self.clear_caches();
-            return Err(empty_snap("off", None));
+            return Err("off");
         }
         let (Some(server), Some(key)) = (
             parse_server(url_opt.as_deref()),
             key_opt.filter(|k| usable_key(Some(k))),
         ) else {
             self.clear_caches();
-            return Err(empty_snap("setup", None));
+            return Err("setup");
         };
         Ok((
             JobKey {
@@ -737,7 +744,7 @@ impl JellyfinMonitor {
     pub async fn snapshot(&self) -> JellyfinSnapshot {
         let (job0, _) = match self.current_job() {
             Ok(v) => v,
-            Err(snap) => return snap,
+            Err(state) => return empty_snap(state, None),
         };
         {
             let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -753,7 +760,7 @@ impl JellyfinMonitor {
         for _ in 0..2 {
             let (job, server) = match self.current_job() {
                 Ok(v) => v,
-                Err(snap) => return snap,
+                Err(state) => return empty_snap(state, None),
             };
             {
                 let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -788,18 +795,17 @@ impl JellyfinMonitor {
                 } else {
                     Vec::new()
                 };
-                let (resume, latest, user_error, refreshed_lists) =
-                    if !want_resume && !want_latest {
-                        (Vec::new(), Vec::new(), None, false)
-                    } else if let Some((r, l, ue)) = cached_lists {
-                        (r, l, ue, false)
-                    } else if let Some(ref u) = uid_c {
-                        let (r, l, ue) =
-                            fetch_lists_sync(&srv_c, &key_c, u, want_resume, want_latest)?;
-                        (r, l, ue, true)
-                    } else {
-                        (Vec::new(), Vec::new(), Some("none".to_string()), false)
-                    };
+                let (resume, latest, user_error, refreshed_lists) = if !want_resume && !want_latest
+                {
+                    (Vec::new(), Vec::new(), None, false)
+                } else if let Some((r, l, ue)) = cached_lists {
+                    (r, l, ue, false)
+                } else if let Some(ref u) = uid_c {
+                    let (r, l, ue) = fetch_lists_sync(&srv_c, &key_c, u, want_resume, want_latest)?;
+                    (r, l, ue, true)
+                } else {
+                    (Vec::new(), Vec::new(), Some("none".to_string()), false)
+                };
                 Ok::<_, &'static str>((playing, resume, latest, user_error, refreshed_lists))
             })
             .await;
@@ -808,7 +814,7 @@ impl JellyfinMonitor {
             match self.current_job() {
                 Ok((now_job, _)) if now_job == job => {}
                 Ok(_) => continue,
-                Err(snap) => return snap,
+                Err(state) => return empty_snap(state, None),
             }
 
             let snap = match fetched {
@@ -948,7 +954,11 @@ impl JellyfinMonitor {
         let resolved_key = match sent_key {
             Some(k) => {
                 let t = k.trim();
-                if t.is_empty() { None } else { Some(t.to_string()) }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
             }
             None => {
                 if same_address(sent_url, stored_url.as_deref()) {
@@ -973,9 +983,10 @@ impl JellyfinMonitor {
             };
         }
 
-        let res = tokio::task::spawn_blocking(move || jellyfin_get_json(&server, &key, "Users", None))
-            .await
-            .unwrap_or(Err("other"));
+        let res =
+            tokio::task::spawn_blocking(move || jellyfin_get_json(&server, &key, "Users", None))
+                .await
+                .unwrap_or(Err("other"));
         match res {
             Ok(val) => {
                 let Some(arr) = val.as_array() else {
@@ -1042,7 +1053,10 @@ mod tests {
         assert_eq!(item.name.as_deref(), Some("One Way Out"));
         assert_eq!(item.season, Some(1));
         assert_eq!(item.episode, Some(10));
-        assert_eq!(item.poster.as_deref(), Some("22222222222222222222222222222222"));
+        assert_eq!(
+            item.poster.as_deref(),
+            Some("22222222222222222222222222222222")
+        );
         assert_eq!(item.tag.as_deref(), Some("tag123"));
         assert_eq!(item.progress, Some(42.5));
         assert_eq!(sid.as_deref(), Some("22222222222222222222222222222222"));

@@ -98,7 +98,8 @@ impl ApprovalStore {
     }
 
     pub fn mark_phone_seen(&self) {
-        self.phone_last_seen_ms.store(now_epoch_ms(), Ordering::Relaxed);
+        self.phone_last_seen_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
     }
 
     pub fn phone_connected(&self) -> bool {

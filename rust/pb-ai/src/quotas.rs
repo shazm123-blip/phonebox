@@ -99,9 +99,7 @@ fn str_prop<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 }
 
 fn num_prop(v: &Value, k: &str) -> Option<f64> {
-    v.get(k)
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite())
+    v.get(k).and_then(Value::as_f64).filter(|n| n.is_finite())
 }
 
 fn i64_prop(v: &Value, k: &str) -> Option<i64> {
@@ -272,9 +270,9 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
                 m if m > 0 => format!("{}-hour", m / 60),
                 _ => key.to_string(),
             };
-            let resets = i64_prop(w, "resets_at")
-                .map(|r| r * 1000)
-                .or_else(|| num_prop(w, "resets_in_seconds").map(|rs| mtime_ms + (rs * 1000.0) as i64));
+            let resets = i64_prop(w, "resets_at").map(|r| r * 1000).or_else(|| {
+                num_prop(w, "resets_in_seconds").map(|rs| mtime_ms + (rs * 1000.0) as i64)
+            });
             let pct = num_prop(w, "used_percent").unwrap_or(0.0);
             let severity = if pct >= 95.0 {
                 "critical"
@@ -311,7 +309,9 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
             }
         }
         let reached = limits.iter().any(|l| l.percent >= 100.0)
-            || rl.get("rate_limit_reached_type").is_some_and(Value::is_string)
+            || rl
+                .get("rate_limit_reached_type")
+                .is_some_and(Value::is_string)
             || rl.get("spend_control_reached").and_then(Value::as_bool) == Some(true);
         if reached {
             extra = Some(match extra {
@@ -359,7 +359,11 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
 
 /// Exact port of `QuotaMonitor.Rolled` (`QuotaMonitor.cs:352-362`).
 pub fn rolled(mut p: QuotaProvider, now_ms: i64) -> QuotaProvider {
-    if !p.limits.iter().any(|l| l.resets_at.is_some_and(|r| r <= now_ms)) {
+    if !p
+        .limits
+        .iter()
+        .any(|l| l.resets_at.is_some_and(|r| r <= now_ms))
+    {
         return p;
     }
     for l in &mut p.limits {
@@ -488,11 +492,7 @@ impl QuotaMonitor {
 
     pub fn with_paths(codex_root: PathBuf, claude_cache_path: PathBuf) -> Arc<Self> {
         let worker = QuotaWorker {
-            claude: ClaudeAccountState::new(
-                PathBuf::new(),
-                None,
-                claude_cache_path.clone(),
-            ),
+            claude: ClaudeAccountState::new(PathBuf::new(), None, claude_cache_path.clone()),
             extra_claude: ExtraClaudeTracker::default(),
             codex_live: CodexLiveState::default(),
             antigravity: crate::antigravity::AntigravityState::new(),
@@ -542,11 +542,10 @@ impl QuotaMonitor {
             return;
         }
         if !force {
-            let too_soon = self
-                .published
-                .lock()
-                .ok()
-                .is_some_and(|g| g.last_bg_check.is_some_and(|t| t.elapsed() < Duration::from_secs(5)));
+            let too_soon = self.published.lock().ok().is_some_and(|g| {
+                g.last_bg_check
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            });
             if too_soon {
                 return;
             }
@@ -636,7 +635,8 @@ impl QuotaMonitor {
                 p.id == "codex"
                     && p.error.is_none()
                     && !p.limits.is_empty()
-                    && p.updated_at.is_some_and(|u| now_ms - u <= FRESH_EXTERNAL_MS)
+                    && p.updated_at
+                        .is_some_and(|u| now_ms - u <= FRESH_EXTERNAL_MS)
             });
             if !codex_live_enabled {
                 w.codex_live.reset();
@@ -842,7 +842,8 @@ fn select_codex_snapshot(
     let fresh = live.as_ref().is_some_and(|l| {
         l.error.is_none()
             && !l.limits.is_empty()
-            && l.updated_at.is_some_and(|at| now_ms - at <= CODEX_LIVE_STALE_MS)
+            && l.updated_at
+                .is_some_and(|at| now_ms - at <= CODEX_LIVE_STALE_MS)
     });
     let local_codex = local.as_ref().and_then(|l| l.codex.clone());
     let direct = if fresh {
@@ -860,9 +861,8 @@ fn select_codex_snapshot(
     {
         return selected;
     }
-    let err = live_error.or_else(|| {
-        (live.is_some() && !fresh).then_some("Live Codex quota is stale")
-    });
+    let err =
+        live_error.or_else(|| (live.is_some() && !fresh).then_some("Live Codex quota is stale"));
     let Some(err_msg) = err else {
         return selected;
     };

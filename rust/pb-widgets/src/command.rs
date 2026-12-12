@@ -51,7 +51,12 @@ impl CommandRunner {
 
     /// `GET /api/widget/{page}/{widget}?force=...` (`CommandRunner.cs`).
     /// Returns `None` (`404`) if the enabled page/command widget does not exist.
-    pub fn read(self: &Arc<Self>, page_id: &str, widget_id: &str, force: bool) -> Option<CommandResult> {
+    pub fn read(
+        self: &Arc<Self>,
+        page_id: &str,
+        widget_id: &str,
+        force: bool,
+    ) -> Option<CommandResult> {
         let (live, _) = self.cfg.get_cached();
         let (command, interval_sec) = find_command_widget(&live, page_id, widget_id)?;
 
@@ -160,7 +165,10 @@ fn find_command_widget(
     let cmd = cmd_unix.unwrap_or(cmd_win).to_string();
     let interval = opts
         .and_then(|o| o.get("interval"))
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
         .unwrap_or(30)
         .clamp(5, 86_400);
     Some((cmd, interval))

@@ -189,10 +189,7 @@ impl VibeQuotaState {
             let auth = format!("Bearer {key}");
             http_get(
                 url,
-                &[
-                    ("Authorization", &auth),
-                    ("Accept", "application/json"),
-                ],
+                &[("Authorization", &auth), ("Accept", "application/json")],
                 Duration::from_secs(15),
                 MAX_BODY_BYTES,
             )
@@ -286,7 +283,7 @@ impl VibeQuotaState {
                 plan = p;
                 sub_payg = payg;
             }
-            Ok(resp) if matches!(resp.status, 402 | 403 | 404) => {
+            Ok(resp) if matches!(resp.status, 402..=404) => {
                 self.reading = Some(self.keep(REFUSED_MESSAGE));
                 return (VibeResult::Refused, None);
             }
@@ -309,7 +306,7 @@ impl VibeQuotaState {
                         Some(resp.retry_after().unwrap_or(Duration::from_secs(5 * 60))),
                     );
                 }
-                if matches!(resp.status, 401 | 402 | 403 | 404) {
+                if matches!(resp.status, 401..=404) {
                     self.reading = Some(self.keep(REFUSED_MESSAGE));
                     return (VibeResult::Refused, None);
                 }
@@ -319,9 +316,10 @@ impl VibeQuotaState {
                     return (VibeResult::Failed, None);
                 }
                 let Some(reading) = parse_budget(&resp.body, plan.clone(), sub_payg) else {
-                    self.reading = Some(self.keep(
-                        "Mistral Vibe sent a quota reply this version does not recognize",
-                    ));
+                    self.reading =
+                        Some(self.keep(
+                            "Mistral Vibe sent a quota reply this version does not recognize",
+                        ));
                     return (VibeResult::Unrecognized, None);
                 };
                 let final_plan = reading
@@ -347,8 +345,7 @@ impl VibeQuotaState {
                 if self.offline > OFFLINE_RETRIES
                     || self.reading.as_ref().and_then(|r| r.updated_at).is_none()
                 {
-                    self.reading =
-                        Some(self.keep(&format!("Could not reach Mistral Vibe: {msg}")));
+                    self.reading = Some(self.keep(&format!("Could not reach Mistral Vibe: {msg}")));
                 }
                 (VibeResult::Offline, None)
             }

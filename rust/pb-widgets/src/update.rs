@@ -143,7 +143,11 @@ pub fn is_ios_app(platform: Option<&str>, model: Option<&str>) -> bool {
 
 /// Parses numeric dotted version (`major.minor[.build[.rev]]`) matching .NET `Version.TryParse`.
 pub fn parse_version(raw: &str) -> Option<Vec<u64>> {
-    let base = raw.trim().trim_start_matches(['v', 'V']).split('-').next()?;
+    let base = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('-')
+        .next()?;
     let parts: Vec<&str> = base.split('.').collect();
     if !(2..=4).contains(&parts.len()) {
         return None;
@@ -220,7 +224,12 @@ fn gh_auth_token_sync() -> Option<String> {
     (!tok.is_empty()).then_some(tok)
 }
 
-fn github_get_sync(url: &str, accept: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+fn github_get_sync(
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let is_gh_api = url.starts_with("https://api.github.com/");
     for attempt in 0..2 {
         let tok = if attempt == 1 && is_gh_api {
@@ -311,7 +320,8 @@ fn select_assets(doc: &Value, repo: &str) -> Option<ReleaseInfo> {
             return None;
         }
         let download_url = asset["browser_download_url"].as_str()?;
-        let owner = download_url.strip_prefix("https://github.com/")?
+        let owner = download_url
+            .strip_prefix("https://github.com/")?
             .strip_suffix(&format!("/releases/download/{tag}/{name}"))?;
         if !owner.eq_ignore_ascii_case(repo) {
             return None;
@@ -342,12 +352,7 @@ fn select_assets(doc: &Value, repo: &str) -> Option<ReleaseInfo> {
     })
 }
 
-pub fn parse_changelog_md(
-    raw: &str,
-    repo: &str,
-    from: &str,
-    latest: &str,
-) -> ChangelogResponse {
+pub fn parse_changelog_md(raw: &str, repo: &str, from: &str, latest: &str) -> ChangelogResponse {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     static HEAD_RE: OnceLock<Regex> = OnceLock::new();
     let head_re = HEAD_RE.get_or_init(|| {
@@ -375,7 +380,7 @@ pub fn parse_changelog_md(
         sections.push((v, d, lines.join("\n").trim().to_string()));
     }
 
-    sections.sort_by(|a, b| parse_version(&b.0).cmp(&parse_version(&a.0)));
+    sections.sort_by_cached_key(|s| std::cmp::Reverse(parse_version(&s.0)));
 
     let mut picked: Vec<(String, String, String)> = sections
         .iter()
@@ -573,7 +578,12 @@ impl UpdateService {
         }
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
         let res = tokio::task::spawn_blocking(move || {
-            let body = github_get_sync(&url, "application/vnd.github+json", 2 * 1024 * 1024, API_TIMEOUT)?;
+            let body = github_get_sync(
+                &url,
+                "application/vnd.github+json",
+                2 * 1024 * 1024,
+                API_TIMEOUT,
+            )?;
             let doc: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
             select_assets(&doc, &repo).ok_or_else(|| "Unreadable release metadata".to_string())
         })
@@ -600,7 +610,7 @@ impl UpdateService {
     }
 
     /// `GET /api/update/changelog`.
-    pub async fn changelog(&self, include_android: bool) -> Result<ChangelogResponse, ()> {
+    pub async fn changelog(&self, include_android: bool) -> Result<ChangelogResponse, String> {
         let (_, repo) = self.read_update_cfg();
         let (latest_ver, from_ver) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -627,20 +637,23 @@ impl UpdateService {
                 return Ok(hit.clone());
             }
         }
-        let url = format!(
-            "https://api.github.com/repos/{repo}/contents/CHANGELOG.md?ref=v{latest_ver}"
-        );
+        let url =
+            format!("https://api.github.com/repos/{repo}/contents/CHANGELOG.md?ref=v{latest_ver}");
         let repo_c = repo.clone();
         let from_c = from_ver.clone();
         let lat_c = latest_ver.clone();
         let parsed = tokio::task::spawn_blocking(move || {
-            let bytes = github_get_sync(&url, "application/vnd.github.raw", MAX_CHANGELOG_BYTES, API_TIMEOUT)?;
+            let bytes = github_get_sync(
+                &url,
+                "application/vnd.github.raw",
+                MAX_CHANGELOG_BYTES,
+                API_TIMEOUT,
+            )?;
             let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
             Ok::<_, String>(parse_changelog_md(&text, &repo_c, &from_c, &lat_c))
         })
         .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+        .map_err(|err| err.to_string())??;
 
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.changelog_cache.insert(cache_key, parsed.clone());
@@ -649,7 +662,10 @@ impl UpdateService {
 
     /// `GET /api/app/apk` (non-blocking state machine).
     pub fn phone_apk_for(self: &Arc<Self>, app_version: Option<&str>) -> PhoneApkResult {
-        let Some(av) = app_version.map(str::trim).filter(|s| (1..=31).contains(&s.len())) else {
+        let Some(av) = app_version
+            .map(str::trim)
+            .filter(|s| (1..=31).contains(&s.len()))
+        else {
             return PhoneApkResult::None;
         };
         let now = now_epoch_ms();
@@ -893,7 +909,12 @@ impl UpdateService {
         };
         if rel.is_none() {
             self.check_locked().await;
-            rel = self.inner.lock().unwrap_or_else(|e| e.into_inner()).latest.clone();
+            rel = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .latest
+                .clone();
         }
         let Some(rel) = rel else {
             return Err("Could not check GitHub for the latest PhoneBox APK".to_string());
@@ -1039,7 +1060,10 @@ fn verified_download_sync(
         let sums_bytes = download_asset_bytes_sync(sums, 256 * 1024)?;
         let text = String::from_utf8_lossy(&sums_bytes);
         let Some(h) = parse_sha256sums(&text, &asset.name) else {
-            return Err(format!("Checksum for {} not found in SHA256SUMS", asset.name));
+            return Err(format!(
+                "Checksum for {} not found in SHA256SUMS",
+                asset.name
+            ));
         };
         Some(h)
     } else if require_sums {
@@ -1072,7 +1096,12 @@ fn verified_download_sync(
     Err(format!("Checksum verification failed for {}", asset.name))
 }
 
-fn adb_install_apk(adb_bin: &str, serial: &str, apk_path: &Path, replace_only: bool) -> Result<(), String> {
+fn adb_install_apk(
+    adb_bin: &str,
+    serial: &str,
+    apk_path: &Path,
+    replace_only: bool,
+) -> Result<(), String> {
     let uid = Command::new(adb_bin)
         .args(["-s", serial, "shell", "am", "get-current-user"])
         .output()
@@ -1130,7 +1159,9 @@ fn update_macos_bundle_sync(
     rel: &ReleaseInfo,
     dmg: &ReleaseAsset,
 ) -> Result<(), String> {
-    let parent = bundle.parent().ok_or("Cannot determine Applications folder")?;
+    let parent = bundle
+        .parent()
+        .ok_or("Cannot determine Applications folder")?;
     let staging = parent.join(".PhoneBox-update.app");
     let backup = parent.join(".PhoneBox-old.app");
 
@@ -1193,7 +1224,12 @@ fn update_macos_bundle_sync(
 
     // Deep strict codesign verification + signing identity pin
     let verify_ok = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict", staging.to_str().unwrap_or("")])
+        .args([
+            "--verify",
+            "--deep",
+            "--strict",
+            staging.to_str().unwrap_or(""),
+        ])
         .status()
         .is_ok_and(|s| s.success());
     if !verify_ok {
@@ -1264,7 +1300,8 @@ mod tests {
 
     #[test]
     fn failed_bundle_swap_restores_the_installed_version() {
-        let root = std::env::temp_dir().join(format!("pb-swap-{}-{}", std::process::id(), now_epoch_ms()));
+        let root =
+            std::env::temp_dir().join(format!("pb-swap-{}-{}", std::process::id(), now_epoch_ms()));
         fs::create_dir(&root).unwrap();
         let bundle = root.join("PhoneBox.app");
         let backup = root.join("backup");
@@ -1272,7 +1309,11 @@ mod tests {
         fs::create_dir(&bundle).unwrap();
         fs::write(bundle.join("agent"), "old").unwrap();
         // A missing staging directory fails the second rename after the first succeeded.
-        assert!(swap_bundle(&bundle, &staging, &backup).unwrap_err().contains("finalize"));
+        assert!(
+            swap_bundle(&bundle, &staging, &backup)
+                .unwrap_err()
+                .contains("finalize")
+        );
         assert_eq!(fs::read_to_string(bundle.join("agent")).unwrap(), "old");
         assert!(!backup.exists());
         fs::create_dir(&staging).unwrap();

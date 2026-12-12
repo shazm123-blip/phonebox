@@ -39,7 +39,11 @@ fn widget_inner(w: &Value, stack_child_idx: Option<usize>) -> Option<Value> {
         )
     };
     if let Some(idx) = stack_child_idx {
-        if out.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+        if out
+            .get("id")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
             out["id"] = json!(format!("card-{idx}"));
         }
         if out.get("enabled").is_none() {
@@ -86,7 +90,11 @@ impl ConfigStore {
         self.get_public_config_json_for(device, false)
     }
 
-    pub fn get_public_config_json_for(&self, device: Option<&str>, standby_allowed: bool) -> String {
+    pub fn get_public_config_json_for(
+        &self,
+        device: Option<&str>,
+        standby_allowed: bool,
+    ) -> String {
         let (cfg, version) = self.get_live();
         let cfg = Value::Object(cfg);
         let phone = rows(&cfg["phones"])
@@ -145,7 +153,11 @@ impl ConfigStore {
             .iter()
             .map(|s| {
                 let mut key = pick(s, &["id", "label", "icon", "iconSize", "color"]);
-                if key.get("color").and_then(Value::as_str).is_none_or(str::is_empty) {
+                if key
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
                     key["color"] = json!("#6b7280");
                 }
                 key["toggle"] = json!(
@@ -157,9 +169,7 @@ impl ConfigStore {
                 );
                 key["hold"] = json!(s["longPress"].as_str().is_some_and(|v| !v.is_empty()));
                 key["cycle"] = json!(s["cmd"] == "builtin:cycle" && !rows(&s["cycle"]).is_empty());
-                let icon_rev = s["id"]
-                    .as_str()
-                    .and_then(|id| icons::revision(&dir, id));
+                let icon_rev = s["id"].as_str().and_then(|id| icons::revision(&dir, id));
                 key["iconUpload"] = json!(icon_rev.is_some());
                 if let Some(rev) = icon_rev {
                     key["iconRev"] = json!(rev);
@@ -366,7 +376,7 @@ mod tests {
             input[section][list] = json!([{"host":"one","serial":"a","username":"name",secret:"PRIVATE"},{"host":"two","serial":"b","username":"name",secret:"second"}]);
         }
         fs::write(store.path(), input.to_string()).unwrap();
-        store.persist_generated();
+        store.persist_generated().unwrap();
         let (body, version) = store.get_settings_json(true);
         let mut settings: Value = serde_json::from_str(&body).unwrap();
         for (section, list, secret, flag) in ROW_SECRETS {

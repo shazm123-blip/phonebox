@@ -234,8 +234,9 @@ fn audio_channels(device: u32, scope: u32) -> u32 {
     let mut channels = 0u32;
     for i in 0..count {
         let off = 8 + i * 16;
-        channels = channels
-            .saturating_add(u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4])));
+        channels = channels.saturating_add(u32::from_ne_bytes(
+            buf[off..off + 4].try_into().unwrap_or([0; 4]),
+        ));
     }
     channels
 }
@@ -326,8 +327,9 @@ fn capturing_processes() -> Option<Vec<String>> {
     };
     let mut size = 0u32;
     // SAFETY: Checks macOS 14.2+ CoreAudio process list availability.
-    if unsafe { AudioObjectGetPropertyDataSize(AUDIO_SYSTEM_OBJECT, &addr, 0, ptr::null(), &mut size) }
-        != 0
+    if unsafe {
+        AudioObjectGetPropertyDataSize(AUDIO_SYSTEM_OBJECT, &addr, 0, ptr::null(), &mut size)
+    } != 0
     {
         return None;
     }
@@ -496,7 +498,9 @@ mod tests {
 
     #[test]
     fn wanted_detects_widgets_and_rules() {
-        let empty = serde_json::from_value::<Map<String, Value>>(json!({ "pages": [], "rules": [] })).unwrap();
+        let empty =
+            serde_json::from_value::<Map<String, Value>>(json!({ "pages": [], "rules": [] }))
+                .unwrap();
         assert_eq!(wanted(&empty), (false, false));
 
         let with_mic_widget = serde_json::from_value::<Map<String, Value>>(json!({
@@ -505,13 +509,15 @@ mod tests {
                 "widgets": [{ "type": "onair", "options": { "source": "mic" } }]
             }],
             "rules": []
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(wanted(&with_mic_widget), (true, false));
 
         let with_rule = serde_json::from_value::<Map<String, Value>>(json!({
             "pages": [],
             "rules": [{ "enabled": true, "when": "camera-in-use" }]
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(wanted(&with_rule), (false, true));
     }
 

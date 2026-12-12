@@ -156,7 +156,10 @@ fn read_pipe_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> Vec<u8> {
 }
 
 /// Runs macOS `security find-generic-password` read-only with a short timeout.
-pub fn macos_keychain_find_generic_password(service: &str, account: Option<&str>) -> Option<String> {
+pub fn macos_keychain_find_generic_password(
+    service: &str,
+    account: Option<&str>,
+) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         let mut args = vec!["find-generic-password", "-s", service];
@@ -199,7 +202,9 @@ pub struct HttpResponse {
 
 impl HttpResponse {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     pub fn retry_after(&self) -> Option<Duration> {
@@ -339,7 +344,10 @@ fn curl_quote(s: &str) -> String {
 }
 
 /// Parses `curl -i` output, skipping intermediate proxy `200 Connection established` or `1xx` header blocks.
-pub fn parse_raw_http_response(raw: &[u8], max_body_bytes: usize) -> Result<HttpResponse, HttpError> {
+pub fn parse_raw_http_response(
+    raw: &[u8],
+    max_body_bytes: usize,
+) -> Result<HttpResponse, HttpError> {
     let mut offset = 0usize;
     let (final_status, final_headers) = loop {
         let rest = &raw[offset..];
@@ -590,7 +598,9 @@ fn widget_includes_provider(cfg: &Map<String, Value>, w: &ActiveWidget, provider
 pub fn show_provider_quota(cfg: &Map<String, Value>, provider_id: &str) -> bool {
     enabled_widgets(cfg).iter().any(|w| match w.wtype.as_str() {
         "codexbar" | "quotas" => widget_includes_provider(cfg, w, provider_id),
-        "clock" => w.opt_bool("status") != Some(false) && widget_includes_provider(cfg, w, provider_id),
+        "clock" => {
+            w.opt_bool("status") != Some(false) && widget_includes_provider(cfg, w, provider_id)
+        }
         "quotaring" => w.opt_str("provider") == Some(provider_id),
         _ => false,
     })
@@ -599,7 +609,8 @@ pub fn show_provider_quota(cfg: &Map<String, Value>, provider_id: &str) -> bool 
 /// Exact port of `AgentConfig.ShowQuotaOverview()` (`Config.cs:285-286`).
 pub fn show_quota_overview(cfg: &Map<String, Value>) -> bool {
     enabled_widgets(cfg).iter().any(|w| {
-        matches!(w.wtype.as_str(), "codexbar" | "quotas") && w.opt_bool("showOverview") == Some(true)
+        matches!(w.wtype.as_str(), "codexbar" | "quotas")
+            && w.opt_bool("showOverview") == Some(true)
     })
 }
 

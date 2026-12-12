@@ -107,7 +107,10 @@ pub fn parse_rpc_result(result: &Value, now_ms: i64) -> Result<QuotaProvider, St
     };
 
     let reached = limits.iter().any(|l| l.percent >= 100.0)
-        || rate.get("rateLimitReachedType").and_then(Value::as_str).is_some()
+        || rate
+            .get("rateLimitReachedType")
+            .and_then(Value::as_str)
+            .is_some()
         || rate.get("spendControlReached").and_then(Value::as_bool) == Some(true)
         || result.get("ordinaryUsageAllowed").and_then(Value::as_bool) == Some(false);
     if reached {

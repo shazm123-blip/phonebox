@@ -188,10 +188,7 @@ impl WallpaperStore {
 pub fn looks_valid_image(ext: &str, b: &[u8]) -> bool {
     match ext {
         ".jpg" => b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF,
-        ".png" => {
-            b.len() >= 8
-                && b[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-        }
+        ".png" => b.len() >= 8 && b[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
         ".webp" => b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP",
         _ => false,
     }
@@ -352,10 +349,9 @@ impl PagePictures {
         }
         let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         for name in dead {
-            let store = g
-                .stores
-                .entry(name.clone())
-                .or_insert_with(|| WallpaperStore::new(self.dir.clone(), name.clone(), "page picture"));
+            let store = g.stores.entry(name.clone()).or_insert_with(|| {
+                WallpaperStore::new(self.dir.clone(), name.clone(), "page picture")
+            });
             if store.remove().is_ok() {
                 g.stores.remove(&name);
                 g.stale.remove(&name);
@@ -653,7 +649,7 @@ fn parse_fvar_wght(fvar: &[u8]) -> Option<FontWeightAxis> {
         let min = be_i32(fvar, at + 4)? as f32 / 65536.0;
         let normal = be_i32(fvar, at + 8)? as f32 / 65536.0;
         let max = be_i32(fvar, at + 12)? as f32 / 65536.0;
-        if !(min < max) || normal < min || normal > max || min < 1.0 || max > 1000.0 {
+        if min >= max || normal < min || normal > max || min < 1.0 || max > 1000.0 {
             return None;
         }
         return Some(FontWeightAxis {
@@ -789,7 +785,9 @@ fn woff2_unpack_fvar(b: &[u8]) -> Option<Vec<u8>> {
     let offset = loc.offset?;
     let length = loc.length?;
     let data = loc.data_start?;
-    if length == 0 || length > MAX_FVAR_BYTES || offset.saturating_add(length as u64) > MAX_WOFF2_UNPACKED
+    if length == 0
+        || length > MAX_FVAR_BYTES
+        || offset.saturating_add(length as u64) > MAX_WOFF2_UNPACKED
     {
         return None;
     }
@@ -1125,7 +1123,9 @@ mod tests {
 
         let sounds = SoundUploads::new(dir.join("sounds"));
         let wav = b"RIFF\x24\x00\x00\x00WAVEfmt ";
-        sounds.save("finish", Some("application/octet-stream"), Some(wav)).unwrap();
+        sounds
+            .save("finish", Some("application/octet-stream"), Some(wav))
+            .unwrap();
         assert_eq!(sounds.revision("finish"), Some(content_revision(wav)));
         assert_eq!(sounds.read("finish").unwrap().content_type, "audio/wav");
         assert!(sounds.remove("finish"));

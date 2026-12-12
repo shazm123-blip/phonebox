@@ -53,7 +53,11 @@ pub fn normalize_extra_hosts(hosts: &[String]) -> Vec<String> {
 }
 
 /// Exact port of `Lan.MergeAddresses` (`Lan.cs:136-144`).
-pub fn merge_addresses(lan: &[String], tailscale: &[String], extra_hosts: &[String]) -> Vec<String> {
+pub fn merge_addresses(
+    lan: &[String],
+    tailscale: &[String],
+    extra_hosts: &[String],
+) -> Vec<String> {
     let extras = normalize_extra_hosts(extra_hosts);
     let mut seen: HashSet<String> = extras.iter().cloned().collect();
     let cap = MAX_HOSTS.saturating_sub(extras.len());
@@ -84,9 +88,16 @@ pub fn should_skip_adapter(desc: &str, has_ipv4_gateway: bool) -> bool {
         return false;
     }
     let lower = desc.to_ascii_lowercase();
-    ["virtual", "vethernet", "hyper-v", "wsl", "vmware", "bluetooth"]
-        .iter()
-        .any(|pat| lower.contains(pat))
+    [
+        "virtual",
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "vmware",
+        "bluetooth",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
 }
 
 /// Discovers active private LAN IPv4 and Tailscale (`100.64.0.0/10`) addresses via `getifaddrs` (zero subprocesses).
@@ -131,7 +142,10 @@ pub fn addresses(extra_hosts: &[String]) -> Vec<String> {
             let b = ip.octets();
             if b[0] == 100 && (64..=127).contains(&b[1]) {
                 tailscale.push(ip.to_string());
-            } else if b[0] == 10 || (b[0] == 172 && (16..=31).contains(&b[1])) || (b[0] == 192 && b[1] == 168) {
+            } else if b[0] == 10
+                || (b[0] == 172 && (16..=31).contains(&b[1]))
+                || (b[0] == 192 && b[1] == 168)
+            {
                 lan.push(ip.to_string());
             }
         }

@@ -95,16 +95,14 @@ pub async fn put_settings(State(cfg): State<ConfigState>, req: Request) -> Respo
                 json!({ "error": site_err }).to_string(),
             );
         }
-        if let Some(jf_err) =
-            pb_widgets::jellyfin::validate_jellyfin_settings(&proposed, &live_pre)
+        if let Some(jf_err) = pb_widgets::jellyfin::validate_jellyfin_settings(&proposed, &live_pre)
         {
             return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({ "error": jf_err }).to_string(),
             );
         }
-        if let Some(ct_err) =
-            pb_widgets::computer_time::validate_computer_time_settings(&proposed)
+        if let Some(ct_err) = pb_widgets::computer_time::validate_computer_time_settings(&proposed)
         {
             return json_response(
                 StatusCode::BAD_REQUEST,
@@ -264,7 +262,8 @@ pub async fn get_config(
     };
     json_response(
         StatusCode::OK,
-        cfg.store.get_public_config_json_for(device, standby_allowed),
+        cfg.store
+            .get_public_config_json_for(device, standby_allowed),
     )
 }
 
@@ -406,7 +405,10 @@ fn asset_response(bytes: Vec<u8>, content_type: &'static str, immutable: bool) -
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
         .header(header::CACHE_CONTROL, HeaderValue::from_static(cc))
-        .header("x-content-type-options", HeaderValue::from_static("nosniff"))
+        .header(
+            "x-content-type-options",
+            HeaderValue::from_static("nosniff"),
+        )
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -694,7 +696,11 @@ pub async fn post_settings_sound(State(cfg): State<ConfigState>, req: Request) -
             json!({ "error": pb_config::CONFLICT_ERROR }).to_string(),
         );
     }
-    if let Err(err) = cfg.store.sounds().save(&kind, ct.as_deref(), body_opt.as_deref()) {
+    if let Err(err) = cfg
+        .store
+        .sounds()
+        .save(&kind, ct.as_deref(), body_opt.as_deref())
+    {
         return json_response(StatusCode::BAD_REQUEST, json!({ "error": err }).to_string());
     }
     let ver = cfg.store.touch();

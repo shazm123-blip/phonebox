@@ -16,8 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::util::{enabled_widgets, monotonic_ms, widget_bool, widget_type};
 
-pub const ACCESSIBILITY_HINT: &str =
-    "macOS refused: allow PhoneBoxAgent in System Settings › Privacy & Security › Accessibility. \
+pub const ACCESSIBILITY_HINT: &str = "macOS refused: allow PhoneBoxAgent in System Settings › Privacy & Security › Accessibility. \
      If it is already listed, remove it there with − and add it again";
 
 const HID_TAP: u32 = 0;
@@ -95,8 +94,11 @@ unsafe extern "C" {
     fn CGEventSetFlags(ev: *mut libc::c_void, flags: u64);
     fn CGEventSetIntegerValueField(ev: *mut libc::c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, ev: *mut libc::c_void);
-    fn CGGetActiveDisplayList(max_displays: u32, active_displays: *mut u32, display_count: *mut u32)
-        -> i32;
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CFStringCreateWithCString(
         alloc: *const libc::c_void,
@@ -537,7 +539,10 @@ fn cursor_location() -> (f64, f64) {
     (p.x, p.y)
 }
 
-fn post_event(ev: *mut libc::c_void, configure: impl FnOnce(*mut libc::c_void)) -> Result<(), String> {
+fn post_event(
+    ev: *mut libc::c_void,
+    configure: impl FnOnce(*mut libc::c_void),
+) -> Result<(), String> {
     if ev.is_null() {
         return Err("macOS could not create the mouse event".to_string());
     }
@@ -574,7 +579,8 @@ pub fn mouse_move(dx: i32, dy: i32) -> Result<(), String> {
     let (x, y) = cursor_location();
     let (nx, ny) = clamp_to_displays(x + dx as f64, y + dy as f64, &active_displays());
     let ty = if st.left_down { LEFT_DRAGGED } else { MOVED };
-    let ev = unsafe { CGEventCreateMouseEvent(ptr::null(), ty, CGPoint { x: nx, y: ny }, BUTTON_LEFT) };
+    let ev =
+        unsafe { CGEventCreateMouseEvent(ptr::null(), ty, CGPoint { x: nx, y: ny }, BUTTON_LEFT) };
     post_event(ev, |e| unsafe {
         CGEventSetIntegerValueField(e, FIELD_DELTA_X, (nx - x).round() as i64);
         CGEventSetIntegerValueField(e, FIELD_DELTA_Y, (ny - y).round() as i64);
@@ -611,7 +617,8 @@ pub fn mouse_right_click() -> Result<(), String> {
     require_accessibility()?;
     let (x, y) = cursor_location();
     for ty in [RIGHT_DOWN, RIGHT_UP] {
-        let ev = unsafe { CGEventCreateMouseEvent(ptr::null(), ty, CGPoint { x, y }, BUTTON_RIGHT) };
+        let ev =
+            unsafe { CGEventCreateMouseEvent(ptr::null(), ty, CGPoint { x, y }, BUTTON_RIGHT) };
         post_event(ev, |e| unsafe {
             CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, 1);
         })?;
@@ -867,8 +874,7 @@ pub fn run_gesture(kind: &str) -> bool {
                 .is_ok_and(|s| s.success())
         }
         GestureAction::AppExpose => {
-            send_dock_notification("com.apple.expose.front.awake")
-                || send_keys("ctrl+down").is_ok()
+            send_dock_notification("com.apple.expose.front.awake") || send_keys("ctrl+down").is_ok()
         }
         GestureAction::ShowDesktop => {
             send_dock_notification("com.apple.showdesktop.awake") || send_keys("f11").is_ok()
@@ -989,7 +995,10 @@ mod tests {
         let displays = vec![(0.0, 0.0, 1440.0, 900.0), (1440.0, 0.0, 1920.0, 1080.0)];
         assert_eq!(clamp_to_displays(-10.0, 50.0, &displays), (0.0, 50.0));
         assert_eq!(clamp_to_displays(5000.0, 500.0, &displays), (3359.0, 500.0));
-        assert_eq!(clamp_to_displays(1000.0, 1000.0, &displays), (1000.0, 899.0));
+        assert_eq!(
+            clamp_to_displays(1000.0, 1000.0, &displays),
+            (1000.0, 899.0)
+        );
     }
 
     #[test]

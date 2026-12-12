@@ -296,7 +296,8 @@ impl GitHubStarsMonitor {
 
 fn gh_auth_token() -> Option<String> {
     let exe = resolve_cli_path("gh")?;
-    let out = run_command_bounded(&exe, &["auth", "token"], Duration::from_secs(5), 4096, 4096).ok()?;
+    let out =
+        run_command_bounded(&exe, &["auth", "token"], Duration::from_secs(5), 4096, 4096).ok()?;
     if out.exit_code != 0 {
         return None;
     }
@@ -354,7 +355,11 @@ fn apply_answer(
             None
         }
         Ok(resp) => {
-            let kind = if resp.status >= 500 { "network" } else { "other" };
+            let kind = if resp.status >= 500 {
+                "network"
+            } else {
+                "other"
+            };
             set_backoff(entry, kind, now_ms);
             None
         }
@@ -414,7 +419,11 @@ fn compute_changes(
         .filter(|d| today_ord - d.to_julian_day() >= 7)
         .max();
     match old {
-        Some(d) => (day_delta, Some(stars - days[&d]), Some(today_ord - d.to_julian_day())),
+        Some(d) => (
+            day_delta,
+            Some(stars - days[&d]),
+            Some(today_ord - d.to_julian_day()),
+        ),
         None => (day_delta, None, None),
     }
 }

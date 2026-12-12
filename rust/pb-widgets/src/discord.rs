@@ -2,6 +2,10 @@
 //! soundboard controllers, CDN image proxy, and widget favorites (`DiscordMonitor*.cs`,
 //! `DiscordFavorites.cs`).
 
+type OAuthTokens = (String, String, i64, Vec<String>);
+
+type PendingReplies = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, (i64, String)>>>>>;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -274,9 +278,7 @@ pub fn is_discord_id(s: &str) -> bool {
 }
 
 pub fn is_discord_hash(s: &str) -> bool {
-    (1..=64).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn widget_control(cfg: &serde_json::Map<String, Value>) -> bool {
@@ -291,7 +293,11 @@ fn bar_control(cfg: &serde_json::Map<String, Value>) -> bool {
         .any(|w| w.wtype == "discord-bar" && w.opt_bool("control") == Some(true))
 }
 
-fn control_allowed(cfg: &serde_json::Map<String, Value>, dcfg: &DiscordCfg, action: Option<&str>) -> bool {
+fn control_allowed(
+    cfg: &serde_json::Map<String, Value>,
+    dcfg: &DiscordCfg,
+    action: Option<&str>,
+) -> bool {
     let basic_ok = action.is_none() || matches!(action, Some("mute" | "deafen" | "leave"));
     dcfg.allow_control || widget_control(cfg) || (basic_ok && bar_control(cfg))
 }
@@ -440,9 +446,7 @@ fn form_encode(pairs: &[(&str, &str)]) -> String {
     out
 }
 
-fn oauth_token_exchange_sync(
-    params: &[(&str, &str)],
-) -> Result<Option<(String, String, i64, Vec<String>)>, String> {
+fn oauth_token_exchange_sync(params: &[(&str, &str)]) -> Result<Option<OAuthTokens>, String> {
     let body = form_encode(params);
     let headers = [("Content-Type", "application/x-www-form-urlencoded")];
     let mut opts = CurlOptions::get("https://discord.com/api/oauth2/token");
@@ -458,7 +462,10 @@ fn oauth_token_exchange_sync(
         return Ok(None);
     }
     if !(200..300).contains(&resp.status) {
-        return Err(format!("Discord's token service answered HTTP {}", resp.status));
+        return Err(format!(
+            "Discord's token service answered HTTP {}",
+            resp.status
+        ));
     }
     let val: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
     let access = val
@@ -483,7 +490,12 @@ fn oauth_token_exchange_sync(
     if access.is_empty() {
         return Ok(None);
     }
-    Ok(Some((access, refresh, now_epoch_sec() + expires_in, scopes)))
+    Ok(Some((
+        access,
+        refresh,
+        now_epoch_sec() + expires_in,
+        scopes,
+    )))
 }
 
 fn token_file_path(config_path: &Path) -> PathBuf {
@@ -716,14 +728,24 @@ impl DiscordMonitor {
     }
 
     /// `POST /api/discord/share/{action}?pid=...`.
-    pub async fn share_act(&self, action: &str, pid: Option<i64>) -> Result<(), (&'static str, String)> {
+    pub async fn share_act(
+        &self,
+        action: &str,
+        pid: Option<i64>,
+    ) -> Result<(), (&'static str, String)> {
         let (live, _) = self.cfg.get_cached();
         let dcfg = read_discord_cfg(&live);
         if !widget_control(&live) {
-            return Err(("control", "controlling Discord is turned off in the widget's settings".to_string()));
+            return Err((
+                "control",
+                "controlling Discord is turned off in the widget's settings".to_string(),
+            ));
         }
         if !share_wanted(&live, &dcfg) {
-            return Err(("off", "screen sharing is turned off in Settings › General › Discord".to_string()));
+            return Err((
+                "off",
+                "screen sharing is turned off in Settings › General › Discord".to_string(),
+            ));
         }
         let (connected, in_call, has_scope) = {
             let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -734,7 +756,10 @@ impl DiscordMonitor {
             )
         };
         if !connected || !has_scope {
-            return Err(("notAllowed", "Discord screen sharing is not ready".to_string()));
+            return Err((
+                "notAllowed",
+                "Discord screen sharing is not ready".to_string(),
+            ));
         }
         if !in_call {
             return Err(("noCall", "Join a Discord voice channel first".to_string()));
@@ -757,14 +782,9 @@ impl DiscordMonitor {
                 let Some(p) = pid.filter(|&n| n > 0) else {
                     return Err(("gone", "That app is no longer running".to_string()));
                 };
-                self.rpc(
-                    "TOGGLE_SCREENSHARE",
-                    json!({ "pid": p }),
-                    None,
-                    RPC_TIMEOUT,
-                )
-                .await
-                .map_err(|(_, m)| ("failed", m))?;
+                self.rpc("TOGGLE_SCREENSHARE", json!({ "pid": p }), None, RPC_TIMEOUT)
+                    .await
+                    .map_err(|(_, m)| ("failed", m))?;
                 Ok(())
             }
             _ => Err(("unknown", "unknown action".to_string())),
@@ -791,9 +811,7 @@ impl DiscordMonitor {
             .chosen_channel
             .clone()
             .or_else(|| g.snap.channel_id.clone());
-        if !peek
-            && let Some(ref cid) = target_id
-        {
+        if !peek && let Some(ref cid) = target_id {
             g.unread_channels.remove(cid);
         }
         let channel_info = target_id.as_ref().map(|cid| {
@@ -1039,11 +1057,7 @@ impl DiscordMonitor {
                         .filter(|x| !x.is_empty())
                         .is_none_or(|gx| s.guild_id.as_deref() == Some(gx))
             });
-            (
-                g.snap.connected,
-                g.snap.channel_id.is_some(),
-                m.cloned(),
-            )
+            (g.snap.connected, g.snap.channel_id.is_some(), m.cloned())
         };
         if !connected {
             return Err(("notConnected", "Discord is not connected".to_string()));
@@ -1192,8 +1206,7 @@ impl DiscordMonitor {
     /// `POST /api/widget/{pageId}/{widgetId}/discord-favorite?kind=&id=&on=&version=`.
     pub fn edit_favorite(
         &self,
-        page_id: &str,
-        widget_id: &str,
+        (page_id, widget_id): (&str, &str),
         kind: Option<&str>,
         id: Option<&str>,
         on: bool,
@@ -1333,7 +1346,8 @@ impl DiscordMonitor {
                     continue;
                 }
 
-                let (Some(cid), Some(csec)) = (dcfg.client_id.clone(), dcfg.client_secret.clone()) else {
+                let (Some(cid), Some(csec)) = (dcfg.client_id.clone(), dcfg.client_secret.clone())
+                else {
                     {
                         let mut g = me.shared.lock().unwrap_or_else(|e| e.into_inner());
                         g.snap.connected = false;
@@ -1469,8 +1483,7 @@ impl DiscordMonitor {
 
         let (mut rd_half, mut wr_half) = sock.into_split();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<IpcCmd>(32);
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, (i64, String)>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
         let pend_w = Arc::clone(&pending);
         let pend_r = Arc::clone(&pending);
         let me_ev = Arc::clone(self);
@@ -1540,7 +1553,10 @@ impl DiscordMonitor {
                     continue;
                 };
                 if let Some(nonce) = val.get("nonce").and_then(Value::as_str)
-                    && let Some(ch) = pend_r.lock().unwrap_or_else(|e| e.into_inner()).remove(nonce)
+                    && let Some(ch) = pend_r
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(nonce)
                 {
                     if val.get("evt").and_then(Value::as_str) == Some("ERROR") {
                         let code = val
@@ -1710,7 +1726,12 @@ impl DiscordMonitor {
         let (live0, _) = self.cfg.get_cached();
         if notifications_wanted(&live0) {
             let _ = self
-                .rpc("SUBSCRIBE", json!({}), Some("NOTIFICATION_CREATE"), RPC_TIMEOUT)
+                .rpc(
+                    "SUBSCRIBE",
+                    json!({}),
+                    Some("NOTIFICATION_CREATE"),
+                    RPC_TIMEOUT,
+                )
                 .await;
         }
         if read_discord_cfg(&live0).screen_share {
@@ -1743,7 +1764,10 @@ impl DiscordMonitor {
             }
 
             // Voice settings + selected voice channel
-            let Ok(vs) = self.rpc("GET_VOICE_SETTINGS", json!({}), None, RPC_TIMEOUT).await else {
+            let Ok(vs) = self
+                .rpc("GET_VOICE_SETTINGS", json!({}), None, RPC_TIMEOUT)
+                .await
+            else {
                 exit_err = Some("Discord is not running".to_string());
                 break;
             };
@@ -1848,20 +1872,40 @@ impl DiscordMonitor {
             if ch_id != sub_voice_ch {
                 if let Some(ref old_cid) = sub_voice_ch {
                     let _ = self
-                        .rpc("UNSUBSCRIBE", json!({ "channel_id": old_cid }), Some("SPEAKING_START"), RPC_TIMEOUT)
+                        .rpc(
+                            "UNSUBSCRIBE",
+                            json!({ "channel_id": old_cid }),
+                            Some("SPEAKING_START"),
+                            RPC_TIMEOUT,
+                        )
                         .await;
                     let _ = self
-                        .rpc("UNSUBSCRIBE", json!({ "channel_id": old_cid }), Some("SPEAKING_STOP"), RPC_TIMEOUT)
+                        .rpc(
+                            "UNSUBSCRIBE",
+                            json!({ "channel_id": old_cid }),
+                            Some("SPEAKING_STOP"),
+                            RPC_TIMEOUT,
+                        )
                         .await;
                     let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                     g.speaking_ids.clear();
                 }
                 if let Some(ref new_cid) = ch_id {
                     let _ = self
-                        .rpc("SUBSCRIBE", json!({ "channel_id": new_cid }), Some("SPEAKING_START"), RPC_TIMEOUT)
+                        .rpc(
+                            "SUBSCRIBE",
+                            json!({ "channel_id": new_cid }),
+                            Some("SPEAKING_START"),
+                            RPC_TIMEOUT,
+                        )
                         .await;
                     let _ = self
-                        .rpc("SUBSCRIBE", json!({ "channel_id": new_cid }), Some("SPEAKING_STOP"), RPC_TIMEOUT)
+                        .rpc(
+                            "SUBSCRIBE",
+                            json!({ "channel_id": new_cid }),
+                            Some("SPEAKING_STOP"),
+                            RPC_TIMEOUT,
+                        )
                         .await;
                 }
                 sub_voice_ch = ch_id.clone();
@@ -1914,13 +1958,16 @@ impl DiscordMonitor {
                 .rpc("GET_GUILD", json!({ "guild_id": gid }), None, RPC_TIMEOUT)
                 .await
                 .ok()
-                .and_then(|d| {
-                    extract_guild_icon_hash(d.get("icon_url").and_then(Value::as_str))
-                });
+                .and_then(|d| extract_guild_icon_hash(d.get("icon_url").and_then(Value::as_str)));
             guilds.push((gid.to_string(), gname.clone(), icon.clone()));
 
             if let Ok(ch_val) = self
-                .rpc("GET_CHANNELS", json!({ "guild_id": gid }), None, RPC_TIMEOUT)
+                .rpc(
+                    "GET_CHANNELS",
+                    json!({ "guild_id": gid }),
+                    None,
+                    RPC_TIMEOUT,
+                )
                 .await
                 && let Some(chs) = ch_val.get("channels").and_then(Value::as_array)
             {

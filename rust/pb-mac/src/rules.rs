@@ -322,7 +322,9 @@ impl RuleEngine {
                     }
                     let matched = names.is_empty()
                         || names.iter().any(|n| {
-                            s.project.to_ascii_lowercase().contains(&n.to_ascii_lowercase())
+                            s.project
+                                .to_ascii_lowercase()
+                                .contains(&n.to_ascii_lowercase())
                                 || s.tool.eq_ignore_ascii_case(n)
                         });
                     if matched {
@@ -431,7 +433,10 @@ impl RuleEngine {
                         continue;
                     }
                     if let Some(hit) = q.limits.iter().find(|l| l.percent >= limit) {
-                        return (true, format!("{} {} {:.0}%", q.name, hit.label, hit.percent));
+                        return (
+                            true,
+                            format!("{} {} {:.0}%", q.name, hit.label, hit.percent),
+                        );
                     }
                 }
                 (false, String::new())
@@ -463,7 +468,11 @@ impl RuleEngine {
                         .filter(|s| s.is_finite() && *s > 0.0)
                     {
                         let item = self.push.get(match_str);
-                        let since = item.as_ref().map(|i| i.at).unwrap_or(0).max(self.started_at_ms);
+                        let since = item
+                            .as_ref()
+                            .map(|i| i.at)
+                            .unwrap_or(0)
+                            .max(self.started_at_ms);
                         if now_epoch_ms() - since >= (sec * 1000.0) as i64 {
                             return (true, format!("{match_str}: stale"));
                         }
@@ -523,7 +532,11 @@ impl RuleEngine {
                 };
                 let level = r.level.as_deref().unwrap_or("info");
                 let wake = matches!(level, "warn" | "error");
-                let sound = if r.sound { Value::Bool(true) } else { Value::Null };
+                let sound = if r.sound {
+                    Value::Bool(true)
+                } else {
+                    Value::Null
+                };
                 self.push.emit(
                     "notify",
                     Some(json!({
@@ -544,8 +557,8 @@ impl RuleEngine {
                         .as_deref()
                         .unwrap_or("true")
                         .replace("{detail}", detail);
-                    let parsed = serde_json::from_str::<Value>(&val_str)
-                        .unwrap_or(Value::String(val_str));
+                    let parsed =
+                        serde_json::from_str::<Value>(&val_str).unwrap_or(Value::String(val_str));
                     let _ = self.push.set(key, parsed, None);
                 }
             }
@@ -590,9 +603,9 @@ impl RuleEngine {
                         && (sc.toggle || sc.cmd == "builtin:mute")
                         && self.shortcuts.state(&sc, &self.push, &self.audio) == Some(true)
                     {
-                        let _ = self
-                            .shortcuts
-                            .run(&cfg, sc_id, &self.push, &self.audio, false, None);
+                        let _ =
+                            self.shortcuts
+                                .run(&cfg, sc_id, &self.push, &self.audio, false, None);
                     }
                 }
             }
@@ -607,8 +620,10 @@ mod tests {
 
     #[test]
     fn pause_and_resume_window() {
-        let tmp_cfg = std::env::temp_dir().join(format!("pb-rules-cfg-{}.json", std::process::id()));
-        let tmp_data = std::env::temp_dir().join(format!("pb-rules-data-{}.json", std::process::id()));
+        let tmp_cfg =
+            std::env::temp_dir().join(format!("pb-rules-cfg-{}.json", std::process::id()));
+        let tmp_data =
+            std::env::temp_dir().join(format!("pb-rules-data-{}.json", std::process::id()));
         std::fs::write(&tmp_cfg, r#"{"ping":{"host":""}}"#).unwrap();
         let config = Arc::new(pb_config::ConfigStore::new(tmp_cfg.clone()));
         let push = pb_push::PushStore::new(tmp_data.clone());

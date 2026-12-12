@@ -57,9 +57,7 @@ pub fn rid() -> &'static str {
 pub fn system_time_to_dotnet_ticks(t: SystemTime) -> i64 {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => {
-            DOTNET_EPOCH_TICKS
-                + (d.as_secs() as i64) * 10_000_000
-                + (d.subsec_nanos() as i64) / 100
+            DOTNET_EPOCH_TICKS + (d.as_secs() as i64) * 10_000_000 + (d.subsec_nanos() as i64) / 100
         }
         Err(_) => DOTNET_EPOCH_TICKS,
     }

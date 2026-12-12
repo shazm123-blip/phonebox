@@ -3,6 +3,8 @@
 //! 3-tier TLS trust (pinned SHA-256 fingerprint, custom CA file, macOS system roots), QoS 0/1/2
 //! publish, wildcard subscriptions -> `PushStore`, and rate-limited widget actions.
 
+type PendingAcks = HashMap<u16, (u8, oneshot::Sender<Result<(), &'static str>>)>;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -210,10 +212,7 @@ pub fn valid_key(s: &str) -> bool {
 }
 
 pub fn valid_filter(s: &str) -> bool {
-    if s.is_empty()
-        || s.len() > 256
-        || s.chars().any(char::is_control)
-        || s.starts_with("$share/")
+    if s.is_empty() || s.len() > 256 || s.chars().any(char::is_control) || s.starts_with("$share/")
     {
         return false;
     }
@@ -319,9 +318,8 @@ pub fn normalize_mqtt_obj(obj: &serde_json::Map<String, Value>) -> MqttConfig {
     };
     let tls = field_ci(obj, "tls").and_then(Value::as_bool) == Some(true);
     let ca_file = clean_opt(field_ci(obj, "caFile").and_then(Value::as_str), 1024);
-    let pinned_fingerprint = clean_fingerprint(
-        field_ci(obj, "pinnedFingerprint").and_then(Value::as_str),
-    );
+    let pinned_fingerprint =
+        clean_fingerprint(field_ci(obj, "pinnedFingerprint").and_then(Value::as_str));
     let client_id = clean_opt(field_ci(obj, "clientId").and_then(Value::as_str), 128);
     let username = clean_opt(field_ci(obj, "username").and_then(Value::as_str), 256);
     let password = field_ci(obj, "password")
@@ -347,8 +345,8 @@ pub fn normalize_mqtt_obj(obj: &serde_json::Map<String, Value>) -> MqttConfig {
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .clamp(0, 2) as u8;
-    let will_retain = will_topic.is_some()
-        && field_ci(obj, "willRetain").and_then(Value::as_bool) == Some(true);
+    let will_retain =
+        will_topic.is_some() && field_ci(obj, "willRetain").and_then(Value::as_bool) == Some(true);
 
     let mut subscriptions = Vec::new();
     let mut seen_keys = HashSet::new();
@@ -439,15 +437,13 @@ pub fn normalize_mqtt_obj(obj: &serde_json::Map<String, Value>) -> MqttConfig {
                         continue;
                     }
                 }
-                "slider" => {
-                    if range.is_none() || !payload.contains("{value}") {
-                        continue;
-                    }
+                "slider" if (range.is_none() || !payload.contains("{value}")) => {
+                    continue;
                 }
                 _ => {}
             }
-            let name =
-                clean_opt(field_ci(ao, "name").and_then(Value::as_str), 64).unwrap_or_else(|| id.to_string());
+            let name = clean_opt(field_ci(ao, "name").and_then(Value::as_str), 64)
+                .unwrap_or_else(|| id.to_string());
             let qos = field_ci(ao, "qos")
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
@@ -517,7 +513,10 @@ pub fn same_broker(a: &MqttConfig, b: &MqttConfig) -> bool {
         && a.tls == b.tls
 }
 
-pub fn config_for_test(sent_obj: &serde_json::Map<String, Value>, stored: &MqttConfig) -> MqttConfig {
+pub fn config_for_test(
+    sent_obj: &serde_json::Map<String, Value>,
+    stored: &MqttConfig,
+) -> MqttConfig {
     let typed = field_ci(sent_obj, "password").is_some_and(|v| !v.is_null());
     let mut cfg = normalize_mqtt_obj(sent_obj);
     if !typed && same_broker(&cfg, stored) {
@@ -623,16 +622,10 @@ fn load_ca_file_roots(path: &str) -> Result<RootCertStore, &'static str> {
     }
     if added == 0 {
         // Fallback: single DER certificate
-        store
-            .add(CertificateDer::from(raw))
-            .map_err(|_| "config")?;
+        store.add(CertificateDer::from(raw)).map_err(|_| "config")?;
         added = 1;
     }
-    if added == 0 {
-        Err("config")
-    } else {
-        Ok(store)
-    }
+    if added == 0 { Err("config") } else { Ok(store) }
 }
 
 pub fn build_mqtt_tls_connector(
@@ -825,7 +818,10 @@ fn build_connect_packet(cfg: &MqttConfig, client_id: &str) -> Vec<u8> {
     push_mqtt_str(&mut vh_payload, client_id);
     if let Some(ref wt) = cfg.will_topic {
         push_mqtt_str(&mut vh_payload, wt);
-        push_mqtt_bytes(&mut vh_payload, cfg.will_payload.as_deref().unwrap_or("").as_bytes());
+        push_mqtt_bytes(
+            &mut vh_payload,
+            cfg.will_payload.as_deref().unwrap_or("").as_bytes(),
+        );
     }
     if let Some(ref u) = cfg.username {
         push_mqtt_str(&mut vh_payload, u);
@@ -868,7 +864,13 @@ fn build_unsubscribe_packet(pid: u16, topics: &[String]) -> Vec<u8> {
     pkt
 }
 
-fn build_publish_packet(topic: &str, payload: &[u8], qos: u8, retain: bool, pid: Option<u16>) -> Vec<u8> {
+fn build_publish_packet(
+    topic: &str,
+    payload: &[u8],
+    qos: u8,
+    retain: bool,
+    pid: Option<u16>,
+) -> Vec<u8> {
     let mut body = Vec::with_capacity(topic.len() + payload.len() + 4);
     push_mqtt_str(&mut body, topic);
     if qos > 0
@@ -964,7 +966,9 @@ fn parse_publish_packet(pkt: &RawPacket) -> Option<(String, Vec<u8>, u8, Option<
     if 2 + tlen > pkt.body.len() {
         return None;
     }
-    let topic = std::str::from_utf8(&pkt.body[2..2 + tlen]).ok()?.to_string();
+    let topic = std::str::from_utf8(&pkt.body[2..2 + tlen])
+        .ok()?
+        .to_string();
     let mut off = 2 + tlen;
     let pid = if qos > 0 {
         if off + 2 > pkt.body.len() {
@@ -1001,10 +1005,7 @@ fn classify_connect_io(e: &std::io::Error) -> &'static str {
     }
 }
 
-async fn open_mqtt_transport(
-    cfg: &MqttConfig,
-    id_suffix: &str,
-) -> Result<Transport, &'static str> {
+async fn open_mqtt_transport(cfg: &MqttConfig, id_suffix: &str) -> Result<Transport, &'static str> {
     let Some(host) = clean_host(cfg.host.as_deref()) else {
         return Err("config");
     };
@@ -1017,12 +1018,14 @@ async fn open_mqtt_transport(
         None
     };
 
-    let addrs: Vec<std::net::SocketAddr> =
-        tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host.as_str(), cfg.port)))
-            .await
-            .map_err(|_| "timeout")?
-            .map_err(|_| "dns")?
-            .collect();
+    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host.as_str(), cfg.port)),
+    )
+    .await
+    .map_err(|_| "timeout")?
+    .map_err(|_| "dns")?
+    .collect();
     if addrs.is_empty() {
         return Err("dns");
     }
@@ -1042,18 +1045,12 @@ async fn open_mqtt_transport(
     }
     let tcp = tcp_opt.ok_or(last_err)?;
 
-    let stream: Box<dyn AsyncStream> = if let Some((connector, rejected)) = tls_pair {
+    let stream: Box<dyn AsyncStream> = if let Some((connector, _)) = tls_pair {
         let sni = ServerName::try_from(host.clone()).map_err(|_| "tls")?;
         let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(sni, tcp))
             .await
             .map_err(|_| "timeout")?
-            .map_err(|_| {
-                if rejected.load(Ordering::SeqCst) {
-                    "tls"
-                } else {
-                    "tls"
-                }
-            })?;
+            .map_err(|_| "tls")?;
         Box::new(tls)
     } else {
         Box::new(tcp)
@@ -1068,10 +1065,8 @@ async fn open_mqtt_transport(
         };
         let uri = format!("{scheme}://{host_fmt}:{}{}", cfg.port, cfg.web_socket_path);
         let mut req = uri.into_client_request().map_err(|_| "config")?;
-        req.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            WsHeaderValue::from_static("mqtt"),
-        );
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", WsHeaderValue::from_static("mqtt"));
         let (ws, _) = tokio::time::timeout(
             CONNECT_TIMEOUT,
             tokio_tungstenite::client_async(req, stream),
@@ -1280,14 +1275,12 @@ impl MqttFeed {
             if slot.waiting.is_none() {
                 continue;
             }
-            if all
-                || now.saturating_duration_since(slot.last_written).as_millis()
-                    >= FEED_INTERVAL_MS
+            if (all
+                || now.saturating_duration_since(slot.last_written).as_millis() >= FEED_INTERVAL_MS)
+                && let Some(v) = slot.waiting.take()
             {
-                if let Some(v) = slot.waiting.take() {
-                    let _ = self.push.set(key, v, None);
-                    slot.last_written = now;
-                }
+                let _ = self.push.set(key, v, None);
+                slot.last_written = now;
             }
         }
     }
@@ -1370,9 +1363,10 @@ fn find_mqtt_widget_options(
     let selected: Option<HashSet<&str>> = device_id
         .filter(|d| !d.is_empty())
         .and_then(|dev| {
-            cfg.get("phones")?.as_array()?.iter().find(|p| {
-                p.get("id").and_then(Value::as_str) == Some(dev)
-            })
+            cfg.get("phones")?
+                .as_array()?
+                .iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(dev))
         })
         .and_then(|p| p.get("pages").and_then(Value::as_array))
         .map(|arr| arr.iter().filter_map(Value::as_str).collect::<HashSet<_>>())
@@ -1525,7 +1519,10 @@ impl MqttService {
     }
 
     /// `POST /api/mqtt/test` (local-only, `Program.cs:1043`).
-    pub async fn test_connection(&self, sent_obj: &serde_json::Map<String, Value>) -> MqttTestResult {
+    pub async fn test_connection(
+        &self,
+        sent_obj: &serde_json::Map<String, Value>,
+    ) -> MqttTestResult {
         let (live, _) = self.cfg.get_cached();
         let stored = read_mqtt_config(&live);
         let cfg = config_for_test(sent_obj, &stored);
@@ -1615,10 +1612,18 @@ impl MqttService {
                     return Err((400, "value", "This action takes no value."));
                 }
                 let Some(ref sk) = action.state_key else {
-                    return Err((409, "state-unknown", "The state of this toggle is not known yet."));
+                    return Err((
+                        409,
+                        "state-unknown",
+                        "The state of this toggle is not known yet.",
+                    ));
                 };
                 let Some(item) = self.push.get(sk) else {
-                    return Err((409, "state-unknown", "The state of this toggle is not known yet."));
+                    return Err((
+                        409,
+                        "state-unknown",
+                        "The state of this toggle is not known yet.",
+                    ));
                 };
                 if data_is_on(&item.data) {
                     action.payload_off.clone().unwrap_or_default()
@@ -1781,11 +1786,8 @@ impl MqttService {
 
         // Persistent session: unsubscribe removed topics from previous run
         let session_key = cfg.session_key();
-        let current_topics: HashSet<String> = cfg
-            .subscriptions
-            .iter()
-            .map(|s| s.topic.clone())
-            .collect();
+        let current_topics: HashSet<String> =
+            cfg.subscriptions.iter().map(|s| s.topic.clone()).collect();
         let mut rx_buf = Vec::with_capacity(8192);
         let mut early_publishes: Vec<RawPacket> = Vec::new();
         if !cfg.clean_session {
@@ -1888,16 +1890,18 @@ impl MqttService {
         let mut feed = MqttFeed::new(cfg.subscriptions.clone(), Arc::clone(&self.push));
         for pkt in early_publishes {
             if let Some((topic, payload, qos, pid)) = parse_publish_packet(&pkt) {
-                self.last_message_at.store(now_epoch_ms(), Ordering::Relaxed);
+                self.last_message_at
+                    .store(now_epoch_ms(), Ordering::Relaxed);
                 feed.ingest(&topic, &payload);
-                if qos == 1 && let Some(id) = pid {
+                if qos == 1
+                    && let Some(id) = pid
+                {
                     let _ = transport.write_all_flush(&build_ack_packet(0x40, id)).await;
                 }
             }
         }
         feed.flush(false);
-        let mut pending_acks: HashMap<u16, (u8, oneshot::Sender<Result<(), &'static str>>)> =
-            HashMap::new();
+        let mut pending_acks: PendingAcks = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let keepalive = Duration::from_secs(cfg.keep_alive_sec.max(5) as u64);
@@ -2103,8 +2107,7 @@ mod tests {
             assert_eq!(pub_pkt.header >> 4, 3);
             let (t, payload, qos, pub_pid) = parse_publish_packet(&pub_pkt).unwrap();
             assert_eq!(qos, 1);
-            *rec_clone.lock().unwrap() =
-                Some((t, String::from_utf8(payload).unwrap()));
+            *rec_clone.lock().unwrap() = Some((t, String::from_utf8(payload).unwrap()));
             tr.write_all_flush(&build_ack_packet(0x40, pub_pid.unwrap()))
                 .await
                 .unwrap();

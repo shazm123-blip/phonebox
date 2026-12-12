@@ -209,11 +209,7 @@ impl FeedMonitor {
                 40,
             );
             out.push(FeedSource {
-                name: if name.is_empty() {
-                    url.clone()
-                } else {
-                    name
-                },
+                name: if name.is_empty() { url.clone() } else { name },
                 url,
                 category,
             });
@@ -301,7 +297,10 @@ impl FeedMonitor {
             match (pa > 0, pb > 0) {
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
-                (true, true) => pb.cmp(&pa).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)),
+                (true, true) => pb
+                    .cmp(&pa)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1)),
                 (false, false) => a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)),
             }
         });
@@ -376,13 +375,14 @@ fn fetch_and_parse_feed(
         let host = cur_url.host_str().unwrap_or("").to_string();
         let port = cur_url.port_or_known_default().unwrap_or(80);
         let allow_private = first_is_local && host.eq_ignore_ascii_case(&first_host);
-        let ips = match resolve_filtered(&host, port, |ip| is_feed_allowed_address(ip, allow_private)) {
-            Ok(v) => v,
-            Err(FetchError::BlockedIp) => {
-                return FeedFetchOutcome::Error("blocked address".to_string());
-            }
-            Err(e) => return FeedFetchOutcome::Error(e.to_string()),
-        };
+        let ips =
+            match resolve_filtered(&host, port, |ip| is_feed_allowed_address(ip, allow_private)) {
+                Ok(v) => v,
+                Err(FetchError::BlockedIp) => {
+                    return FeedFetchOutcome::Error("blocked address".to_string());
+                }
+                Err(e) => return FeedFetchOutcome::Error(e.to_string()),
+            };
 
         let mut hdrs: Vec<(&str, &str)> = vec![("Accept", ACCEPT_HDR)];
         if hop == 0 {
@@ -529,8 +529,9 @@ pub fn parse_feed_xml(
             } else {
                 clean_t.as_str()
             };
-            let id = hex::encode(Sha256::digest(format!("{source_url}\n{key_part}").as_bytes()))
-                [..16]
+            let id = hex::encode(Sha256::digest(
+                format!("{source_url}\n{key_part}").as_bytes(),
+            ))[..16]
                 .to_string();
             let published = parse_feed_date(pub_date.trim()).unwrap_or(0);
             items.push(FeedItem {
@@ -928,7 +929,8 @@ mod tests {
   </item>
 </channel></rss>"#;
         let base = Url::parse("https://example.com/feed.xml").unwrap();
-        let items = parse_feed_xml(rss, &base, "https://example.com/feed.xml", "Ex", "Tech").unwrap();
+        let items =
+            parse_feed_xml(rss, &base, "https://example.com/feed.xml", "Ex", "Tech").unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "Hello Rust & World");
         assert_eq!(items[0].link.as_deref(), Some("https://example.com/post/1"));

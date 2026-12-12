@@ -93,8 +93,11 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("pb-phone-mic-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let cfg_path = tmp.join("config.json");
-        std::fs::write(&cfg_path, r#"{"phoneMic":{"enabled":true,"startMuted":true}}"#)
-            .expect("seed cfg");
+        std::fs::write(
+            &cfg_path,
+            r#"{"phoneMic":{"enabled":true,"startMuted":true}}"#,
+        )
+        .expect("seed cfg");
         let cfg = Arc::new(pb_config::ConfigStore::new(cfg_path));
         let mic = PhoneMicState::new(cfg);
 

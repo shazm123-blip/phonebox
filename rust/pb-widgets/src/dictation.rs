@@ -143,7 +143,11 @@ impl DictationService {
             return (403, json!({ "error": "typing was turned off" }));
         }
 
-        let payload = if press_enter { line } else { format!("{line} ") };
+        let payload = if press_enter {
+            line
+        } else {
+            format!("{line} ")
+        };
         let typed = tokio::task::spawn_blocking(move || pb_mac::input::type_text(&payload)).await;
         match typed {
             Ok(Ok(())) => {}
@@ -155,7 +159,10 @@ impl DictationService {
             match ent {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
-                    return (500, json!({ "error": "the computer refused the Enter key" }));
+                    return (
+                        500,
+                        json!({ "error": "the computer refused the Enter key" }),
+                    );
                 }
                 Err(_) => return (500, json!({ "error": "the text could not be typed" })),
             }

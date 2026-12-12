@@ -10,8 +10,13 @@ mod tests {
 
     #[test]
     fn adb_framing_and_device_parsing() {
-        assert_eq!(adb::encode_request("host:track-devices"), b"0012host:track-devices");
-        let (devs, unauth) = adb::parse_devices_payload("SERIAL1\tdevice\n192.168.1.5:5555\tunauthorized\nBAD\toffline\n");
+        assert_eq!(
+            adb::encode_request("host:track-devices"),
+            b"0012host:track-devices"
+        );
+        let (devs, unauth) = adb::parse_devices_payload(
+            "SERIAL1\tdevice\n192.168.1.5:5555\tunauthorized\nBAD\toffline\n",
+        );
         assert_eq!(devs, vec!["SERIAL1"]);
         assert_eq!(unauth, vec!["192.168.1.5:5555"]);
     }
@@ -41,7 +46,10 @@ mod tests {
         assert_eq!(parsed, nonce);
         let mac = ios_usb::compute_auth("secret-token", &parsed);
         assert_eq!(mac.len(), 64);
-        assert!(mac.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert!(
+            mac.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
     }
 
     #[tokio::test]

@@ -121,7 +121,13 @@ pub fn write_dotnet_json_string(out: &mut String, s: &str, escape_html: bool) {
             '&' if escape_html => out.push_str("\\u0026"),
             '\'' if escape_html => out.push_str("\\u0027"),
             '+' if escape_html => out.push_str("\\u002B"),
-            _ if cp < 0x20 || cp == 0x7F || cp == 0x00A0 || cp == 0x00AD || cp == 0x2028 || cp == 0x2029 => {
+            _ if cp < 0x20
+                || cp == 0x7F
+                || cp == 0x00A0
+                || cp == 0x00AD
+                || cp == 0x2028
+                || cp == 0x2029 =>
+            {
                 out.push_str(&format!("\\u{cp:04X}"));
             }
             _ if cp > 0xFFFF => {

@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::http_client::{
-    HttpError, HttpResponse, format_local_hhmm, http_get, sha256_hex_prefix,
-};
+use crate::http_client::{HttpError, HttpResponse, format_local_hhmm, http_get, sha256_hex_prefix};
 use crate::quotas::{QuotaLimit, QuotaProvider};
 use crate::time_util::parse_iso_ms;
 
@@ -27,8 +25,7 @@ const UNRECOGNIZED_MS: i64 = 900_000;
 const MAX_WAIT_MS: i64 = 3_605_000;
 const PLAN_CACHE_MS: i64 = 6 * 3_600_000;
 const MAX_BODY_BYTES: usize = 256 * 1024;
-const REFUSED_MESSAGE: &str =
-    "Grok did not accept the sign-in; it will refresh when Grok runs";
+const REFUSED_MESSAGE: &str = "Grok did not accept the sign-in; it will refresh when Grok runs";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthKind {
@@ -96,7 +93,11 @@ pub fn read_auth(json: &str, now_ms: i64) -> GrokAuth {
         if where_kind == 0 {
             continue;
         }
-        let Some(token) = entry.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(token) = entry
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         if rejected_token(token) {
@@ -244,7 +245,10 @@ pub fn parse_credits(json: &str, now_ms: i64) -> Option<GrokReading> {
     })
 }
 
-fn parse_period(config: &serde_json::Map<String, Value>, now_ms: i64) -> (Option<i64>, Option<i64>) {
+fn parse_period(
+    config: &serde_json::Map<String, Value>,
+    now_ms: i64,
+) -> (Option<i64>, Option<i64>) {
     let current = config.get("currentPeriod");
     let current_end = current
         .and_then(|c| c.get("end"))
@@ -431,23 +435,19 @@ impl GrokQuotaState {
     }
 
     pub fn tick_live(&mut self, enabled: bool, now_ms: i64) {
-        self.tick_with(
-            enabled,
-            now_ms,
-            |url, token, timeout| {
-                let auth = format!("Bearer {token}");
-                http_get(
-                    url,
-                    &[
-                        ("Authorization", &auth),
-                        ("x-xai-token-auth", "xai-grok-cli"),
-                        ("Accept", "application/json"),
-                    ],
-                    timeout,
-                    MAX_BODY_BYTES,
-                )
-            },
-        );
+        self.tick_with(enabled, now_ms, |url, token, timeout| {
+            let auth = format!("Bearer {token}");
+            http_get(
+                url,
+                &[
+                    ("Authorization", &auth),
+                    ("x-xai-token-auth", "xai-grok-cli"),
+                    ("Accept", "application/json"),
+                ],
+                timeout,
+                MAX_BODY_BYTES,
+            )
+        });
     }
 
     pub fn tick_with<F>(&mut self, enabled: bool, now_ms: i64, mut fetch: F)
@@ -482,7 +482,10 @@ impl GrokQuotaState {
         }
 
         let auth = read_auth(&json, now_ms);
-        let Some(sign_in) = (auth.kind == AuthKind::Ready).then_some(auth.sign_in).flatten() else {
+        let Some(sign_in) = (auth.kind == AuthKind::Ready)
+            .then_some(auth.sign_in)
+            .flatten()
+        else {
             let plan = self
                 .reading
                 .as_ref()
@@ -585,7 +588,8 @@ impl GrokQuotaState {
                     ));
                     return (GrokResult::Unrecognized, None);
                 };
-                let settings_plan = self.resolve_settings_plan(&sign_in.token, print, now_ms, fetch);
+                let settings_plan =
+                    self.resolve_settings_plan(&sign_in.token, print, now_ms, fetch);
                 let plan = settings_plan
                     .or(credits.tier)
                     .unwrap_or_else(|| sign_in.plan_fallback.clone());
@@ -624,21 +628,20 @@ impl GrokQuotaState {
             Err(HttpError::Offline(msg)) => {
                 self.offline = self.offline.saturating_add(1);
                 if self.offline > OFFLINE_RETRIES
-                    || !self
-                        .reading
-                        .as_ref()
-                        .is_some_and(|r| !r.limits.is_empty())
+                    || !self.reading.as_ref().is_some_and(|r| !r.limits.is_empty())
                 {
-                    self.reading = Some(
-                        self.keep(&sign_in.plan_fallback, &format!("Could not reach Grok: {msg}")),
-                    );
+                    self.reading = Some(self.keep(
+                        &sign_in.plan_fallback,
+                        &format!("Could not reach Grok: {msg}"),
+                    ));
                 }
                 (GrokResult::Offline, None)
             }
             Err(e) => {
-                self.reading = Some(
-                    self.keep(&sign_in.plan_fallback, &format!("Could not fetch quota: {e}")),
-                );
+                self.reading = Some(self.keep(
+                    &sign_in.plan_fallback,
+                    &format!("Could not fetch quota: {e}"),
+                ));
                 (GrokResult::Failed, None)
             }
         }

@@ -144,7 +144,9 @@ pub fn clean_host(raw: Option<&str>) -> Option<String> {
             && lab.len() <= 63
             && !lab.starts_with('-')
             && !lab.ends_with('-')
-            && lab.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && lab
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }) {
         Some(h.to_string())
     } else {
@@ -341,7 +343,10 @@ fn account_signature(a: &MailAccount, every_sec: i64) -> String {
     .to_string()
 }
 
-fn wanted_accounts(cfg: &serde_json::Map<String, Value>, mail: &MailConfigNormalized) -> HashSet<String> {
+fn wanted_accounts(
+    cfg: &serde_json::Map<String, Value>,
+    mail: &MailConfigNormalized,
+) -> HashSet<String> {
     let mut wanted = HashSet::new();
     if !mail.enabled || mail.accounts.is_empty() {
         return wanted;
@@ -377,11 +382,7 @@ fn wanted_accounts(cfg: &serde_json::Map<String, Value>, mail: &MailConfigNormal
             if r.get("when").and_then(Value::as_str) != Some("mail-unread") {
                 continue;
             }
-            let m = r
-                .get("match")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let m = r.get("match").and_then(Value::as_str).unwrap_or("").trim();
             if m.is_empty() {
                 return all_names();
             }
@@ -670,7 +671,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
                     self.write_line(&format!("{tag} AUTHENTICATE PLAIN {b64}"))
                         .await?;
                 } else {
-                    self.write_line(&format!("{tag} AUTHENTICATE PLAIN")).await?;
+                    self.write_line(&format!("{tag} AUTHENTICATE PLAIN"))
+                        .await?;
                     let cont = self.read_line_bounded().await?;
                     if !cont.starts_with('+') {
                         return Err(ImapErr::Auth);
@@ -682,7 +684,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
             }
             Some("LOGIN") => {
                 let tag = self.next_tag();
-                self.write_line(&format!("{tag} AUTHENTICATE LOGIN")).await?;
+                self.write_line(&format!("{tag} AUTHENTICATE LOGIN"))
+                    .await?;
                 let c1 = self.read_line_bounded().await?;
                 if !c1.starts_with('+') {
                     return Err(ImapErr::Auth);
@@ -711,13 +714,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
     }
 
     async fn auth_scram(&mut self, sha256: bool, user: &str, pass: &str) -> Result<(), ImapErr> {
-        let mech = if sha256 { "SCRAM-SHA-256" } else { "SCRAM-SHA-1" };
+        let mech = if sha256 {
+            "SCRAM-SHA-256"
+        } else {
+            "SCRAM-SHA-1"
+        };
         let c_nonce = pb_config::new_token();
         let bare = format!("n={},r={c_nonce}", scram_escape_user(user));
         let first_msg = format!("n,,{bare}");
         let first_b64 = base64::engine::general_purpose::STANDARD.encode(first_msg.as_bytes());
         let tag = self.next_tag();
-        self.write_line(&format!("{tag} AUTHENTICATE {mech}")).await?;
+        self.write_line(&format!("{tag} AUTHENTICATE {mech}"))
+            .await?;
         let c0 = self.read_line_bounded().await?;
         if !c0.starts_with('+') {
             return Err(ImapErr::Auth);
@@ -762,11 +770,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
             let mut ck = HmacSha256::new_from_slice(&salted).unwrap();
             ck.update(b"Client Key");
             let client_key = ck.finalize().into_bytes();
-            let stored_key = Sha256::digest(&client_key);
+            let stored_key = Sha256::digest(client_key);
             let mut cs = HmacSha256::new_from_slice(&stored_key).unwrap();
             cs.update(auth_msg.as_bytes());
             let sig = cs.finalize().into_bytes();
-            let proof: Vec<u8> = client_key.iter().zip(sig.iter()).map(|(a, b)| a ^ b).collect();
+            let proof: Vec<u8> = client_key
+                .iter()
+                .zip(sig.iter())
+                .map(|(a, b)| a ^ b)
+                .collect();
             base64::engine::general_purpose::STANDARD.encode(proof)
         } else {
             type HmacSha1 = Hmac<Sha1>;
@@ -774,11 +786,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapSession<S> {
             let mut ck = HmacSha1::new_from_slice(&salted).unwrap();
             ck.update(b"Client Key");
             let client_key = ck.finalize().into_bytes();
-            let stored_key = Sha1::digest(&client_key);
+            let stored_key = Sha1::digest(client_key);
             let mut cs = HmacSha1::new_from_slice(&stored_key).unwrap();
             cs.update(auth_msg.as_bytes());
             let sig = cs.finalize().into_bytes();
-            let proof: Vec<u8> = client_key.iter().zip(sig.iter()).map(|(a, b)| a ^ b).collect();
+            let proof: Vec<u8> = client_key
+                .iter()
+                .zip(sig.iter())
+                .map(|(a, b)| a ^ b)
+                .collect();
             base64::engine::general_purpose::STANDARD.encode(proof)
         };
 
@@ -913,12 +929,14 @@ async fn count_account_imap(acc: &MailAccount) -> ImapOutcome {
 }
 
 async fn count_account_inner(acc: &MailAccount, pass: &str) -> Result<ImapOutcome, ImapErr> {
-    let addrs: Vec<std::net::SocketAddr> =
-        tokio::time::timeout(IO_TIMEOUT, tokio::net::lookup_host((acc.host.as_str(), acc.port)))
-            .await
-            .map_err(|_| ImapErr::Timeout)?
-            .map_err(|_| ImapErr::Dns)?
-            .collect();
+    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        IO_TIMEOUT,
+        tokio::net::lookup_host((acc.host.as_str(), acc.port)),
+    )
+    .await
+    .map_err(|_| ImapErr::Timeout)?
+    .map_err(|_| ImapErr::Dns)?
+    .collect();
     if addrs.is_empty() {
         return Err(ImapErr::Dns);
     }
@@ -938,7 +956,8 @@ async fn count_account_inner(acc: &MailAccount, pass: &str) -> Result<ImapOutcom
     let tcp = tcp_opt.ok_or(last_err)?;
 
     let connector = system_tls_connector().map_err(|_| ImapErr::Tls)?;
-    let sni = rustls::pki_types::ServerName::try_from(acc.host.clone()).map_err(|_| ImapErr::Tls)?;
+    let sni =
+        rustls::pki_types::ServerName::try_from(acc.host.clone()).map_err(|_| ImapErr::Tls)?;
 
     if acc.start_tls {
         let mut plain = ImapSession::new(tcp);
@@ -1159,8 +1178,11 @@ impl MailMonitor {
             // Keep refused entries as long as account still exists with same signature
             g.refused
                 .retain(|k, st| all_sigs.get(k).is_some_and(|s| s == &st.signature));
-            g.results
-                .retain(|k, st| active_sigs.get(k).is_some_and(|(_, s, _)| s == &st.signature));
+            g.results.retain(|k, st| {
+                active_sigs
+                    .get(k)
+                    .is_some_and(|(_, s, _)| s == &st.signature)
+            });
 
             let dead_keys: Vec<String> = g
                 .workers
@@ -1169,7 +1191,9 @@ impl MailMonitor {
                     !active_sigs
                         .get(*k)
                         .is_some_and(|(_, s, _)| s == &w.signature)
-                        || g.refused.get(*k).is_some_and(|r| r.signature == w.signature)
+                        || g.refused
+                            .get(*k)
+                            .is_some_and(|r| r.signature == w.signature)
                 })
                 .map(|(k, _)| k.clone())
                 .collect();

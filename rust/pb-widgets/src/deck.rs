@@ -2,6 +2,8 @@
 //! `ControlDeck.RadioLogos.cs`, `ControlDeck.RadioDirectory.cs`, `ControlDeck.Sleep.cs`,
 //! `ControlDeck.Leases.cs`) and AppConsole (`AppConsole.cs`).
 
+type PlayerCache = Mutex<HashMap<bool, (Instant, Option<(String, PathBuf)>)>>;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{ToSocketAddrs, UdpSocket};
@@ -23,7 +25,9 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 use url::Url;
 
 use crate::klipper::{clean_text_max, field_ci, now_epoch_ms, percent_encode_query};
-use crate::net::{CurlOptions, FetchError, PHONEBOX_UA, curl_fetch, is_public_address, resolve_filtered};
+use crate::net::{
+    CurlOptions, FetchError, PHONEBOX_UA, curl_fetch, is_public_address, resolve_filtered,
+};
 use crate::obs::{DeckResult, ObsMonitor};
 use crate::plex::PlexControl;
 use crate::spotify::SpotifyControl;
@@ -113,9 +117,7 @@ fn read_actions(cfg: &Map<String, Value>) -> Vec<DeckActionCfg> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let value = field_ci(o, "value")
-            .and_then(Value::as_i64)
-            .unwrap_or(100);
+        let value = field_ci(o, "value").and_then(Value::as_i64).unwrap_or(100);
         let device = field_ci(o, "device")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -161,10 +163,7 @@ fn find_in_path(bins: &[&str]) -> Option<(String, PathBuf)> {
     None
 }
 
-fn find_player_cached(
-    cache: &Mutex<HashMap<bool, (Instant, Option<(String, PathBuf)>)>>,
-    is_stream: bool,
-) -> Option<(String, PathBuf)> {
+fn find_player_cached(cache: &PlayerCache, is_stream: bool) -> Option<(String, PathBuf)> {
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, hit)) = g.get(&is_stream)
         && at.elapsed() < Duration::from_secs(15)
@@ -261,7 +260,11 @@ fn send_osc_udp(endpoint: &str, address: &str, value: f32) -> Result<(), String>
         .next()
         .ok_or_else(|| "Invalid OSC host or port".to_string())?;
     let pkt = encode_osc_float(address, value).map_err(str::to_string)?;
-    let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let bind_addr = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
     let sock = UdpSocket::bind(bind_addr).map_err(|e| e.to_string())?;
     sock.send_to(&pkt, addr).map_err(|e| e.to_string())?;
     Ok(())
@@ -387,9 +390,16 @@ fn fetch_public_image_sync(raw_url: &str, timeout: Duration) -> Option<RadioLogo
     None
 }
 
-fn fetch_public_json_sync(url_s: &str, timeout: Duration, max_bytes: usize) -> Result<Value, String> {
+fn fetch_public_json_sync(
+    url_s: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Value, String> {
     let u = Url::parse(url_s).map_err(|e| e.to_string())?;
-    let host = u.host_str().ok_or_else(|| "invalid host".to_string())?.to_string();
+    let host = u
+        .host_str()
+        .ok_or_else(|| "invalid host".to_string())?
+        .to_string();
     let port = u
         .port_or_known_default()
         .unwrap_or(if u.scheme() == "https" { 443 } else { 80 });
@@ -451,9 +461,10 @@ pub struct ControlDeck {
     spotify: Arc<SpotifyControl>,
     plex: Arc<PlexControl>,
     logos_dir: PathBuf,
-    player_cache: Mutex<HashMap<bool, (Instant, Option<(String, PathBuf)>)>>,
+    player_cache: PlayerCache,
     rt: Arc<Mutex<DeckRuntime>>,
     media_focus: AsyncMutex<()>,
+    tick_needed: tokio::sync::Notify,
 }
 
 impl ControlDeck {
@@ -494,6 +505,7 @@ impl ControlDeck {
                 logo_mem: HashMap::new(),
             })),
             media_focus: AsyncMutex::new(()),
+            tick_needed: tokio::sync::Notify::new(),
         }
     }
 
@@ -502,7 +514,7 @@ impl ControlDeck {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    _ = me.wait_for_tick() => {
                         me.background_tick().await;
                     }
                     _ = shutdown.changed() => { break; }
@@ -518,10 +530,26 @@ impl ControlDeck {
             let _ = sp.cancel_tx.send(true);
         }
         g.active_radios.clear();
-        for (_, t) in g.tasks.iter_mut() {
+        for t in g.tasks.values_mut() {
             if let Some(tx) = t.cancel_tx.take() {
                 let _ = tx.send(true);
             }
+        }
+    }
+
+    async fn wait_for_tick(&self) {
+        loop {
+            let active = {
+                let rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+                !rt.active_radios.is_empty()
+                    || !rt.sleep_timers.is_empty()
+                    || !rt.power_nonces.is_empty()
+            };
+            if active {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                return;
+            }
+            self.tick_needed.notified().await;
         }
     }
 
@@ -539,7 +567,8 @@ impl ControlDeck {
             for k in &d {
                 g.sleep_timers.remove(k);
             }
-            g.power_nonces.retain(|_, (_, at)| now - *at <= POWER_ARM_MAX_MS * 2);
+            g.power_nonces
+                .retain(|_, (_, at)| now - *at <= POWER_ARM_MAX_MS * 2);
             d
         };
         for id in due {
@@ -706,6 +735,7 @@ impl ControlDeck {
             if is_radio {
                 g.active_radios.retain(|x| x != id);
                 g.active_radios.push(id.to_string());
+                self.tick_needed.notify_one();
                 g.last_radio_id = Some(id.to_string());
                 g.radio_started_at = now_epoch_ms();
                 g.radio_elapsed_ms = 0;
@@ -723,7 +753,10 @@ impl ControlDeck {
                 }
             }
             let mut g = rt_arc.lock().unwrap_or_else(|e| e.into_inner());
-            if g.sounds.get(&id_owned).is_some_and(|cur| cur.generation == my_gen) {
+            if g.sounds
+                .get(&id_owned)
+                .is_some_and(|cur| cur.generation == my_gen)
+            {
                 g.sounds.remove(&id_owned);
                 if is_radio && g.active_radios.iter().any(|x| x == &id_owned) {
                     g.active_radios.retain(|x| x != &id_owned);
@@ -773,7 +806,10 @@ impl ControlDeck {
     ) -> (bool, Option<MediaSnapshot>) {
         let _focus = self.media_focus.lock().await;
         let sys_before = self.media.peek();
-        if let Some(handled_ok) = self.try_control_radio_media_core(action, sys_before.as_ref()).await {
+        if let Some(handled_ok) = self
+            .try_control_radio_media_core(action, sys_before.as_ref())
+            .await
+        {
             let eff = self.effective_media(self.media.peek());
             return (handled_ok, eff);
         }
@@ -824,7 +860,9 @@ impl ControlDeck {
                     } else {
                         (idx + radios.len() - 1) % radios.len()
                     };
-                    let ok = self.start_radio_and_pause_media_core(&radios[next_idx]).await;
+                    let ok = self
+                        .start_radio_and_pause_media_core(&radios[next_idx])
+                        .await;
                     return Some(ok);
                 }
                 _ => return None,
@@ -849,7 +887,9 @@ impl ControlDeck {
                     } else {
                         (pos + radios.len() - 1) % radios.len()
                     };
-                    let ok = self.start_radio_and_pause_media_core(&radios[next_idx]).await;
+                    let ok = self
+                        .start_radio_and_pause_media_core(&radios[next_idx])
+                        .await;
                     return Some(ok);
                 }
                 _ => return None,
@@ -1086,7 +1126,8 @@ impl ControlDeck {
                         }
                     }
                     "radio" => {
-                        let r = Some(radio_logo_cache_key(&a, allow_online_logos)[..12].to_string());
+                        let r =
+                            Some(radio_logo_cache_key(&a, allow_online_logos)[..12].to_string());
                         if has_stream_player {
                             let st = if g.sounds.contains_key(&a.id) {
                                 "Playing"
@@ -1109,14 +1150,22 @@ impl ControlDeck {
                         if sp_configured {
                             (true, Some("Ready".to_string()), None)
                         } else {
-                            (false, Some("Connect Spotify in desktop settings".to_string()), None)
+                            (
+                                false,
+                                Some("Connect Spotify in desktop settings".to_string()),
+                                None,
+                            )
                         }
                     }
                     "plex-playlist" => {
                         if plex_configured {
                             (true, Some("Ready".to_string()), None)
                         } else {
-                            (false, Some("Connect Plex in desktop settings".to_string()), None)
+                            (
+                                false,
+                                Some("Connect Plex in desktop settings".to_string()),
+                                None,
+                            )
                         }
                     }
                     "midi" => (false, Some("MIDI port unavailable".to_string()), None),
@@ -1360,7 +1409,9 @@ impl ControlDeck {
             "sleep" => {
                 if let Some(mins) = value.filter(|&v| v > 0) {
                     if id_s != "current" {
-                        return DeckResult::err("This control is unavailable on the selected device");
+                        return DeckResult::err(
+                            "This control is unavailable on the selected device",
+                        );
                     }
                     let at = now_epoch_ms() + mins.clamp(1, 360) * 60_000;
                     self.rt
@@ -1368,6 +1419,7 @@ impl ControlDeck {
                         .unwrap_or_else(|e| e.into_inner())
                         .sleep_timers
                         .insert(id_s.to_string(), at);
+                    self.tick_needed.notify_one();
                 } else {
                     self.rt
                         .lock()
@@ -1452,6 +1504,7 @@ impl ControlDeck {
                 }
                 g.power_nonces
                     .insert(nonce.clone(), (id_s.to_string(), now_epoch_ms()));
+                self.tick_needed.notify_one();
                 DeckResult::ok_lease(nonce)
             }
             "power" => {
@@ -1537,7 +1590,8 @@ impl ControlDeck {
                 }
                 let vol = lv.get("volume").and_then(Value::as_i64);
                 let mut_b = lv.get("muted").and_then(Value::as_bool);
-                let r = Box::pin(self.command("device", Some("default"), None, vol, mut_b, None)).await;
+                let r =
+                    Box::pin(self.command("device", Some("default"), None, vol, mut_b, None)).await;
                 if !r.ok {
                     return r;
                 }
@@ -1653,7 +1707,11 @@ impl ControlDeck {
                 let repo_ok = REPO_RE
                     .get_or_init(|| Regex::new(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").unwrap())
                     .is_match(&act.target);
-                let Some(wf) = act.argument.as_deref().filter(|w| !w.contains("..") && !w.starts_with('-')) else {
+                let Some(wf) = act
+                    .argument
+                    .as_deref()
+                    .filter(|w| !w.contains("..") && !w.starts_with('-'))
+                else {
                     return DeckResult::err("Invalid workflow target");
                 };
                 if !repo_ok {
@@ -1676,16 +1734,23 @@ impl ControlDeck {
             }
             "playlist" => self.spotify_act("playlist", Some(&act.id), None).await,
             "plex-playlist" => self.plex_act("playlist", Some(&act.id)).await,
-            "audio-route" => DeckResult::err("Application routing is not available on this computer"),
-            "mixer" | "mixer-mute" => {
-                DeckResult::err("Configure the installed Voicemeeter Remote DLL and start its audio engine")
+            "audio-route" => {
+                DeckResult::err("Application routing is not available on this computer")
             }
+            "mixer" | "mixer-mute" => DeckResult::err(
+                "Configure the installed Voicemeeter Remote DLL and start its audio engine",
+            ),
             "midi" => DeckResult::err("Control failed; check the computer's integration settings"),
             _ => DeckResult::err("This control is unavailable on the selected device"),
         }
     }
 
-    fn run_task_action(&self, live: &Map<String, Value>, act: &DeckActionCfg, op: &str) -> DeckResult {
+    fn run_task_action(
+        &self,
+        live: &Map<String, Value>,
+        act: &DeckActionCfg,
+        op: &str,
+    ) -> DeckResult {
         if op == "stop" {
             let mut g = self.rt.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = g.tasks.get_mut(&act.id) {
@@ -1843,7 +1908,9 @@ impl ControlDeck {
     // --- Radio Logo (`GET /api/controls/radio-logo?id=`) ---
 
     pub async fn radio_logo(&self, id: Option<&str>) -> Option<RadioLogoBytes> {
-        let aid = id.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128)?;
+        let aid = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)?;
         let (live, _) = self.cfg.get_cached();
         let allow_online = field_ci(&live, "controls")
             .and_then(Value::as_object)
@@ -2015,7 +2082,10 @@ impl ControlDeck {
         .unwrap_or_else(|_| Err("Radio directory lookup failed".to_string()))
     }
 
-    pub async fn radio_directory_stations(country: Option<&str>, limit: i64) -> Result<Value, String> {
+    pub async fn radio_directory_stations(
+        country: Option<&str>,
+        limit: i64,
+    ) -> Result<Value, String> {
         let cc = country
             .map(str::trim)
             .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
@@ -2275,7 +2345,9 @@ pub fn validate_console_settings(proposed: &Map<String, Value>) -> Option<String
             })
             .unwrap_or_default();
         if keys.len() > 12 {
-            return Some(format!("App console profile '{label}' has more than 12 keys"));
+            return Some(format!(
+                "App console profile '{label}' has more than 12 keys"
+            ));
         }
 
         let check_spec = |what: &str, spec: &str| -> Option<String> {

@@ -26,7 +26,8 @@ unsafe extern "C" {
 
 fn get_bool(dict: *const c_void, name: &std::ffi::CStr) -> Option<bool> {
     // SAFETY: creates a temporary CFString key and releases it before returning.
-    let key = unsafe { CFStringCreateWithCString(ptr::null(), name.as_ptr(), K_CF_STRING_ENCODING_UTF8) };
+    let key =
+        unsafe { CFStringCreateWithCString(ptr::null(), name.as_ptr(), K_CF_STRING_ENCODING_UTF8) };
     if key.is_null() {
         return None;
     }

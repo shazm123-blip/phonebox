@@ -21,3 +21,12 @@ updates:
     groups:
       tests:
         patterns: ['*']
+  - package-ecosystem: cargo
+    directories:
+      - /rust/app
+      - /rust/pb-*
+    schedule:
+      interval: weekly
+    groups:
+      rust-dependencies:
+        patterns: ['*']

@@ -58,10 +58,7 @@ pub struct PlexControl {
 
 pub fn normalize_plex_url(raw: Option<&str>) -> Option<String> {
     let t = raw?.trim().trim_end_matches('/');
-    if t.is_empty()
-        || t.len() > 2048
-        || t.chars().any(|c| c <= ' ' || matches!(c, '?' | '#'))
-    {
+    if t.is_empty() || t.len() > 2048 || t.chars().any(|c| c <= ' ' || matches!(c, '?' | '#')) {
         return None;
     }
     let u = Url::parse(t).ok()?;
@@ -315,12 +312,13 @@ impl PlexControl {
         let url = format!("{}/identity", s.url);
         let cid = self.client_id.clone();
         let tok = s.token.clone();
-        let val = tokio::task::spawn_blocking(move || plex_server_json_sync("GET", &url, &cid, &tok))
-            .await
-            .map_err(|_| PlexErr {
-                message: "The Plex server is unavailable".to_string(),
-                transient: true,
-            })??;
+        let val =
+            tokio::task::spawn_blocking(move || plex_server_json_sync("GET", &url, &cid, &tok))
+                .await
+                .map_err(|_| PlexErr {
+                    message: "The Plex server is unavailable".to_string(),
+                    transient: true,
+                })??;
         let mid = val
             .get("MediaContainer")
             .and_then(|m| m.get("machineIdentifier"))
@@ -402,14 +400,19 @@ impl PlexControl {
         s: &PlexSettings,
     ) -> Result<(Value, HashMap<String, String>, bool), PlexErr> {
         let cmd_id = self.next_cmd();
-        let poll_url = format!("{}/player/timeline/poll?wait=0&commandID={cmd_id}", s.player);
+        let poll_url = format!(
+            "{}/player/timeline/poll?wait=0&commandID={cmd_id}",
+            s.player
+        );
         let cid = self.client_id.clone();
-        let (st, xml) = tokio::task::spawn_blocking(move || plex_http_sync("GET", &poll_url, &cid, None))
-            .await
-            .map_err(|_| PlexErr {
-                message: "Start Caldera Amp (or another Plex player) on this computer".to_string(),
-                transient: true,
-            })??;
+        let (st, xml) =
+            tokio::task::spawn_blocking(move || plex_http_sync("GET", &poll_url, &cid, None))
+                .await
+                .map_err(|_| PlexErr {
+                    message: "Start Caldera Amp (or another Plex player) on this computer"
+                        .to_string(),
+                    transient: true,
+                })??;
         if !(200..300).contains(&st) {
             return Err(PlexErr {
                 message: "Start Caldera Amp (or another Plex player) on this computer".to_string(),
@@ -454,12 +457,13 @@ impl PlexControl {
         let qurl = format!("{}/playQueues/{qid}", s.url);
         let cid2 = self.client_id.clone();
         let tok = s.token.clone();
-        let qdoc = tokio::task::spawn_blocking(move || plex_server_json_sync("GET", &qurl, &cid2, &tok))
-            .await
-            .map_err(|_| PlexErr {
-                message: "The Plex server is unavailable".to_string(),
-                transient: true,
-            })??;
+        let qdoc =
+            tokio::task::spawn_blocking(move || plex_server_json_sync("GET", &qurl, &cid2, &tok))
+                .await
+                .map_err(|_| PlexErr {
+                    message: "The Plex server is unavailable".to_string(),
+                    transient: true,
+                })??;
 
         let mut items: Vec<(String, String, Value)> = Vec::new();
         let mut keys = HashMap::new();
@@ -484,8 +488,8 @@ impl PlexControl {
                 else {
                     continue;
                 };
-                let name = clean_text_max(m.get("title").and_then(Value::as_str), 200)
-                    .unwrap_or_default();
+                let name =
+                    clean_text_max(m.get("title").and_then(Value::as_str), 200).unwrap_or_default();
                 let artist = clean_text_max(
                     m.get("grandparentTitle")
                         .and_then(Value::as_str)
@@ -719,9 +723,9 @@ impl PlexControl {
                 };
                 let scheme = su.scheme();
                 let host = su.host_str().unwrap_or("127.0.0.1");
-                let port = su
-                    .port_or_known_default()
-                    .unwrap_or(if scheme == "https" { 443 } else { 80 });
+                let port =
+                    su.port_or_known_default()
+                        .unwrap_or(if scheme == "https" { 443 } else { 80 });
                 let cmd_id = self.next_cmd();
                 let play_url = format!(
                     "{}/player/playback/playMedia?type=music&machineIdentifier={}&protocol={}&address={}&port={}&key={}&containerKey=%2FplayQueues%2F{}%3Fown%3D1&offset=0&commandID={cmd_id}",
@@ -734,8 +738,10 @@ impl PlexControl {
                     qid,
                 );
                 let cid2 = self.client_id.clone();
-                match tokio::task::spawn_blocking(move || plex_http_sync("GET", &play_url, &cid2, None))
-                    .await
+                match tokio::task::spawn_blocking(move || {
+                    plex_http_sync("GET", &play_url, &cid2, None)
+                })
+                .await
                 {
                     Ok(Ok((200..=299, _))) => DeckResult::ok(),
                     Ok(Ok(_)) => DeckResult::err("The Plex player refused the command"),

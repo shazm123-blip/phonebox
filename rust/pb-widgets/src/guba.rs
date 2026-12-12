@@ -172,10 +172,7 @@ impl GubaFeed {
 
 fn format_entry(entry: &Entry, count: usize) -> Result<Value, String> {
     let Some(ref posts) = entry.posts else {
-        return Err(entry
-            .error
-            .clone()
-            .unwrap_or_else(|| "no data".to_string()));
+        return Err(entry.error.clone().unwrap_or_else(|| "no data".to_string()));
     };
     let slice: Vec<&GubaPost> = posts.iter().take(count).collect();
     Ok(json!({
@@ -224,7 +221,8 @@ fn fetch_guba_blocking(code: &str) -> Option<Vec<GubaPost>> {
 
 pub fn parse_guba_html(html: &str) -> Option<Vec<GubaPost>> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?s)var article_list\s*=\s*(\{.*?\});").expect("regex"));
+    let re =
+        RE.get_or_init(|| Regex::new(r"(?s)var article_list\s*=\s*(\{.*?\});").expect("regex"));
     let json_str = re.captures(html)?.get(1)?.as_str();
     let val: Value = serde_json::from_str(json_str).ok()?;
     parse_guba_json(&val)
@@ -247,12 +245,7 @@ pub fn parse_guba_json(val: &Value) -> Option<Vec<GubaPost>> {
             Some(Value::Null) | None => String::new(),
             Some(other) => other.to_string(),
         };
-        let str_f = |k: &str| {
-            obj.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
+        let str_f = |k: &str| obj.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let num_f = |k: &str| obj.get(k).and_then(Value::as_i64).unwrap_or(0);
         out.push(GubaPost {
             id,

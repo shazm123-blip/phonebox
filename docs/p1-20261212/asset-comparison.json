@@ -1,0 +1,17 @@
+{
+  "distinct_gzip_payloads": [
+    127,
+    127
+  ],
+  "common": 126,
+  "path": "android/app/src/main/assets/www/cq-units.js",
+  "before": {
+    "sha256": "7b3a5b20465669337674f43a9c298c664a41ef1e928072558a8243ae6a310d42",
+    "bytes": 11630
+  },
+  "after": {
+    "sha256": "1734482549378dadcf0e1e38839608222a90cfa629a853e8ffdb0c6ff1dd6199",
+    "bytes": 11863
+  },
+  "tracked_at_base": "7b3a5b20465669337674f43a9c298c664a41ef1e928072558a8243ae6a310d42"
+}

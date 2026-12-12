@@ -349,10 +349,7 @@ pub fn router(u: AppUnits) -> Router {
         .route("/api/charge/test", post(pb_widgets::post_charge_test))
         .route("/api/mqtt/status", get(pb_widgets::get_mqtt_status))
         .route("/api/mqtt/test", post(pb_widgets::post_mqtt_test))
-        .route(
-            "/api/mqtt/action/{id}",
-            post(pb_widgets::post_mqtt_action),
-        )
+        .route("/api/mqtt/action/{id}", post(pb_widgets::post_mqtt_action))
         .route("/api/obs", get(pb_widgets::get_obs))
         .route("/api/obs/{action}", post(pb_widgets::post_obs_action))
         .route("/api/obs-test", post(pb_widgets::post_obs_test))

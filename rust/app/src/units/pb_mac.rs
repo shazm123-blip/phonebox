@@ -111,7 +111,13 @@ pub fn build_state_payload(
     };
     let pc = match ms.sys.read() {
         Some(snap) => serde_json::to_value(&snap).unwrap_or(Value::Null),
-        None => Value::Null,
+        None => {
+            // Absolute counters are meaningful immediately. Never invent a CPU delta.
+            let (used, total) = pb_sys::cpu_mem::memory_bytes();
+            json!({"ramUsedGb":pb_sys::cpu_mem::bytes_to_gb_round1(used),
+                "ramTotalGb":pb_sys::cpu_mem::bytes_to_gb_round1(total),
+                "uptimeSec":pb_sys::cpu_mem::uptime_seconds()})
+        }
     };
     let audio_snap = ms.audio.snapshot();
     let raw_media = ms.media.peek();
@@ -166,8 +172,12 @@ pub async fn get_state(State(ms): State<MacState>, req: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let include_android = !pb_widgets::update::is_ios_app(
-        req.headers().get("x-phonebox-platform").and_then(|v| v.to_str().ok()),
-        req.headers().get("x-phonebox-model").and_then(|v| v.to_str().ok()),
+        req.headers()
+            .get("x-phonebox-platform")
+            .and_then(|v| v.to_str().ok()),
+        req.headers()
+            .get("x-phonebox-model")
+            .and_then(|v| v.to_str().ok()),
     );
     let payload = build_state_payload(&ms, ev, device.as_deref(), include_android);
     json_resp(StatusCode::OK, &payload)
@@ -220,21 +230,33 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
         .map(str::to_string);
     let is_phone = req.headers().contains_key("x-phonebox-app");
     let include_android = !pb_widgets::update::is_ios_app(
-        req.headers().get("x-phonebox-platform").and_then(|v| v.to_str().ok()),
-        req.headers().get("x-phonebox-model").and_then(|v| v.to_str().ok()),
+        req.headers()
+            .get("x-phonebox-platform")
+            .and_then(|v| v.to_str().ok()),
+        req.headers()
+            .get("x-phonebox-model")
+            .and_then(|v| v.to_str().ok()),
     );
     let phone = req.extensions().get::<PhoneSession>().cloned();
     let mut events_rx = ms.push.subscribe_events();
     guarded_stream(&req, ms.shutdown.clone(), move |tx| async move {
         let mut tick = tokio::time::interval(Duration::from_millis(1000));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut first = ms.sys.first_sample();
+        let mut waiting = false;
+        let mut work_task: Option<tokio::task::JoinHandle<String>> = None;
         let mut tick_count: u64 = 0;
         let mut last_work = String::new();
         let mut last_state_at: Option<tokio::time::Instant> = None;
 
         loop {
             tokio::select! {
-                _ = tick.tick() => {
+                _ = async {
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        _ = first.changed(), if waiting => tick.reset(),
+                    }
+                } => {
                     if let Some(session) = &phone {
                         session.heartbeat();
                     }
@@ -242,29 +264,34 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                         ms.approvals.mark_phone_seen();
                     }
                     let frame = build_state_payload(&ms, None, device.as_deref(), include_android);
+                    waiting = frame["pc"]["cpu"].is_null();
+                    if waiting && tick_count == 0 {
+                        // Leave room for the real one-second delta, with a heartbeat fallback.
+                        tick.reset_after(Duration::from_millis(1200));
+                    }
                     let ev = Event::default().event("state").data(pb_push::to_api_json(&frame));
                     if tx.send(Ok(ev)).await.is_err() {
                         break;
                     }
                     last_state_at = Some(tokio::time::Instant::now());
 
-                    if tick_count.is_multiple_of(2) {
+                    if tick_count.is_multiple_of(2) && work_task.is_none() {
                         let sessions = Arc::clone(&ms.sessions);
-                        let work = tokio::task::spawn_blocking(move || {
-                            sessions.build_work_feed(pb_ai::hooks::workbuddy_installed_cached())
-                        })
-                        .await
-                        .unwrap_or_else(|_| json!({ "sessions": [] }));
-                        let work_json = pb_config::jsonc::to_dotnet_json(&work, false, true);
-                        if work_json != last_work {
-                            last_work = work_json.clone();
-                            let work_ev = Event::default().event("work").data(work_json);
-                            if tx.send(Ok(work_ev)).await.is_err() {
-                                break;
-                            }
-                        }
+                        work_task = Some(tokio::task::spawn_blocking(move || {
+                            let work = sessions.build_work_feed(pb_ai::hooks::workbuddy_installed_cached());
+                            pb_config::jsonc::to_dotnet_json(&work, false, true)
+                        }));
                     }
                     tick_count = tick_count.wrapping_add(1);
+                }
+                // Filesystem scans must never delay the sample, revocation or event stream.
+                result = async { work_task.as_mut().expect("guarded work task").await }, if work_task.is_some() => {
+                    work_task = None;
+                    if let Ok(work_json) = result && work_json != last_work {
+                        let work_ev = Event::default().event("work").data(work_json.clone());
+                        last_work = work_json;
+                        if tx.send(Ok(work_ev)).await.is_err() {break;}
+                    }
                 }
                 _ = async {
                     if ms.spectrum.active() {
@@ -343,7 +370,10 @@ pub async fn get_lyrics(State(ms): State<MacState>, req: Request) -> Response {
         .lyrics
         .lookup_for(shown.as_ref(), device.as_deref(), widget.as_deref())
         .await;
-    json_resp(StatusCode::OK, &serde_json::to_value(&res).unwrap_or(Value::Null))
+    json_resp(
+        StatusCode::OK,
+        &serde_json::to_value(&res).unwrap_or(Value::Null),
+    )
 }
 
 /// `GET /api/media` (`Program.cs:1710`).
@@ -967,7 +997,10 @@ pub async fn post_phone_mic_mute(State(ms): State<MacState>, req: Request) -> Re
 
 /// `POST /api/phone-mic/setup` (`Program.cs:735-741`).
 pub async fn post_phone_mic_setup() -> Response {
-    json_resp(StatusCode::OK, &pb_mac::phone_mic::PhoneMicState::setup_json())
+    json_resp(
+        StatusCode::OK,
+        &pb_mac::phone_mic::PhoneMicState::setup_json(),
+    )
 }
 
 #[cfg(test)]

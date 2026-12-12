@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use crate::hooks::{
-    claude_settings_path, configure_claude_event, hook_curl_command, is_our_hook,
-};
+use crate::hooks::{claude_settings_path, configure_claude_event, hook_curl_command, is_our_hook};
 use crate::sessions::AgentSession;
 use crate::time_util::now_epoch_ms;
 
@@ -74,7 +72,9 @@ pub fn pet_installed(path: &Path) -> bool {
         return false;
     }
     ACTIVITY_EVENTS.iter().all(|ev| {
-        hooks.get(*ev).is_some_and(|v| !v.is_array() && !v.is_null())
+        hooks
+            .get(*ev)
+            .is_some_and(|v| !v.is_array() && !v.is_null())
             || has_activity_event(hooks, ev)
     })
 }
@@ -241,7 +241,11 @@ pub fn configure_pet_file(install: bool, port: u16, path: &Path) -> Result<(), S
     })
 }
 
-pub fn pet_configure_all(install: bool, port: u16, live_cfg: &Map<String, Value>) -> Result<(), String> {
+pub fn pet_configure_all(
+    install: bool,
+    port: u16,
+    live_cfg: &Map<String, Value>,
+) -> Result<(), String> {
     let mut first_err = None;
     for t in pet_targets(live_cfg).into_iter().filter(|t| t.exists) {
         if let Err(e) = configure_pet_file(install, port, Path::new(&t.path))

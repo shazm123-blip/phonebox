@@ -7,13 +7,12 @@ use serde_json::Value;
 use crate::jsonc::strip_jsonc;
 
 pub const DEFAULT_PORT: u16 = 8765;
-pub const RULE: &str =
-    "between 1024 and 65535, and not one browsers refuse to open (such as 6000)";
+pub const RULE: &str = "between 1024 and 65535, and not one browsers refuse to open (such as 6000)";
 
 /// Fetch Standard bad-port list >= 1024 (`AgentEndpoint.BlockedByBrowsers`).
 pub const BLOCKED_BY_BROWSERS: &[u16] = &[
-    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668,
-    6669, 6679, 6697, 10080,
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+    6679, 6697, 10080,
 ];
 
 pub fn valid_port(port: i64) -> bool {
@@ -65,12 +64,12 @@ pub fn save_error(jsonc: &str, ours: &[u16]) -> Option<String> {
     // Check whether 127.0.0.1:port can be bound
     match TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)) {
         Ok(_) => None,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            Some(format!("Port {port} is reserved by the system: choose another local port"))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            Some(format!("Port {port} is used by another program: choose another local port"))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some(format!(
+            "Port {port} is reserved by the system: choose another local port"
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Some(format!(
+            "Port {port} is used by another program: choose another local port"
+        )),
         Err(_) => None,
     }
 }

@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use jiff::Timestamp;
 use pb_ai::http_client::run_command_bounded;
 use pb_config::ConfigStore;
 use pb_config::widget_edits::find_panel_widget_options;
@@ -63,7 +63,9 @@ pub struct ComputerTime {
 }
 
 /// Validates `computerTime` settings on `PUT /api/settings` (`ComputerTimeConfig.Invalid`).
-pub fn validate_computer_time_settings(cfg: &serde_json::Map<String, Value>) -> Option<&'static str> {
+pub fn validate_computer_time_settings(
+    cfg: &serde_json::Map<String, Value>,
+) -> Option<&'static str> {
     let ignore = cfg.get("computerTime")?.get("ignore")?.as_array()?;
     if ignore.len() > MAX_IGNORE {
         return Some("Too many ignored apps in Computer time (max 100)");
@@ -102,7 +104,8 @@ impl ComputerTime {
         widget: Option<&str>,
     ) -> Result<Value, (u16, &'static str)> {
         let (live, _) = self.cfg.get_cached();
-        let Some(opts) = find_panel_widget_options(&live, device_id, widget, "computer-time") else {
+        let Some(opts) = find_panel_widget_options(&live, device_id, widget, "computer-time")
+        else {
             return Err((
                 404,
                 "this Computer time widget isn't on an enabled page of this phone",
@@ -115,7 +118,10 @@ impl ComputerTime {
 
         let count = opts
             .get("count")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
             .unwrap_or(5)
             .clamp(1, 12) as usize;
         let show_chart = opts.get("chart").and_then(Value::as_bool) != Some(false);
@@ -126,7 +132,8 @@ impl ComputerTime {
         }
         let today = today_local();
         let today_str = today.to_string();
-        let (today_total, today_apps) = summarize_range(&g.days, &[today_str.clone()], &ignore, count);
+        let (today_total, today_apps) =
+            summarize_range(&g.days, std::slice::from_ref(&today_str), &ignore, count);
 
         let mut week_keys = Vec::with_capacity(7);
         let mut day_rows = Vec::with_capacity(7);
@@ -149,7 +156,7 @@ impl ComputerTime {
             "enabled": true,
             "today": { "sec": today_total, "apps": today_apps },
             "week": { "sec": week_total, "apps": week_apps },
-            "days": if show_chart { Value::from(serde_json::to_value(day_rows).unwrap_or(Value::Null)) } else { Value::Null },
+            "days": if show_chart { serde_json::to_value(day_rows).unwrap_or(Value::Null) } else { Value::Null },
         }))
     }
 
@@ -271,8 +278,8 @@ impl ComputerTime {
             }
         }
 
-        let should_save = g.dirty
-            && (g.save_now || !active || g.last_saved.elapsed() >= SAVE_EVERY);
+        let should_save =
+            g.dirty && (g.save_now || !active || g.last_saved.elapsed() >= SAVE_EVERY);
         if should_save {
             let _ = self.persist_locked(&mut g);
         }
@@ -329,7 +336,8 @@ impl ComputerTime {
             g.last_saved = Instant::now();
             return true;
         }
-        let mut rounded: BTreeMap<String, BTreeMap<String, BTreeMap<String, f64>>> = BTreeMap::new();
+        let mut rounded: BTreeMap<String, BTreeMap<String, BTreeMap<String, f64>>> =
+            BTreeMap::new();
         for (d, procs) in &g.days {
             for (p, titles) in procs {
                 for (t, &sec) in titles {
@@ -369,7 +377,11 @@ fn read_ct_config(cfg: &serde_json::Map<String, Value>) -> (bool, i64, HashSet<S
     };
     let enabled = ct.get("enabled").and_then(Value::as_bool) == Some(true);
     let raw_idle = ct.get("idleMin").and_then(Value::as_i64).unwrap_or(5);
-    let idle_min = if raw_idle < 1 { 5 } else { raw_idle.clamp(1, 60) };
+    let idle_min = if raw_idle < 1 {
+        5
+    } else {
+        raw_idle.clamp(1, 60)
+    };
     let mut ignore = HashSet::new();
     if let Some(arr) = ct.get("ignore").and_then(Value::as_array) {
         for item in arr.iter().take(MAX_IGNORE) {
@@ -542,10 +554,9 @@ pub fn macos_front_app() -> Option<(String, String)> {
 pub fn parse_lsappinfo(out: &str) -> Option<(String, String)> {
     // Line 1 looks like: `"Google Chrome" ASN:0x0-0x10010: (in front)`
     let first = out.lines().next()?.trim();
-    let name = if let Some(rest) = first.strip_prefix('"') {
+    let name = {
+        let rest = first.strip_prefix('"')?;
         rest.split('"').next()?.trim().to_string()
-    } else {
-        return None;
     };
     if name.is_empty() || name.eq_ignore_ascii_case("loginwindow") {
         return None;
@@ -624,7 +635,8 @@ mod tests {
 
     #[test]
     fn parses_lsappinfo_and_summarizes_computer_time() {
-        let sample = "\"Google Chrome\" ASN:0x0-0x10010: (in front)\n    bundleID=\"com.google.Chrome\"\n";
+        let sample =
+            "\"Google Chrome\" ASN:0x0-0x10010: (in front)\n    bundleID=\"com.google.Chrome\"\n";
         assert_eq!(
             parse_lsappinfo(sample),
             Some(("com.google.Chrome".to_string(), "Google Chrome".to_string()))

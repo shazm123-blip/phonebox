@@ -281,9 +281,8 @@ pub fn format_slack_text(
 ) -> Option<String> {
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
     static URL_LABEL_RE: OnceLock<Regex> = OnceLock::new();
-    let tok_re = TOKEN_RE.get_or_init(|| {
-        Regex::new(r"(?i)<((?:[@#!]|[a-z][a-z0-9+.-]*:)[^<>]*)>").unwrap()
-    });
+    let tok_re =
+        TOKEN_RE.get_or_init(|| Regex::new(r"(?i)<((?:[@#!]|[a-z][a-z0-9+.-]*:)[^<>]*)>").unwrap());
     let url_label_re = URL_LABEL_RE.get_or_init(|| {
         Regex::new(r"(?i)^\s*(?:[a-z][a-z0-9+.-]*:\S+|[^\s/?#]+\.[^\s/?#]+[/?#]\S*)\s*$").unwrap()
     });
@@ -861,9 +860,7 @@ impl SlackMonitor {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .ok_or_else(|| {
-                        SlackApiErr::ApiCode("missing_user_id".to_string())
-                    })?;
+                    .ok_or_else(|| SlackApiErr::ApiCode("missing_user_id".to_string()))?;
                 let uname = clean_name(val.get("user").and_then(Value::as_str));
                 let extra: Vec<String> = resp
                     .header("x-oauth-scopes")
@@ -1039,10 +1036,7 @@ impl SlackMonitor {
                         None
                     } else if is_mpim {
                         let gn = ch_name.map(clean_group_name);
-                        Some(
-                            clean_name(gn.as_deref())
-                                .unwrap_or_else(|| "…".to_string()),
-                        )
+                        Some(clean_name(gn.as_deref()).unwrap_or_else(|| "…".to_string()))
                     } else {
                         Some(format!(
                             "#{}",
@@ -1055,10 +1049,7 @@ impl SlackMonitor {
                     } else {
                         format_slack_text(&raw_t, &people_snap)
                     };
-                    let seen_at = existing
-                        .get(&id)
-                        .map(|e| e.seen_at)
-                        .unwrap_or(now_inst);
+                    let seen_at = existing.get(&id).map(|e| e.seen_at).unwrap_or(now_inst);
 
                     let entry = found_map.entry(id.clone()).or_insert_with(|| CachedItem {
                         id,
@@ -1125,12 +1116,9 @@ impl SlackMonitor {
             if g.items.len() > MAX_ITEMS {
                 let mut by_ts: Vec<(String, i64)> =
                     g.items.iter().map(|(k, v)| (k.clone(), v.ts_us)).collect();
-                by_ts.sort_by(|a, b| b.1.cmp(&a.1));
-                let keep: HashSet<String> = by_ts
-                    .into_iter()
-                    .take(MAX_ITEMS)
-                    .map(|(k, _)| k)
-                    .collect();
+                by_ts.sort_by_key(|item| std::cmp::Reverse(item.1));
+                let keep: HashSet<String> =
+                    by_ts.into_iter().take(MAX_ITEMS).map(|(k, _)| k).collect();
                 g.items.retain(|k, _| keep.contains(k));
             }
 
@@ -1141,13 +1129,12 @@ impl SlackMonitor {
                 .unwrap_or(now_inst);
             for item in g.items.values() {
                 let unread = compute_unread(&g, item);
-                let keys: Vec<String> = if item.thread.is_some()
-                    && g.no_mark.contains(&item.mark_key)
-                {
-                    vec![item.mark_key.clone(), item.channel.clone()]
-                } else {
-                    vec![item.mark_key.clone()]
-                };
+                let keys: Vec<String> =
+                    if item.thread.is_some() && g.no_mark.contains(&item.mark_key) {
+                        vec![item.mark_key.clone(), item.channel.clone()]
+                    } else {
+                        vec![item.mark_key.clone()]
+                    };
                 for k in keys {
                     let checked = g.checked_at.get(&k).copied().unwrap_or(epoch_inst);
                     let at = if unread != Some(false) {
@@ -1175,7 +1162,11 @@ impl SlackMonitor {
                 .into_iter()
                 .map(|(k, (n, at, ts))| (k, n, at, ts))
                 .collect();
-            targets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)).then_with(|| b.3.cmp(&a.3)));
+            targets.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| b.3.cmp(&a.3))
+            });
             let picked: Vec<String> = targets
                 .into_iter()
                 .take(MAX_MARKS_PER_POLL)
@@ -1201,11 +1192,8 @@ impl SlackMonitor {
                         .and_then(parse_slack_ts_us)
                 })
             } else {
-                let opt = slack_get_optional(
-                    token,
-                    "conversations.info",
-                    &[("channel", key.as_str())],
-                )?;
+                let opt =
+                    slack_get_optional(token, "conversations.info", &[("channel", key.as_str())])?;
                 opt.and_then(|v| {
                     v.get("channel")?
                         .get("last_read")
@@ -1250,7 +1238,7 @@ impl SlackMonitor {
             .filter(|it| compute_unread(&g, it) == Some(true))
             .cloned()
             .collect();
-        unread_items.sort_by(|a, b| b.ts_us.cmp(&a.ts_us));
+        unread_items.sort_by_key(|item| std::cmp::Reverse(item.ts_us));
 
         let capped = (m_matches.len() >= SEARCH_COUNT
             && m_last_id
@@ -1320,7 +1308,9 @@ impl SlackMonitor {
                     let conv = if it.is_im {
                         sender.clone()
                     } else {
-                        it.conversation_raw.clone().unwrap_or_else(|| "…".to_string())
+                        it.conversation_raw
+                            .clone()
+                            .unwrap_or_else(|| "…".to_string())
                     };
                     let text = if conv == sender {
                         sender
@@ -1336,7 +1326,12 @@ impl SlackMonitor {
                             distinct.push(s);
                         }
                     }
-                    let head = distinct.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+                    let head = distinct
+                        .iter()
+                        .take(2)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let text = if distinct.len() > 2 {
                         format!("{head} +{}", distinct.len() - 2)
                     } else {
@@ -1403,7 +1398,10 @@ mod tests {
             clean_group_name("mpdm-alice--bob--carol-1"),
             "alice, bob, carol"
         );
-        assert_eq!(parse_slack_ts_us("1700000000.000100"), Some(1700000000000100));
+        assert_eq!(
+            parse_slack_ts_us("1700000000.000100"),
+            Some(1700000000000100)
+        );
         assert_eq!(parse_slack_ts_us("bad"), None);
     }
 }

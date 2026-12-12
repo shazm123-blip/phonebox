@@ -19,7 +19,10 @@ mod tests {
     #[test]
     fn mach_cpu_mem_swap_uptime_and_disks_work_natively() {
         let name = cpu_mem::cpu_name();
-        assert!(!name.is_empty() && name != "CPU", "unexpected cpu name: {name}");
+        assert!(
+            !name.is_empty() && name != "CPU",
+            "unexpected cpu name: {name}"
+        );
         assert!(cpu_mem::logical_cpus() >= 1);
         assert!(cpu_mem::page_size() >= 4096);
 
@@ -44,7 +47,12 @@ mod tests {
 
     #[test]
     fn net_iflist2_and_adapters_work_natively() {
-        assert!(!net::counted("utun0", "utun0", net::IfaceKind::Ethernet, &[]));
+        assert!(!net::counted(
+            "utun0",
+            "utun0",
+            net::IfaceKind::Ethernet,
+            &[]
+        ));
         assert!(!net::counted("awdl0", "awdl0", net::IfaceKind::Wifi, &[]));
         assert!(net::counted("en0", "en0", net::IfaceKind::Wifi, &[]));
         assert!(net::counted(
@@ -55,7 +63,10 @@ mod tests {
         ));
 
         let counters = net::read_bytes(&[]).expect("NET_RT_IFLIST2 read");
-        assert!(!counters.is_empty(), "expected at least one active macOS NIC");
+        assert!(
+            !counters.is_empty(),
+            "expected at least one active macOS NIC"
+        );
         let ad = net::adapters();
         assert!(ad.iter().any(|a| a.auto));
     }
@@ -134,7 +145,13 @@ mod tests {
         assert_eq!(kr_self.killed, 0);
         assert!(kr_self.error.as_deref().unwrap_or("").contains("PhoneBox"));
         let kr_finder = pm.kill_name("finder");
-        assert!(kr_finder.error.as_deref().unwrap_or("").contains("protected"));
+        assert!(
+            kr_finder
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("protected")
+        );
     }
 
     #[test]
@@ -146,9 +163,10 @@ mod tests {
         let list = catalog.list();
         assert!(!list.is_empty());
         assert!(!catalog.open_allowed());
-        assert!(list
-            .iter()
-            .all(|a| a.id.len() == 16 && a.id.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert!(
+            list.iter()
+                .all(|a| a.id.len() == 16 && a.id.bytes().all(|b| b.is_ascii_hexdigit()))
+        );
 
         let payload = serde_json::json!({
             "supported": true,
@@ -183,7 +201,10 @@ mod tests {
                     matched += 1;
                 }
             }
-            assert!(matched >= 50, "expected >=50 matched macOS apps, got {matched}");
+            assert!(
+                matched >= 50,
+                "expected >=50 matched macOS apps, got {matched}"
+            );
         }
 
         // Also test native in-process ImageIO icon extraction on Safari or Terminal
@@ -193,7 +214,10 @@ mod tests {
             .unwrap_or(&list[0]);
         let png = icons::bundle_icon_png(&sample.path, 64, false);
         if let Some(bytes) = png {
-            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");
+            assert!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "valid PNG signature"
+            );
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }

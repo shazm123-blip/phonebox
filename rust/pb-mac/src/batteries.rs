@@ -155,7 +155,10 @@ fn has_word_digit_prefix(s: &str, prefix: &str) -> bool {
 fn has_digit_after(s: &str, prefix: &str) -> bool {
     let bytes = s.as_bytes();
     for (idx, _) in s.match_indices(prefix) {
-        if bytes.get(idx + prefix.len()).is_some_and(u8::is_ascii_digit) {
+        if bytes
+            .get(idx + prefix.len())
+            .is_some_and(u8::is_ascii_digit)
+        {
             return true;
         }
     }
@@ -236,7 +239,9 @@ fn extract_int_prop(line: &str, prefix: &str) -> Option<i32> {
     let idx = line.find(prefix)?;
     let rest = &line[idx + prefix.len()..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    (!digits.is_empty()).then(|| digits.parse::<i32>().ok()).flatten()
+    (!digits.is_empty())
+        .then(|| digits.parse::<i32>().ok())
+        .flatten()
 }
 
 /// Appends Bluetooth battery levels from `system_profiler SPBluetoothDataType -json` (`BatteryMonitor.cs:315-341`).
@@ -352,9 +357,7 @@ impl BatteryMonitor {
     pub fn snapshot(self: &Arc<Self>) -> Vec<DeviceBattery> {
         let (out, trigger) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let stale = g
-                .last_read
-                .is_none_or(|t| t.elapsed() >= MAC_REFRESH_TTL);
+            let stale = g.last_read.is_none_or(|t| t.elapsed() >= MAC_REFRESH_TTL);
             let should_run = stale && !g.in_flight;
             if should_run {
                 g.in_flight = true;

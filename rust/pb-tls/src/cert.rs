@@ -75,7 +75,10 @@ pub fn generate_self_signed(machine_name: &str) -> Result<AgentTlsCert, String> 
         .map_err(|e| format!("generate P-256 keypair: {e}"))?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, format!("PhoneBox agent ({machine_name})"));
+    dn.push(
+        DnType::CommonName,
+        format!("PhoneBox agent ({machine_name})"),
+    );
     params.distinguished_name = dn;
     params.is_ca = IsCa::ExplicitNoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -166,8 +169,8 @@ fn extract_pem_der(pem: &str, label: &str) -> Option<Vec<u8>> {
 
 /// Exports `AgentTlsCert` to a PKCS#12 `.pfx` readable by both Rust and `.NET 10`.
 pub fn export_pfx_bytes(cert: &AgentTlsCert) -> Result<Vec<u8>, String> {
-    let p12_cert = P12Cert::from_der(&cert.cert_der)
-        .map_err(|e| format!("wrap cert der for p12: {e}"))?;
+    let p12_cert =
+        P12Cert::from_der(&cert.cert_der).map_err(|e| format!("wrap cert der for p12: {e}"))?;
     let p12_key = PrivateKey::from_der(&cert.key_pkcs8_der)
         .map_err(|e| format!("wrap key der for p12: {e}"))?;
     let chain = PrivateKeyChain::new("phonebox", p12_key, vec![p12_cert]);

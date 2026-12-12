@@ -78,7 +78,11 @@ pub fn rasterize_to_png(input_bytes: &[u8], max_px: i32) -> Option<Vec<u8>> {
     }
     // SAFETY: every owned CoreFoundation / ImageIO / CoreGraphics handle is explicitly released.
     unsafe {
-        let cf_data = CFDataCreate(ptr::null(), input_bytes.as_ptr(), input_bytes.len() as isize);
+        let cf_data = CFDataCreate(
+            ptr::null(),
+            input_bytes.as_ptr(),
+            input_bytes.len() as isize,
+        );
         if cf_data.is_null() {
             return None;
         }
@@ -207,10 +211,8 @@ pub fn bundle_icon_png(bundle_path: &Path, size_px: i32, allow_qlmanage: bool) -
     let mut nonce = [0u8; 8];
     // SAFETY: fills 8 random bytes.
     unsafe { libc::arc4random_buf(nonce.as_mut_ptr().cast(), nonce.len()) };
-    let ql_dir = std::env::temp_dir().join(format!(
-        "phonebox-ql-{:016x}",
-        u64::from_ne_bytes(nonce)
-    ));
+    let ql_dir =
+        std::env::temp_dir().join(format!("phonebox-ql-{:016x}", u64::from_ne_bytes(nonce)));
     let _ = fs::create_dir_all(&ql_dir);
     let _ = Command::new("/usr/bin/qlmanage")
         .args(["-t", "-s", &size_px.to_string(), "-o"])

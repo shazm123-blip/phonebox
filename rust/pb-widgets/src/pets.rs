@@ -35,7 +35,8 @@ fn pet_name_re() -> &'static Regex {
 fn frame_file_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\A([a-z0-9][a-z0-9-]{0,39})_(0|[1-9]\d{0,2})\.png\z").expect("frame file regex")
+        Regex::new(r"\A([a-z0-9][a-z0-9-]{0,39})_(0|[1-9]\d{0,2})\.png\z")
+            .expect("frame file regex")
     })
 }
 
@@ -170,10 +171,10 @@ impl PetSpritesStore {
             let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if fname == "pet.json" || frame_file_re().is_match(fname) {
-                if let Ok(meta) = fs::metadata(&path) {
-                    relevant.push((fname.to_string(), path, meta));
-                }
+            if (fname == "pet.json" || frame_file_re().is_match(fname))
+                && let Ok(meta) = fs::metadata(&path)
+            {
+                relevant.push((fname.to_string(), path, meta));
             }
         }
         relevant.sort_by(|a, b| a.0.cmp(&b.0));
@@ -328,7 +329,11 @@ mod tests {
         fs::write(cat.join("idle_1.png"), fake_png(64, 48)).expect("idle1");
         fs::write(cat.join("idle_3.png"), fake_png(64, 48)).expect("idle3 gap");
         fs::write(cat.join("work_0.png"), fake_png(128, 64)).expect("work0");
-        fs::write(cat.join("bad_0.png"), b"not-a-png-at-all-01234567890123456789").expect("bad");
+        fs::write(
+            cat.join("bad_0.png"),
+            b"not-a-png-at-all-01234567890123456789",
+        )
+        .expect("bad");
         fs::write(
             cat.join("pet.json"),
             r#"{"fps":8,"anchor":"center","anims":{"work":{"fps":12}},"transitions":{"idle>working":"work","bad":"missing"}}"#,

@@ -136,13 +136,66 @@ fn find_keywords(chars: &[char]) -> Vec<(usize, usize)> {
 }
 
 const MONTHS: &[&str] = &[
-    "january", "jan", "february", "feb", "march", "mar", "april", "apr", "may", "june", "jun",
-    "july", "jul", "august", "aug", "september", "sept", "sep", "october", "oct", "november",
-    "nov", "december", "dec", "ιανουαριοσ", "ιανουαριου", "ιαν", "φεβρουαριοσ", "φεβρουαριου",
-    "φεβ", "μαρτιοσ", "μαρτιου", "μαρ", "απριλιοσ", "απριλιου", "απρ", "μαιοσ", "μαιου", "μαι",
-    "ιουνιοσ", "ιουνιου", "ιουν", "ιουλιοσ", "ιουλιου", "ιουλ", "αυγουστοσ", "αυγουστου", "αυγ",
-    "σεπτεμβριοσ", "σεπτεμβριου", "σεπ", "οκτωβριοσ", "οκτωβριου", "οκτ", "νοεμβριοσ", "νοεμβριου",
-    "νοε", "δεκεμβριοσ", "δεκεμβριου", "δεκ",
+    "january",
+    "jan",
+    "february",
+    "feb",
+    "march",
+    "mar",
+    "april",
+    "apr",
+    "may",
+    "june",
+    "jun",
+    "july",
+    "jul",
+    "august",
+    "aug",
+    "september",
+    "sept",
+    "sep",
+    "october",
+    "oct",
+    "november",
+    "nov",
+    "december",
+    "dec",
+    "ιανουαριοσ",
+    "ιανουαριου",
+    "ιαν",
+    "φεβρουαριοσ",
+    "φεβρουαριου",
+    "φεβ",
+    "μαρτιοσ",
+    "μαρτιου",
+    "μαρ",
+    "απριλιοσ",
+    "απριλιου",
+    "απρ",
+    "μαιοσ",
+    "μαιου",
+    "μαι",
+    "ιουνιοσ",
+    "ιουνιου",
+    "ιουν",
+    "ιουλιοσ",
+    "ιουλιου",
+    "ιουλ",
+    "αυγουστοσ",
+    "αυγουστου",
+    "αυγ",
+    "σεπτεμβριοσ",
+    "σεπτεμβριου",
+    "σεπ",
+    "οκτωβριοσ",
+    "οκτωβριου",
+    "οκτ",
+    "νοεμβριοσ",
+    "νοεμβριου",
+    "νοε",
+    "δεκεμβριοσ",
+    "δεκεμβριου",
+    "δεκ",
 ];
 
 fn has_bad_lookbehind(chars: &[char], start: usize) -> bool {
@@ -275,7 +328,8 @@ fn has_bad_lookahead(chars: &[char], end: usize) -> bool {
         if matches!(chars[p], '€' | '$' | '£') {
             return true;
         }
-        const TRAIL_CURRENCIES: &[&str] = &["euros", "euro", "eur", "usd", "gbp", "chf", "inr", "ευρω"];
+        const TRAIL_CURRENCIES: &[&str] =
+            &["euros", "euro", "eur", "usd", "gbp", "chf", "inr", "ευρω"];
         for &c in TRAIL_CURRENCIES {
             let clen = c.chars().count();
             if p + clen <= n
@@ -410,10 +464,16 @@ mod tests {
 
     #[test]
     fn extracts_standard_and_split_and_greek_codes() {
-        assert_eq!(find("Your verification code is 482913."), Some("482913".into()));
+        assert_eq!(
+            find("Your verification code is 482913."),
+            Some("482913".into())
+        );
         assert_eq!(find("Login OTP: 123-456"), Some("123456".into()));
         assert_eq!(find("Your code is 482 913"), Some("482913".into()));
-        assert_eq!(find("Ο κωδικός επαλήθευσης είναι 774120"), Some("774120".into()));
+        assert_eq!(
+            find("Ο κωδικός επαλήθευσης είναι 774120"),
+            Some("774120".into())
+        );
     }
 
     #[test]

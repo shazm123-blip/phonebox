@@ -125,7 +125,9 @@ fn cf_key(name: &str) -> usize {
         return 0;
     };
     // SAFETY: static immutable CFString cached for process lifetime.
-    unsafe { CFStringCreateWithCString(ptr::null(), cs.as_ptr(), K_CF_STRING_ENCODING_UTF8) as usize }
+    unsafe {
+        CFStringCreateWithCString(ptr::null(), cs.as_ptr(), K_CF_STRING_ENCODING_UTF8) as usize
+    }
 }
 
 fn keys() -> &'static CfKeys {
@@ -151,17 +153,27 @@ fn read_string_prop(entry: u32, key: usize) -> String {
         return String::new();
     }
     // SAFETY: returns owned CFTypeRef or NULL; released before return.
-    let val = unsafe { IORegistryEntryCreateCFProperty(entry, key as *const c_void, ptr::null(), 0) };
+    let val =
+        unsafe { IORegistryEntryCreateCFProperty(entry, key as *const c_void, ptr::null(), 0) };
     if val.is_null() {
         return String::new();
     }
     let out = unsafe {
         let tid = CFGetTypeID(val);
         if tid == CFStringGetTypeID() {
-            let cap = CFStringGetMaximumSizeForEncoding(CFStringGetLength(val), K_CF_STRING_ENCODING_UTF8);
+            let cap = CFStringGetMaximumSizeForEncoding(
+                CFStringGetLength(val),
+                K_CF_STRING_ENCODING_UTF8,
+            );
             if (0..65_536).contains(&cap) {
                 let mut buf = vec![0u8; (cap as usize) + 1];
-                if CFStringGetCString(val, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) != 0 {
+                if CFStringGetCString(
+                    val,
+                    buf.as_mut_ptr(),
+                    buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                ) != 0
+                {
                     c_str_from_bytes(&buf)
                 } else {
                     String::new()
@@ -207,12 +219,15 @@ fn dict_number(dict: *const c_void, key: usize) -> Option<f64> {
     }
     if unsafe { CFNumberIsFloatType(val) } == 0 {
         let mut i: i64 = 0;
-        if unsafe { CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, (&mut i as *mut i64).cast()) } != 0 {
+        if unsafe { CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, (&mut i as *mut i64).cast()) }
+            != 0
+        {
             return Some(i as f64);
         }
     }
     let mut d: f64 = 0.0;
-    if unsafe { CFNumberGetValue(val, K_CF_NUMBER_FLOAT64_TYPE, (&mut d as *mut f64).cast()) } != 0 {
+    if unsafe { CFNumberGetValue(val, K_CF_NUMBER_FLOAT64_TYPE, (&mut d as *mut f64).cast()) } != 0
+    {
         Some(d)
     } else {
         None

@@ -31,7 +31,11 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 pub fn parse_iso_ms(s: &str) -> Option<i64> {
     let s = s.trim();
     let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') {
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b't' && b[10] != b' ')
+    {
         return None;
     }
     let year: i64 = s.get(0..4)?.parse().ok()?;
@@ -79,9 +83,15 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
                 let sign: i64 = if b[pos] == b'+' { 1 } else { -1 };
                 let rest = &s[pos + 1..];
                 let (th, tm) = if rest.len() >= 5 && rest.as_bytes()[2] == b':' {
-                    (rest[0..2].parse::<i64>().ok()?, rest[3..5].parse::<i64>().ok()?)
+                    (
+                        rest[0..2].parse::<i64>().ok()?,
+                        rest[3..5].parse::<i64>().ok()?,
+                    )
                 } else if rest.len() >= 4 {
-                    (rest[0..2].parse::<i64>().ok()?, rest[2..4].parse::<i64>().ok()?)
+                    (
+                        rest[0..2].parse::<i64>().ok()?,
+                        rest[2..4].parse::<i64>().ok()?,
+                    )
                 } else {
                     return None;
                 };

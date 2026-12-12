@@ -117,7 +117,9 @@ pub fn claude_style_installed(path: &Path, endpoint: &str) -> bool {
     }
     if endpoint == CLAUDE_ENDPOINT {
         let continued_ok = CONTINUED_EVENTS.iter().all(|ev| {
-            hooks.get(*ev).is_some_and(|v| !v.is_array() && !v.is_null())
+            hooks
+                .get(*ev)
+                .is_some_and(|v| !v.is_array() && !v.is_null())
                 || has_claude_event(hooks, ev, CLAUDE_CONTINUED_ENDPOINT)
         });
         let stop_ok = hooks
@@ -362,7 +364,10 @@ pub fn claude_targets(live_cfg: &Map<String, Value>) -> Vec<ClaudeHookTarget> {
             let exists = dir.is_dir();
             let installed = exists && claude_style_installed(&p, CLAUDE_ENDPOINT);
             list.push(ClaudeHookTarget {
-                label: item.get("label").and_then(Value::as_str).map(str::to_string),
+                label: item
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 path: p.to_string_lossy().into_owned(),
                 exists,
                 installed,
@@ -384,7 +389,11 @@ pub fn claude_status(live_cfg: &Map<String, Value>) -> Value {
     })
 }
 
-pub fn claude_configure_all(install: bool, port: u16, live_cfg: &Map<String, Value>) -> Result<(), String> {
+pub fn claude_configure_all(
+    install: bool,
+    port: u16,
+    live_cfg: &Map<String, Value>,
+) -> Result<(), String> {
     let timeout = live_cfg
         .get("claude")
         .and_then(|c| c.get("timeoutSec"))
@@ -392,7 +401,8 @@ pub fn claude_configure_all(install: bool, port: u16, live_cfg: &Map<String, Val
         .unwrap_or(90) as i32;
     let mut first_err = None;
     for t in claude_targets(live_cfg).into_iter().filter(|t| t.exists) {
-        if let Err(e) = configure_claude_style(install, port, timeout, Path::new(&t.path), CLAUDE_ENDPOINT)
+        if let Err(e) =
+            configure_claude_style(install, port, timeout, Path::new(&t.path), CLAUDE_ENDPOINT)
             && first_err.is_none()
         {
             first_err = Some(e);
@@ -415,7 +425,13 @@ pub fn codex_status() -> Value {
 }
 
 pub fn codex_configure(install: bool, port: u16, timeout_sec: i32) -> Result<(), String> {
-    configure_claude_style(install, port, timeout_sec, &codex_hooks_path(), CODEX_ENDPOINT)
+    configure_claude_style(
+        install,
+        port,
+        timeout_sec,
+        &codex_hooks_path(),
+        CODEX_ENDPOINT,
+    )
 }
 
 // ------------------------------------------------------------------ Cursor status & install
@@ -454,7 +470,12 @@ pub fn cursor_status() -> Value {
     })
 }
 
-pub fn cursor_configure(install: bool, port: u16, timeout_sec: i32, path: &Path) -> Result<(), String> {
+pub fn cursor_configure(
+    install: bool,
+    port: u16,
+    timeout_sec: i32,
+    path: &Path,
+) -> Result<(), String> {
     let existing = match fs::read_to_string(path) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -562,7 +583,10 @@ fn pi_installed_at(path: &Path) -> bool {
 pub fn pi_targets() -> Vec<PiHookTarget> {
     let pi = pi_agent_dir();
     let shell = home().join(".gentle-shell").join("agent");
-    let pi_norm = pi.to_string_lossy().trim_end_matches('/').to_ascii_lowercase();
+    let pi_norm = pi
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
     let shell_norm = shell
         .to_string_lossy()
         .trim_end_matches('/')
@@ -749,8 +773,13 @@ pub fn workbuddy_status() -> Value {
 }
 
 pub fn workbuddy_configure(install: bool, port: u16, timeout_sec: i32) -> Result<(), String> {
-    let res =
-        configure_claude_style(install, port, timeout_sec, &workbuddy_settings_path(), WORKBUDDY_ENDPOINT);
+    let res = configure_claude_style(
+        install,
+        port,
+        timeout_sec,
+        &workbuddy_settings_path(),
+        WORKBUDDY_ENDPOINT,
+    );
     workbuddy_forget_cached();
     res
 }
@@ -947,7 +976,10 @@ pub fn answerable_question(ti: &Value) -> Option<(String, Vec<ApprovalOption>)> 
     }
     let q = qs[0].as_object()?;
     for k in q.keys() {
-        if !matches!(k.as_str(), "question" | "header" | "options" | "multiSelect") {
+        if !matches!(
+            k.as_str(),
+            "question" | "header" | "options" | "multiSelect"
+        ) {
             return None;
         }
     }
@@ -1012,8 +1044,7 @@ fn answered_input(ti: &Value, question: &str, answer: &str) -> Value {
 fn build_card(
     input: &Value,
     sessions: &SessionMonitor,
-    source: &str,
-    session_prefix: Option<&str>,
+    (source, session_prefix): (&str, Option<&str>),
     allow_questions: bool,
     timeout_sec: i32,
     choices: Option<Vec<ApprovalOption>>,
@@ -1122,8 +1153,7 @@ pub async fn handle_permission_decision_cancellable(
     let approval = build_card(
         input,
         sessions,
-        source,
-        session_prefix,
+        (source, session_prefix),
         false,
         timeout_sec,
         None,
@@ -1198,8 +1228,7 @@ pub async fn handle_claude_permission(
         let card = build_card(
             input,
             sessions,
-            source,
-            session_prefix,
+            (source, session_prefix),
             true,
             timeout,
             Some(choices),
@@ -1237,8 +1266,7 @@ pub async fn handle_claude_permission(
     let card = build_card(
         input,
         sessions,
-        source,
-        session_prefix,
+        (source, session_prefix),
         allow_questions,
         timeout,
         None,
@@ -1281,8 +1309,7 @@ pub async fn handle_workbuddy_permission(
     let mut card = build_card(
         input,
         sessions,
-        "WorkBuddy",
-        Some("workbuddy:"),
+        ("WorkBuddy", Some("workbuddy:")),
         true,
         timeout,
         None,
@@ -1626,10 +1653,7 @@ pub async fn handle_workbuddy_elicitation(
     } else {
         None
     };
-    let project = matched
-        .as_ref()
-        .map(|s| s.name.clone())
-        .unwrap_or_default();
+    let project = matched.as_ref().map(|s| s.name.clone()).unwrap_or_default();
     let untitled = matched
         .as_ref()
         .and_then(|s| s.untitled_name.clone())
@@ -1810,5 +1834,6 @@ pub async fn handle_pi_permission(
     let decision =
         handle_permission_decision(input, config, approvals, sessions, source, None, timeout)
             .await?;
-    (decision == "deny").then(|| json!({ "block": true, "reason": "Denied from the PhoneBox panel." }))
+    (decision == "deny")
+        .then(|| json!({ "block": true, "reason": "Denied from the PhoneBox panel." }))
 }

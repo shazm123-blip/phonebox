@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::cpu_mem::{self, bytes_to_gb_round1, round1};
 use crate::disks::{self, DiskInfo};
@@ -139,6 +139,7 @@ pub struct SystemMonitor {
     origin: Instant,
     last_read_ms: AtomicI64,
     wake: Notify,
+    first_sample: watch::Sender<i64>,
 }
 
 impl SystemMonitor {
@@ -151,6 +152,7 @@ impl SystemMonitor {
             origin: Instant::now(),
             last_read_ms: AtomicI64::new(-IDLE_SLEEP_WINDOW_MS * 2),
             wake: Notify::new(),
+            first_sample: watch::channel(0).0,
         })
     }
 
@@ -165,23 +167,30 @@ impl SystemMonitor {
 
     /// Reads the latest snapshot for a panel/client and wakes demand sampling (`SystemMonitor.Read()`).
     pub fn read(&self) -> Option<PcSnapshot> {
-        self.last_read_ms.store(self.elapsed_ms(), Ordering::Relaxed);
+        self.last_read_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
         self.wake.notify_one();
         self.snapshot()
     }
 
+    /// Subscribe before reading, so a sample published during frame encoding is not lost.
+    pub fn first_sample(&self) -> watch::Receiver<i64> {
+        self.first_sample.subscribe()
+    }
+
     fn is_wanted(&self) -> bool {
-        let recent = self.elapsed_ms() - self.last_read_ms.load(Ordering::Relaxed) < IDLE_SLEEP_WINDOW_MS;
+        let recent =
+            self.elapsed_ms() - self.last_read_ms.load(Ordering::Relaxed) < IDLE_SLEEP_WINDOW_MS;
         if recent {
             return true;
         }
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
         has_active_metric_rule(&live)
     }
 
     /// Runs one immediate synchronous sample (useful for unit tests and verification).
     pub fn sample_once_blocking(&self) -> PcSnapshot {
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
         let (mem_used, mem_total) = cpu_mem::memory_bytes();
         let (swap_used, swap_total) = cpu_mem::swap_bytes();
         let (swap_u, swap_t) = cpu_mem::swap_gb(swap_used, swap_total);
@@ -241,13 +250,14 @@ impl SystemMonitor {
 
                 // Active window: prime CPU & network baselines, then sample at 1 Hz until idle
                 let (mut idle0, mut total0) = cpu_mem::cpu_times();
-                let (live0, _) = me.config.get_live();
+                let (live0, _) = me.config.get_cached();
                 net.sample(&chosen_adapters(&live0), Instant::now());
                 let mut cached_disks: Vec<DiskInfo> = Vec::new();
                 let mut cached_gpus: Vec<GpuInfo> = Vec::new();
                 let mut cached_cpu_temp: Option<f64> = None;
                 let mut cached_gpu_temp: Option<f64> = None;
                 let mut tick: u64 = 0;
+                let mut priming = true;
 
                 while me.is_wanted() {
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -259,14 +269,16 @@ impl SystemMonitor {
                     let delta_idle = idle1.saturating_sub(idle0);
                     let cpu = if delta_total > 0 {
                         let busy = delta_total.saturating_sub(delta_idle);
-                        Some(round1(((busy as f64) * 100.0 / (delta_total as f64)).clamp(0.0, 100.0)))
+                        Some(round1(
+                            ((busy as f64) * 100.0 / (delta_total as f64)).clamp(0.0, 100.0),
+                        ))
                     } else {
                         None
                     };
                     idle0 = idle1;
                     total0 = total1;
 
-                    let (live, _) = me.config.get_live();
+                    let (live, _) = me.config.get_cached();
                     let (down, up) = net.sample(&chosen_adapters(&live), Instant::now());
                     let (mem_used, mem_total) = cpu_mem::memory_bytes();
                     let (swap_used, swap_total) = cpu_mem::swap_bytes();
@@ -326,6 +338,10 @@ impl SystemMonitor {
                         swap_total_gb: swap_t,
                     };
                     *me.snap.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample);
+                    if priming && cpu.is_some() {
+                        priming = false;
+                        me.first_sample.send_replace(seq);
+                    }
                 }
             }
         });

@@ -56,11 +56,19 @@ pub fn cpu_times() -> (u64, u64) {
     let mut ticks = [0u32; 4]; // user, system, idle, nice
     let mut count = 4u32;
     // SAFETY: `ticks` has room for 4 `u32` values matching `count = 4`.
-    let rc = unsafe { host_statistics(mac_host(), HOST_CPU_LOAD_INFO, ticks.as_mut_ptr(), &mut count) };
+    let rc = unsafe {
+        host_statistics(
+            mac_host(),
+            HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr(),
+            &mut count,
+        )
+    };
     if rc != 0 {
         return (0, 0);
     }
-    let total = u64::from(ticks[0]) + u64::from(ticks[1]) + u64::from(ticks[2]) + u64::from(ticks[3]);
+    let total =
+        u64::from(ticks[0]) + u64::from(ticks[1]) + u64::from(ticks[2]) + u64::from(ticks[3]);
     (u64::from(ticks[2]), total)
 }
 
@@ -71,7 +79,9 @@ pub fn cpu_name() -> &'static str {
         let mut len: usize = 0;
         let key = c"machdep.cpu.brand_string";
         // SAFETY: querying length with NULL buffer.
-        if unsafe { libc::sysctlbyname(key.as_ptr(), ptr::null_mut(), &mut len, ptr::null_mut(), 0) } != 0
+        if unsafe {
+            libc::sysctlbyname(key.as_ptr(), ptr::null_mut(), &mut len, ptr::null_mut(), 0)
+        } != 0
             || len == 0
             || len > 512
         {
@@ -91,7 +101,10 @@ pub fn cpu_name() -> &'static str {
         {
             return "CPU".to_string();
         }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(len.min(buf.len()));
+        let end = buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(len.min(buf.len()));
         let s = std::str::from_utf8(&buf[..end]).unwrap_or("").trim();
         if s.is_empty() {
             "CPU".to_string()
@@ -160,9 +173,8 @@ fn read_vm_stats64() -> Option<[u32; HOST_VM_INFO64_COUNT as usize]> {
     let mut info = [0u32; HOST_VM_INFO64_COUNT as usize];
     let mut count = HOST_VM_INFO64_COUNT;
     // SAFETY: `info` has `HOST_VM_INFO64_COUNT` `u32` elements.
-    let rc = unsafe {
-        host_statistics64(mac_host(), HOST_VM_INFO64, info.as_mut_ptr(), &mut count)
-    };
+    let rc =
+        unsafe { host_statistics64(mac_host(), HOST_VM_INFO64, info.as_mut_ptr(), &mut count) };
     if rc == 0 && count > 35 {
         Some(info)
     } else {

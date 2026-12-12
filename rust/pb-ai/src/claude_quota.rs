@@ -72,7 +72,10 @@ pub fn keychain_service_for(config_dir: &str) -> String {
     } else {
         config_dir
     };
-    format!("Claude Code-credentials-{}", sha256_hex_prefix(dir, 8, false))
+    format!(
+        "Claude Code-credentials-{}",
+        sha256_hex_prefix(dir, 8, false)
+    )
 }
 
 /// Expiry in ms of a credentials JSON with a non-empty `claudeAiOauth.accessToken` (`0` = no expiry).
@@ -218,7 +221,9 @@ pub fn parse_claude_limits(root: &Value) -> Vec<QuotaLimit> {
                     }
                 });
             let desc = match (&used, &limit) {
-                (Some(uv), Some(lv)) => Some(format!("{} / {}", format_money(uv), format_money(lv))),
+                (Some(uv), Some(lv)) => {
+                    Some(format!("{} / {}", format_money(uv), format_money(lv)))
+                }
                 _ => None,
             };
             list.push(QuotaLimit {
@@ -240,7 +245,11 @@ pub fn parse_claude_limits(root: &Value) -> Vec<QuotaLimit> {
 fn money_value(parent: &serde_json::Map<String, Value>, key: &str) -> Option<(f64, String)> {
     let o = parent.get(key)?.as_object()?;
     let minor = o.get("amount_minor").and_then(Value::as_i64)?;
-    let exp = o.get("exponent").and_then(Value::as_i64).unwrap_or(2).clamp(0, 6) as i32;
+    let exp = o
+        .get("exponent")
+        .and_then(Value::as_i64)
+        .unwrap_or(2)
+        .clamp(0, 6) as i32;
     let currency = o
         .get("currency")
         .and_then(Value::as_str)
@@ -404,7 +413,11 @@ impl ClaudeAccountState {
         let service = self.keychain_service.clone();
         self.tick_with(
             now_ms,
-            || service.as_deref().and_then(|s| macos_keychain_find_generic_password(s, None)),
+            || {
+                service
+                    .as_deref()
+                    .and_then(|s| macos_keychain_find_generic_password(s, None))
+            },
             |token| {
                 let auth = format!("Bearer {token}");
                 http_get(
@@ -471,7 +484,8 @@ impl ClaudeAccountState {
                         .as_ref()
                         .map(|r| r.plan.clone())
                         .unwrap_or_else(|| "Claude".to_string());
-                    self.reading = Some(self.keep(&plan, "The Claude Code sign-in file can't be read"));
+                    self.reading =
+                        Some(self.keep(&plan, "The Claude Code sign-in file can't be read"));
                     self.awaiting_token = true;
                 }
                 return;
@@ -625,9 +639,10 @@ impl ClaudeAccountState {
                     return (ClaudeResult::Refused, None);
                 }
                 if !(200..300).contains(&resp.status) {
-                    self.reading = Some(
-                        self.keep(plan, &format!("Could not fetch quota (HTTP {})", resp.status)),
-                    );
+                    self.reading = Some(self.keep(
+                        plan,
+                        &format!("Could not fetch quota (HTTP {})", resp.status),
+                    ));
                     return (ClaudeResult::Failed, None);
                 }
                 let parsed = serde_json::from_str::<Value>(&resp.body).ok();
@@ -667,10 +682,7 @@ impl ClaudeAccountState {
             Err(HttpError::Offline(msg)) => {
                 self.offline = self.offline.saturating_add(1);
                 if self.offline > CLAUDE_OFFLINE_RETRIES
-                    || !self
-                        .reading
-                        .as_ref()
-                        .is_some_and(|r| !r.limits.is_empty())
+                    || !self.reading.as_ref().is_some_and(|r| !r.limits.is_empty())
                 {
                     self.reading =
                         Some(self.keep(plan, &format!("Could not reach Anthropic: {msg}")));
@@ -687,7 +699,12 @@ impl ClaudeAccountState {
     fn adopt_shared(&mut self, plan: &str, print: &str, now_ms: i64) -> bool {
         if let Some(mut cached) = read_claude_cache(&self.cache_path, now_ms)
             && let Some(at) = cached.updated_at
-            && at > self.reading.as_ref().and_then(|r| r.updated_at).unwrap_or(0)
+            && at
+                > self
+                    .reading
+                    .as_ref()
+                    .and_then(|r| r.updated_at)
+                    .unwrap_or(0)
             && at <= now_ms
         {
             cached.plan = plan.to_string();
@@ -795,7 +812,12 @@ pub struct ExtraClaudeTracker {
 }
 
 impl ExtraClaudeTracker {
-    pub fn tick_live(&mut self, cfg: &serde_json::Map<String, Value>, cache_dir: &Path, now_ms: i64) {
+    pub fn tick_live(
+        &mut self,
+        cfg: &serde_json::Map<String, Value>,
+        cache_dir: &Path,
+        now_ms: i64,
+    ) {
         let entries = parse_extra_dirs(cfg);
         if entries.is_empty() {
             self.accounts.clear();
@@ -892,7 +914,10 @@ mod tests {
         assert!(from_kc);
         assert!(picked.unwrap().contains("tok2"));
 
-        assert_eq!(plan_label(Some("max"), Some("default_claude_max_5x")), "Max · Max 5x");
+        assert_eq!(
+            plan_label(Some("max"), Some("default_claude_max_5x")),
+            "Max · Max 5x"
+        );
         assert_eq!(plan_label(Some("pro"), None), "Pro");
 
         let body = json!({
@@ -963,7 +988,10 @@ mod tests {
                 })
             },
         );
-        assert_eq!(st.reading.as_ref().unwrap().error.as_deref(), Some(REFUSED_MESSAGE));
+        assert_eq!(
+            st.reading.as_ref().unwrap().error.as_deref(),
+            Some(REFUSED_MESSAGE)
+        );
         assert_eq!(st.reading.as_ref().unwrap().limits.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);

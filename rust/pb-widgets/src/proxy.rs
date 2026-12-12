@@ -25,11 +25,7 @@ const ALLOWED_HOSTS: &[&str] = &[
     "totoro.banrep.gov.co",
 ];
 
-const SLOW_HOSTS: &[&str] = &[
-    "www.cbr.ru",
-    "api.bcra.gob.ar",
-    "totoro.banrep.gov.co",
-];
+const SLOW_HOSTS: &[&str] = &["www.cbr.ru", "api.bcra.gob.ar", "totoro.banrep.gov.co"];
 
 pub struct ProxyReply {
     pub status: u16,

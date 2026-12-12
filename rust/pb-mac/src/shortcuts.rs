@@ -108,7 +108,15 @@ impl ShortcutDef {
             let max = vo.get("max").and_then(Value::as_f64).unwrap_or(100.0);
             let step = vo.get("step").and_then(Value::as_f64).unwrap_or(1.0);
             let (lo, hi) = if max < min { (max, min) } else { (min, max) };
-            (lo, hi, if step > 0.0 && step.is_finite() { step } else { 1.0 })
+            (
+                lo,
+                hi,
+                if step > 0.0 && step.is_finite() {
+                    step
+                } else {
+                    1.0
+                },
+            )
         });
         Some(Self {
             id,
@@ -291,7 +299,9 @@ pub fn push_is_on(push: &pb_push::PushStore, key_expr: &str) -> bool {
                 .ok()
                 .zip(n.as_f64())
                 .is_some_and(|(a, b)| (a - b).abs() < 1e-9),
-            Value::Bool(b) => (*b && w.eq_ignore_ascii_case("true")) || (!*b && w.eq_ignore_ascii_case("false")),
+            Value::Bool(b) => {
+                (*b && w.eq_ignore_ascii_case("true")) || (!*b && w.eq_ignore_ascii_case("false"))
+            }
             _ => false,
         };
     }
@@ -741,7 +751,9 @@ impl ShortcutRunner {
                         }
                         "page" => {
                             if val.is_empty() {
-                                return Err("page: needs a page id, a number, next or prev".to_string());
+                                return Err(
+                                    "page: needs a page id, a number, next or prev".to_string()
+                                );
                             }
                             let dir = val.to_ascii_lowercase();
                             if dir == "next" || dir == "prev" {
@@ -876,9 +888,7 @@ fn start_program(sc: &ShortcutDef, value: Option<&str>) -> Result<(), String> {
                 cmd.arg(expand_home(&text));
             }
         }
-        if !placed
-            && let Some(v) = value
-        {
+        if !placed && let Some(v) = value {
             cmd.arg(v);
         }
         if let Some(dir) = cwd {

@@ -32,12 +32,7 @@ unsafe extern "C" {
     fn pb_menubar_can_run() -> i32;
     fn pb_menubar_run(cfg: *const PbMenuBarConfig);
     fn pb_menubar_stop();
-    fn pb_menubar_update_item(
-        tag: i32,
-        title_utf8: *const c_char,
-        checked: i32,
-        enabled: i32,
-    );
+    fn pb_menubar_update_item(tag: i32, title_utf8: *const c_char, checked: i32, enabled: i32);
 }
 
 /// True when the current executable lives inside a macOS `.app` bundle (`*.app/Contents/MacOS/...`).
@@ -98,6 +93,7 @@ pub struct MenuBarCallbacks {
     pub settings_url: String,
     pub log_path: String,
     pub config_dir: String,
+    pub listener_status: Arc<dyn Fn() -> String + Send + Sync>,
     pub phone_via: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     pub on_restart: Arc<dyn Fn() + Send + Sync>,
     pub on_quit: Arc<dyn Fn() + Send + Sync>,
@@ -125,7 +121,11 @@ extern "C" fn trampoline_refresh(ctx: *mut c_void) {
     // SAFETY: `ctx` is a valid `&CallbackBox` for the duration of `pb_menubar_run`.
     let state = unsafe { &*(ctx as *const CallbackBox) };
     let via = (state.cb.phone_via)();
-    let status = phone_title(via.as_deref());
+    let status = format!(
+        "{} · {}",
+        phone_title(via.as_deref()),
+        (state.cb.listener_status)()
+    );
     update_item(TAG_PHONE, Some(&status), None, None);
 
     let other = login_item::other_login_item();

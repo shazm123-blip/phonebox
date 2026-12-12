@@ -738,7 +738,11 @@ impl MediaMonitor {
     }
 
     /// Sends a media transport control (`playpause`, `pause`, `next`, `prev`, `seek`).
-    pub async fn control_async(&self, action: &str, ms: Option<i64>) -> (bool, Option<MediaSnapshot>) {
+    pub async fn control_async(
+        &self,
+        action: &str,
+        ms: Option<i64>,
+    ) -> (bool, Option<MediaSnapshot>) {
         if !matches!(action, "playpause" | "pause" | "next" | "prev" | "seek") {
             return (false, self.peek());
         }
@@ -969,9 +973,18 @@ mod tests {
         assert_eq!(normalize_playback_rate(None), 1.0);
         assert_eq!(normalize_playback_rate(Some(0.0)), 1.0);
         assert_eq!(normalize_playback_rate(Some(1.5)), 1.5);
-        assert_eq!(advance_position_ms(10_000, 2_000.0, true, Some(1.5), 60_000), 13_000);
-        assert_eq!(advance_position_ms(10_000, 2_000.0, false, Some(1.5), 60_000), 10_000);
-        assert_eq!(advance_position_ms(59_000, 5_000.0, true, Some(1.0), 60_000), 60_000);
+        assert_eq!(
+            advance_position_ms(10_000, 2_000.0, true, Some(1.5), 60_000),
+            13_000
+        );
+        assert_eq!(
+            advance_position_ms(10_000, 2_000.0, false, Some(1.5), 60_000),
+            10_000
+        );
+        assert_eq!(
+            advance_position_ms(59_000, 5_000.0, true, Some(1.0), 60_000),
+            60_000
+        );
     }
 
     #[test]
@@ -1006,8 +1019,14 @@ mod tests {
 
     #[test]
     fn sniff_image_mime_detects_formats() {
-        assert_eq!(sniff_image_mime(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
-        assert_eq!(sniff_image_mime(&[0x89, 0x50, 0x4e, 0x47, 0x0d]), Some("image/png"));
+        assert_eq!(
+            sniff_image_mime(&[0xff, 0xd8, 0xff, 0xe0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            sniff_image_mime(&[0x89, 0x50, 0x4e, 0x47, 0x0d]),
+            Some("image/png")
+        );
         assert_eq!(sniff_image_mime(b"RIFF1234WEBP"), Some("image/webp"));
         assert_eq!(sniff_image_mime(b"GIF89a"), Some("image/gif"));
         assert_eq!(sniff_image_mime(b"II*\0"), None);

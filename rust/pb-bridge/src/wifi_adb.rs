@@ -33,18 +33,34 @@ fn now_epoch_ms() -> i64 {
 
 pub fn error_message(kind: &str) -> &'static str {
     match kind {
-        "address" => "Enter the IP address and port shown on the phone, such as 192.168.1.20:37000.",
+        "address" => {
+            "Enter the IP address and port shown on the phone, such as 192.168.1.20:37000."
+        }
         "code" => "Enter the six-digit pairing code shown on the phone.",
         "adb" => "ADB is unavailable. Check the path to Android Platform Tools.",
         "busy" => "Another Wi-Fi ADB request is still running.",
-        "wrongCode" => "Wrong pairing code, or the phone closed the pairing dialog. Open a new code on the phone and try again.",
-        "unreachable" => "The phone did not answer at that address. Check the address and port, and that both are on the same network.",
+        "wrongCode" => {
+            "Wrong pairing code, or the phone closed the pairing dialog. Open a new code on the phone and try again."
+        }
+        "unreachable" => {
+            "The phone did not answer at that address. Check the address and port, and that both are on the same network."
+        }
         "notPaired" => "The phone refused the connection. Pair this computer first.",
-        "pairFailed" => "ADB pairing failed. Open a new pairing code on the phone and check the pairing port.",
-        "connectFailed" => "ADB connection failed. Check the address and port on the main Wireless debugging screen.",
-        "identityMismatch" => "Another device answered at the remembered address. Connect to the phone again.",
-        "saveFailed" => "The change could not be saved, so nothing changed. Check that the PhoneBox settings folder can be written.",
-        _ => "ADB connection failed. Check the address and port on the main Wireless debugging screen.",
+        "pairFailed" => {
+            "ADB pairing failed. Open a new pairing code on the phone and check the pairing port."
+        }
+        "connectFailed" => {
+            "ADB connection failed. Check the address and port on the main Wireless debugging screen."
+        }
+        "identityMismatch" => {
+            "Another device answered at the remembered address. Connect to the phone again."
+        }
+        "saveFailed" => {
+            "The change could not be saved, so nothing changed. Check that the PhoneBox settings folder can be written."
+        }
+        _ => {
+            "ADB connection failed. Check the address and port on the main Wireless debugging screen."
+        }
     }
 }
 
@@ -94,7 +110,11 @@ pub fn try_endpoint(raw: Option<&str>) -> Option<String> {
         let host = &rest[..close];
         let after = &rest[close + 1..];
         let port_str = after.strip_prefix(':')?;
-        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
             return None;
         }
         (host, port_str, true)
@@ -158,10 +178,7 @@ pub fn is_hw_serial(s: &str) -> bool {
 
 pub fn clean_name(raw: Option<&str>) -> Option<String> {
     let s = raw?;
-    let cleaned: String = s
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>();
+    let cleaned: String = s.chars().filter(|c| !c.is_control()).collect::<String>();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         None
@@ -526,10 +543,11 @@ impl WifiAdbManager {
         };
 
         let stdin_payload = format!("{code_str}\n");
-        let output = match run_adb_cli(&adb, &["pair", &ep], Some(&stdin_payload), MANUAL_TIMEOUT).await {
-            Ok(o) => o,
-            Err(k) => return (400, err_body(k)),
-        };
+        let output =
+            match run_adb_cli(&adb, &["pair", &ep], Some(&stdin_payload), MANUAL_TIMEOUT).await {
+                Ok(o) => o,
+                Err(k) => return (400, err_body(k)),
+            };
         match classify_pair_output(&output) {
             Ok(()) => (200, json!({ "ok": true, "remembered": false })),
             Err(k) => (400, err_body(k)),
@@ -558,8 +576,8 @@ impl WifiAdbManager {
         }
 
         let mut remembered = false;
-        if remember || self.has_phones() {
-            if let Ok((raw_hw, _)) = run_adb_cli_ex(
+        if (remember || self.has_phones())
+            && let Ok((raw_hw, _)) = run_adb_cli_ex(
                 &adb,
                 &["-s", &ep, "shell", "getprop", "ro.serialno"],
                 None,
@@ -567,24 +585,23 @@ impl WifiAdbManager {
                 None,
             )
             .await
-            {
-                let hw = raw_hw.lines().next().unwrap_or("").trim().to_string();
-                if is_hw_serial(&hw) {
-                    if !remember {
-                        remembered = self.mark_reconnected(&hw, &ep);
-                    } else {
-                        let model = run_adb_cli_ex(
-                            &adb,
-                            &["-s", &ep, "shell", "getprop", "ro.product.model"],
-                            None,
-                            SHORT_TIMEOUT,
-                            None,
-                        )
-                        .await
-                        .ok()
-                        .and_then(|(out, _)| clean_name(out.lines().next()));
-                        remembered = self.remember_phone(&hw, model, &ep);
-                    }
+        {
+            let hw = raw_hw.lines().next().unwrap_or("").trim().to_string();
+            if is_hw_serial(&hw) {
+                if !remember {
+                    remembered = self.mark_reconnected(&hw, &ep);
+                } else {
+                    let model = run_adb_cli_ex(
+                        &adb,
+                        &["-s", &ep, "shell", "getprop", "ro.product.model"],
+                        None,
+                        SHORT_TIMEOUT,
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|(out, _)| clean_name(out.lines().next()));
+                    remembered = self.remember_phone(&hw, model, &ep);
                 }
             }
         }
@@ -842,7 +859,9 @@ impl WifiAdbManager {
                         Some("notPaired"),
                         live.map_or(0, |l| l.next_at),
                     )
-                } else if over_usb && (!auto_connect || !p.auto_connect || p.disconnected || p.prefer != "wifi") {
+                } else if over_usb
+                    && (!auto_connect || !p.auto_connect || p.disconnected || p.prefer != "wifi")
+                {
                     ("connected", Some("USB"), None, 0)
                 } else if let Some(l) = live {
                     let s = if l.state.is_empty() { "off" } else { l.state };
@@ -1024,7 +1043,10 @@ impl WifiAdbManager {
                 st.hw_by_serial
                     .insert(connected_ep.clone(), phone.hw_serial.clone());
                 if connected_ep != phone.endpoint
-                    && let Some(idx) = st.phones.iter().position(|p| p.hw_serial == phone.hw_serial)
+                    && let Some(idx) = st
+                        .phones
+                        .iter()
+                        .position(|p| p.hw_serial == phone.hw_serial)
                 {
                     let mut next = st.phones.clone();
                     next[idx].endpoint = connected_ep;
@@ -1064,9 +1086,14 @@ impl WifiAdbManager {
         expected_hw: &str,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        let (out, err) =
-            run_adb_cli_ex(adb, &["connect", ep], None, MANUAL_TIMEOUT, Some(cancel_rx.clone()))
-                .await?;
+        let (out, err) = run_adb_cli_ex(
+            adb,
+            &["connect", ep],
+            None,
+            MANUAL_TIMEOUT,
+            Some(cancel_rx.clone()),
+        )
+        .await?;
         classify_connect_output(&format!("{out}\n{err}"))?;
         let (hw_out, _) = run_adb_cli_ex(
             adb,
@@ -1121,7 +1148,9 @@ impl WifiAdbManager {
                 l.state = "discovering";
             }
         }
-        let discovered = self.discover_mdns(adb, &phone.hw_serial, cancel_rx.clone()).await?;
+        let discovered = self
+            .discover_mdns(adb, &phone.hw_serial, cancel_rx.clone())
+            .await?;
         for ep in discovered {
             if ep == phone.endpoint || bad_ep.as_deref() == Some(ep.as_str()) {
                 continue;
@@ -1158,7 +1187,14 @@ impl WifiAdbManager {
                 return Ok(map.get(hw).cloned().unwrap_or_default());
             }
         }
-        let out = run_adb_cli_ex(adb, &["mdns", "services"], None, SHORT_TIMEOUT, Some(cancel_rx)).await;
+        let out = run_adb_cli_ex(
+            adb,
+            &["mdns", "services"],
+            None,
+            SHORT_TIMEOUT,
+            Some(cancel_rx),
+        )
+        .await;
         let mut st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         match out {
             Ok((stdout, _)) => {
@@ -1217,7 +1253,9 @@ mod tests {
         assert!(!is_hw_serial("-bad"));
         assert!(!is_hw_serial("bad/serial"));
 
-        assert!(classify_pair_output("Successfully paired to 192.168.1.20:37000 [guid=abc]").is_ok());
+        assert!(
+            classify_pair_output("Successfully paired to 192.168.1.20:37000 [guid=abc]").is_ok()
+        );
         assert_eq!(
             classify_pair_output("Failed: Wrong password or connection was dropped."),
             Err("wrongCode")

@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 #[derive(Clone)]
 pub struct BridgeState {
+    pub listeners: crate::listeners::Listeners,
     pub phones: Arc<super::phones::Registry>,
     pub adb: Arc<pb_bridge::adb::AdbTracker>,
     pub wifi_adb: Arc<pb_bridge::wifi_adb::WifiAdbManager>,
@@ -67,7 +68,8 @@ pub async fn get_info(State(bs): State<BridgeState>) -> Response {
         "unauthorized": snap.unauthorized,
         "wifiAdb": wifi_adb,
         "appMissing": snap.app_missing,
-        "usbProblem": Value::Null,
+        "listeners":bs.listeners.json(),
+        "usbProblem": bs.listeners.usb.problem().map(|problem|format!("USB TLS unavailable ({problem}). Check certificate permissions and restart.")),
         "webviewProblem": Value::Null,
         "bridgeRefused": bs.clipboard.as_ref().is_some_and(|c| c.refused()),
     });
@@ -75,7 +77,9 @@ pub async fn get_info(State(bs): State<BridgeState>) -> Response {
 }
 
 async fn read_json_object(req: Request) -> Option<Map<String, Value>> {
-    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024).await.ok()?;
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .ok()?;
     let val: Value = serde_json::from_slice(&bytes).ok()?;
     val.as_object().cloned()
 }
@@ -103,7 +107,10 @@ pub async fn post_adb_wifi_pair(State(bs): State<BridgeState>, req: Request) -> 
         .wifi_adb
         .pair(ci_str(&obj, "address"), ci_str(&obj, "code"))
         .await;
-    json_resp(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), &body)
+    json_resp(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+        &body,
+    )
 }
 
 /// `POST /api/adb/wifi/connect` (`WifiAdb.cs:60-61`).
@@ -113,7 +120,10 @@ pub async fn post_adb_wifi_connect(State(bs): State<BridgeState>, req: Request) 
     };
     let remember = ci_bool(&obj, "remember").unwrap_or(false);
     let (status, body) = bs.wifi_adb.connect(ci_str(&obj, "address"), remember).await;
-    json_resp(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), &body)
+    json_resp(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+        &body,
+    )
 }
 
 /// `POST /api/adb/wifi/phone` (`WifiAdb.cs:63-64`).

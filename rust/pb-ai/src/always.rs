@@ -201,7 +201,7 @@ pub fn for_settings(home_dir: Option<&Path>) -> Option<Value> {
     };
     let map = read_entries(&file)?;
     let mut list: Vec<Remembered> = map.into_values().collect();
-    list.sort_by(|a, b| b.allowed_at.cmp(&a.allowed_at));
+    list.sort_by_key(|item| std::cmp::Reverse(item.allowed_at));
     let entries: Vec<Value> = list
         .into_iter()
         .map(|e| {

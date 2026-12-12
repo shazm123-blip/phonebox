@@ -280,7 +280,13 @@ impl MacPasteboard {
         let count = send_int(self.pb, "clearContents").ok()? as i64;
         let text_ns = ns_string(text).ok()?;
         let uti_ns = ns_string(PLAIN_TEXT_UTI).ok()?;
-        let ok = send_bool2(self.pb, "setString:forType:", text_ns as usize, uti_ns as usize).ok()?;
+        let ok = send_bool2(
+            self.pb,
+            "setString:forType:",
+            text_ns as usize,
+            uti_ns as usize,
+        )
+        .ok()?;
         ok.then_some(count)
     }
 
@@ -290,11 +296,23 @@ impl MacPasteboard {
         let count = send_int(self.pb, "clearContents").ok()? as i64;
         let text_ns = ns_string(text).ok()?;
         let uti_ns = ns_string(PLAIN_TEXT_UTI).ok()?;
-        let ok = send_bool2(self.pb, "setString:forType:", text_ns as usize, uti_ns as usize).ok()?;
+        let ok = send_bool2(
+            self.pb,
+            "setString:forType:",
+            text_ns as usize,
+            uti_ns as usize,
+        )
+        .ok()?;
         if ok {
-            if let (Ok(empty), Ok(trans)) = (ns_string(""), ns_string("org.nspasteboard.TransientType"))
+            if let (Ok(empty), Ok(trans)) =
+                (ns_string(""), ns_string("org.nspasteboard.TransientType"))
             {
-                let _ = send_bool2(self.pb, "setString:forType:", empty as usize, trans as usize);
+                let _ = send_bool2(
+                    self.pb,
+                    "setString:forType:",
+                    empty as usize,
+                    trans as usize,
+                );
             }
             Some(count)
         } else {

@@ -178,14 +178,13 @@ pub mod port {
 
         pub fn add(&self, route: &str, ms: i64) {
             let mut map = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-            let key = if !map.contains_key(route)
-                && map.len() >= self.max_routes
-                && route != OTHER_ROUTE
-            {
-                OTHER_ROUTE
-            } else {
-                route
-            };
+            let key =
+                if !map.contains_key(route) && map.len() >= self.max_routes && route != OTHER_ROUTE
+                {
+                    OTHER_ROUTE
+                } else {
+                    route
+                };
             let s = map
                 .entry(key.to_string())
                 .or_insert_with(|| Series::new(self.keep));
@@ -626,7 +625,15 @@ mod tests {
     #[test]
     fn local_gate_checks_origin_host_and_bridge() {
         assert_eq!(
-            check_local_request(8765, Some("127.0.0.1:8765"), None, None, None, "GET", "/api/settings"),
+            check_local_request(
+                8765,
+                Some("127.0.0.1:8765"),
+                None,
+                None,
+                None,
+                "GET",
+                "/api/settings"
+            ),
             LocalGateDecision::Allow
         );
         assert_eq!(
@@ -642,7 +649,15 @@ mod tests {
             LocalGateDecision::Forbidden
         );
         assert_eq!(
-            check_local_request(8765, Some("127.0.0.1:8765"), None, None, None, "GET", "/api/bridge/clipboard"),
+            check_local_request(
+                8765,
+                Some("127.0.0.1:8765"),
+                None,
+                None,
+                None,
+                "GET",
+                "/api/bridge/clipboard"
+            ),
             LocalGateDecision::Forbidden
         );
         assert_eq!(
@@ -665,17 +680,48 @@ mod tests {
 
     #[test]
     fn browser_guard_allows_top_level_page_navigation_only() {
-        assert!(!is_foreign_browser_request(Some("cross-site"), Some("navigate"), "GET", "/"));
-        assert!(is_foreign_browser_request(Some("cross-site"), Some("navigate"), "GET", "/api/settings"));
-        assert!(is_foreign_browser_request(Some("cross-site"), Some("no-cors"), "GET", "/"));
-        assert!(is_foreign_browser_request(Some("same-site"), Some("cors"), "POST", "/api/notify"));
-        assert!(!is_foreign_browser_request(Some("same-origin"), Some("cors"), "POST", "/api/notify"));
+        assert!(!is_foreign_browser_request(
+            Some("cross-site"),
+            Some("navigate"),
+            "GET",
+            "/"
+        ));
+        assert!(is_foreign_browser_request(
+            Some("cross-site"),
+            Some("navigate"),
+            "GET",
+            "/api/settings"
+        ));
+        assert!(is_foreign_browser_request(
+            Some("cross-site"),
+            Some("no-cors"),
+            "GET",
+            "/"
+        ));
+        assert!(is_foreign_browser_request(
+            Some("same-site"),
+            Some("cors"),
+            "POST",
+            "/api/notify"
+        ));
+        assert!(!is_foreign_browser_request(
+            Some("same-origin"),
+            Some("cors"),
+            "POST",
+            "/api/notify"
+        ));
     }
 
     #[test]
     fn agent_api_rewrite_and_frame_headers() {
-        assert_eq!(rewrite_agent_api_path("/agent/api/state"), Some("/api/state".to_string()));
-        assert_eq!(rewrite_agent_api_path("/agent/api"), Some("/api".to_string()));
+        assert_eq!(
+            rewrite_agent_api_path("/agent/api/state"),
+            Some("/api/state".to_string())
+        );
+        assert_eq!(
+            rewrite_agent_api_path("/agent/api"),
+            Some("/api".to_string())
+        );
         assert_eq!(rewrite_agent_api_path("/api/state"), None);
         assert_eq!(x_frame_options("/panel/main.js"), "SAMEORIGIN");
         assert_eq!(x_frame_options("/panel"), "SAMEORIGIN");
@@ -701,7 +747,10 @@ mod tests {
 
     #[test]
     fn batch_3d_canonical_routes() {
-        assert_eq!(canonical_api_route("GET", "/api/obs").as_deref(), Some("GET /api/obs"));
+        assert_eq!(
+            canonical_api_route("GET", "/api/obs").as_deref(),
+            Some("GET /api/obs")
+        );
         assert_eq!(
             canonical_api_route("POST", "/api/obs/record").as_deref(),
             Some("POST /api/obs/{action}")
@@ -762,67 +811,220 @@ mod tests {
 
     #[test]
     fn batch_3e_canonical_routes() {
-        assert_eq!(canonical_api_route("GET", "/api/klipper").as_deref(), Some("GET /api/klipper"));
-        assert_eq!(canonical_api_route("POST", "/api/klipper/test").as_deref(), Some("POST /api/klipper/test"));
-        assert_eq!(canonical_api_route("GET", "/api/bambu").as_deref(), Some("GET /api/bambu"));
-        assert_eq!(canonical_api_route("GET", "/api/bambu/camera").as_deref(), Some("GET /api/bambu/camera"));
-        assert_eq!(canonical_api_route("POST", "/api/bambu/test").as_deref(), Some("POST /api/bambu/test"));
-        assert_eq!(canonical_api_route("GET", "/api/octoprint").as_deref(), Some("GET /api/octoprint"));
-        assert_eq!(canonical_api_route("POST", "/api/octoprint/test").as_deref(), Some("POST /api/octoprint/test"));
-        assert_eq!(canonical_api_route("GET", "/api/controls/state").as_deref(), Some("GET /api/controls/state"));
-        assert_eq!(canonical_api_route("GET", "/api/controls/levels").as_deref(), Some("GET /api/controls/levels"));
-        assert_eq!(canonical_api_route("GET", "/api/controls/listen").as_deref(), Some("GET /api/controls/listen"));
-        assert_eq!(canonical_api_route("POST", "/api/controls/command/radio").as_deref(), Some("POST /api/controls/command/{kind}"));
-        assert_eq!(canonical_api_route("GET", "/api/controls/task-output/t1").as_deref(), Some("GET /api/controls/task-output/{id}"));
-        assert_eq!(canonical_api_route("POST", "/api/controls/spotify/action/play").as_deref(), Some("POST /api/controls/spotify/action/{action}"));
-        assert_eq!(canonical_api_route("GET", "/api/controls/spotify/callback").as_deref(), Some("GET /api/controls/spotify/callback"));
-        assert_eq!(canonical_api_route("POST", "/api/controls/plex/action/playlist").as_deref(), Some("POST /api/controls/plex/action/{action}"));
-        assert_eq!(canonical_api_route("GET", "/api/console").as_deref(), Some("GET /api/console"));
-        assert_eq!(canonical_api_route("POST", "/api/console/ps/k0").as_deref(), Some("POST /api/console/{profile}/{slot}"));
-        assert_eq!(canonical_api_route("GET", "/api/camera").as_deref(), Some("GET /api/camera"));
-        assert_eq!(canonical_api_route("POST", "/api/camera/tab").as_deref(), Some("POST /api/camera/tab"));
-        assert_eq!(canonical_api_route("GET", "/api/camera/tabs").as_deref(), Some("GET /api/camera/tabs"));
-        assert_eq!(canonical_api_route("POST", "/api/dictate").as_deref(), Some("POST /api/dictate"));
-        assert_eq!(canonical_api_route("POST", "/api/update/check").as_deref(), Some("POST /api/update/check"));
-        assert_eq!(canonical_api_route("GET", "/api/update/changelog").as_deref(), Some("GET /api/update/changelog"));
-        assert_eq!(canonical_api_route("POST", "/api/update/apply").as_deref(), Some("POST /api/update/apply"));
-        assert_eq!(canonical_api_route("POST", "/api/phone/install").as_deref(), Some("POST /api/phone/install"));
-        assert_eq!(canonical_api_route("GET", "/api/app/apk").as_deref(), Some("GET /api/app/apk"));
+        assert_eq!(
+            canonical_api_route("GET", "/api/klipper").as_deref(),
+            Some("GET /api/klipper")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/klipper/test").as_deref(),
+            Some("POST /api/klipper/test")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/bambu").as_deref(),
+            Some("GET /api/bambu")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/bambu/camera").as_deref(),
+            Some("GET /api/bambu/camera")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/bambu/test").as_deref(),
+            Some("POST /api/bambu/test")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/octoprint").as_deref(),
+            Some("GET /api/octoprint")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/octoprint/test").as_deref(),
+            Some("POST /api/octoprint/test")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/controls/state").as_deref(),
+            Some("GET /api/controls/state")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/controls/levels").as_deref(),
+            Some("GET /api/controls/levels")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/controls/listen").as_deref(),
+            Some("GET /api/controls/listen")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/controls/command/radio").as_deref(),
+            Some("POST /api/controls/command/{kind}")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/controls/task-output/t1").as_deref(),
+            Some("GET /api/controls/task-output/{id}")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/controls/spotify/action/play").as_deref(),
+            Some("POST /api/controls/spotify/action/{action}")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/controls/spotify/callback").as_deref(),
+            Some("GET /api/controls/spotify/callback")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/controls/plex/action/playlist").as_deref(),
+            Some("POST /api/controls/plex/action/{action}")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/console").as_deref(),
+            Some("GET /api/console")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/console/ps/k0").as_deref(),
+            Some("POST /api/console/{profile}/{slot}")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/camera").as_deref(),
+            Some("GET /api/camera")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/camera/tab").as_deref(),
+            Some("POST /api/camera/tab")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/camera/tabs").as_deref(),
+            Some("GET /api/camera/tabs")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/dictate").as_deref(),
+            Some("POST /api/dictate")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/update/check").as_deref(),
+            Some("POST /api/update/check")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/update/changelog").as_deref(),
+            Some("GET /api/update/changelog")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/update/apply").as_deref(),
+            Some("POST /api/update/apply")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/phone/install").as_deref(),
+            Some("POST /api/phone/install")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/app/apk").as_deref(),
+            Some("GET /api/app/apk")
+        );
     }
 
     #[test]
     fn edge_routes_canonical_patterns() {
-        assert_eq!(canonical_api_route("POST", "/api/hooks/claude/stop").as_deref(), Some("POST /api/hooks/claude/stop"));
-        assert_eq!(canonical_api_route("POST", "/api/hooks/claude/activity").as_deref(), Some("POST /api/hooks/claude/activity"));
-        assert_eq!(canonical_api_route("POST", "/api/hooks/workbuddy/elicitation").as_deref(), Some("POST /api/hooks/workbuddy/elicitation"));
-        assert_eq!(canonical_api_route("POST", "/api/hooks/copilot/permission").as_deref(), Some("POST /api/hooks/copilot/permission"));
-        assert_eq!(canonical_api_route("GET", "/api/hooks/copilot/permission/history").as_deref(), Some("GET /api/hooks/copilot/permission/history"));
-        assert_eq!(canonical_api_route("GET", "/api/hooks/copilot/permission/abc-123").as_deref(), Some("GET /api/hooks/copilot/permission/{id}"));
-        assert_eq!(canonical_api_route("DELETE", "/api/hooks/copilot/permission/abc-123").as_deref(), Some("DELETE /api/hooks/copilot/permission/{id}"));
-        assert_eq!(canonical_api_route("GET", "/api/pet/hook").as_deref(), Some("GET /api/pet/hook"));
-        assert_eq!(canonical_api_route("POST", "/api/pet/hook").as_deref(), Some("POST /api/pet/hook"));
-        assert_eq!(canonical_api_route("DELETE", "/api/pet/hook").as_deref(), Some("DELETE /api/pet/hook"));
-        assert_eq!(canonical_api_route("GET", "/api/pets").as_deref(), Some("GET /api/pets"));
-        assert_eq!(canonical_api_route("GET", "/api/pets/cat").as_deref(), Some("GET /api/pets/{name}"));
-        assert_eq!(canonical_api_route("GET", "/api/pets/cat/idle_0.png").as_deref(), Some("GET /api/pets/{name}/{file}"));
-        assert_eq!(canonical_api_route("POST", "/api/adb/wifi/pair").as_deref(), Some("POST /api/adb/wifi/pair"));
-        assert_eq!(canonical_api_route("POST", "/api/adb/wifi/connect").as_deref(), Some("POST /api/adb/wifi/connect"));
-        assert_eq!(canonical_api_route("POST", "/api/adb/wifi/phone").as_deref(), Some("POST /api/adb/wifi/phone"));
-        assert_eq!(canonical_api_route("POST", "/api/adb/wifi/forget").as_deref(), Some("POST /api/adb/wifi/forget"));
-        assert_eq!(canonical_api_route("POST", "/api/adb/wifi/disconnect").as_deref(), Some("POST /api/adb/wifi/disconnect"));
-        assert_eq!(canonical_api_route("POST", "/api/phone/open").as_deref(), Some("POST /api/phone/open"));
-        assert_eq!(canonical_api_route("GET", "/api/phone-mic").as_deref(), Some("GET /api/phone-mic"));
-        assert_eq!(canonical_api_route("POST", "/api/phone-mic/mute").as_deref(), Some("POST /api/phone-mic/mute"));
-        assert_eq!(canonical_api_route("POST", "/api/phone-mic/setup").as_deref(), Some("POST /api/phone-mic/setup"));
+        assert_eq!(
+            canonical_api_route("POST", "/api/hooks/claude/stop").as_deref(),
+            Some("POST /api/hooks/claude/stop")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/hooks/claude/activity").as_deref(),
+            Some("POST /api/hooks/claude/activity")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/hooks/workbuddy/elicitation").as_deref(),
+            Some("POST /api/hooks/workbuddy/elicitation")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/hooks/copilot/permission").as_deref(),
+            Some("POST /api/hooks/copilot/permission")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/hooks/copilot/permission/history").as_deref(),
+            Some("GET /api/hooks/copilot/permission/history")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/hooks/copilot/permission/abc-123").as_deref(),
+            Some("GET /api/hooks/copilot/permission/{id}")
+        );
+        assert_eq!(
+            canonical_api_route("DELETE", "/api/hooks/copilot/permission/abc-123").as_deref(),
+            Some("DELETE /api/hooks/copilot/permission/{id}")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/pet/hook").as_deref(),
+            Some("GET /api/pet/hook")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/pet/hook").as_deref(),
+            Some("POST /api/pet/hook")
+        );
+        assert_eq!(
+            canonical_api_route("DELETE", "/api/pet/hook").as_deref(),
+            Some("DELETE /api/pet/hook")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/pets").as_deref(),
+            Some("GET /api/pets")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/pets/cat").as_deref(),
+            Some("GET /api/pets/{name}")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/pets/cat/idle_0.png").as_deref(),
+            Some("GET /api/pets/{name}/{file}")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/adb/wifi/pair").as_deref(),
+            Some("POST /api/adb/wifi/pair")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/adb/wifi/connect").as_deref(),
+            Some("POST /api/adb/wifi/connect")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/adb/wifi/phone").as_deref(),
+            Some("POST /api/adb/wifi/phone")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/adb/wifi/forget").as_deref(),
+            Some("POST /api/adb/wifi/forget")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/adb/wifi/disconnect").as_deref(),
+            Some("POST /api/adb/wifi/disconnect")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/phone/open").as_deref(),
+            Some("POST /api/phone/open")
+        );
+        assert_eq!(
+            canonical_api_route("GET", "/api/phone-mic").as_deref(),
+            Some("GET /api/phone-mic")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/phone-mic/mute").as_deref(),
+            Some("POST /api/phone-mic/mute")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/phone-mic/setup").as_deref(),
+            Some("POST /api/phone-mic/setup")
+        );
         // Regression: malformed / short paths must NEVER panic and must return None
         assert_eq!(canonical_api_route("POST", "/api/phones/disconnect"), None);
         assert_eq!(canonical_api_route("POST", "/api/phones/allow"), None);
-        assert_eq!(canonical_api_route("POST", "/api/phones/p1/disconnect").as_deref(), Some("POST /api/phones/{id}/disconnect"));
-        assert_eq!(canonical_api_route("POST", "/api/phones/p1/allow").as_deref(), Some("POST /api/phones/{id}/allow"));
+        assert_eq!(
+            canonical_api_route("POST", "/api/phones/p1/disconnect").as_deref(),
+            Some("POST /api/phones/{id}/disconnect")
+        );
+        assert_eq!(
+            canonical_api_route("POST", "/api/phones/p1/allow").as_deref(),
+            Some("POST /api/phones/{id}/allow")
+        );
         assert_eq!(canonical_api_route("GET", "/api/settings/wallpaper"), None);
         assert_eq!(canonical_api_route("POST", "/api/widget/note"), None);
         assert_eq!(canonical_api_route("POST", "/api/widget/a/b/c/note"), None);
         assert_eq!(canonical_api_route("POST", "/api/clipboard/abc"), None);
-        assert_eq!(canonical_api_route("POST", "/api/clipboard/42").as_deref(), Some("POST /api/clipboard/{id:int}"));
+        assert_eq!(
+            canonical_api_route("POST", "/api/clipboard/42").as_deref(),
+            Some("POST /api/clipboard/{id:int}")
+        );
     }
 }

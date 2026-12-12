@@ -92,10 +92,7 @@ fn now_epoch_ms() -> i64 {
 
 pub fn read_charge_config(cfg: &serde_json::Map<String, Value>) -> ChargeConfig {
     let obj = cfg.get("charge").and_then(Value::as_object);
-    let enabled = obj
-        .and_then(|o| o.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(true);
+    let enabled = obj.and_then(|o| o.get("enabled")).and_then(Value::as_bool) == Some(true);
     let min = obj
         .and_then(|o| o.get("min"))
         .and_then(Value::as_i64)
@@ -137,10 +134,18 @@ pub fn decide(
     last_at: i64,
 ) -> Option<&'static str> {
     let Some(rep) = r else {
-        return if last == Some("off") { Some("on") } else { None };
+        return if last == Some("off") {
+            Some("on")
+        } else {
+            None
+        };
     };
     if now - rep.at < 0 || now - rep.at > SILENT_MS {
-        return if last == Some("off") { Some("on") } else { None };
+        return if last == Some("off") {
+            Some("on")
+        } else {
+            None
+        };
     }
     let retry = now - last_at > RETRY_MS;
     if rep.level >= c.max && rep.plugged && (last != Some("off") || retry) {
@@ -340,8 +345,8 @@ impl ChargeGuard {
         // 1) Restore previously switched-off HA supply if config changed, disabled, or token removed
         if let Some(ref own) = owner {
             let same = target.as_ref().is_some_and(|t| own.same_supply(t));
-            let token_removed = own.token.is_some()
-                && target.as_ref().is_none_or(|t| t.token.is_none());
+            let token_removed =
+                own.token.is_some() && target.as_ref().is_none_or(|t| t.token.is_none());
             if !c.enabled || c.method == "shortcuts" || !same || token_removed {
                 let rec = own.recovery_target(target.as_ref());
                 let err = self.switch_ha_core("on", &rec).await;
@@ -444,7 +449,13 @@ mod tests {
         );
         // Retry after > 10 minutes if still plugged
         assert_eq!(
-            decide(&c, Some(&full_plugged), now, Some("off"), now - RETRY_MS - 1),
+            decide(
+                &c,
+                Some(&full_plugged),
+                now,
+                Some("off"),
+                now - RETRY_MS - 1
+            ),
             Some("off")
         );
 
@@ -470,8 +481,14 @@ mod tests {
             source: None,
             usb: None,
         };
-        assert_eq!(decide(&c, Some(&stale), now, Some("off"), now - 10_000), Some("on"));
-        assert_eq!(decide(&c, Some(&stale), now, Some("on"), now - 10_000), None);
+        assert_eq!(
+            decide(&c, Some(&stale), now, Some("off"), now - 10_000),
+            Some("on")
+        );
+        assert_eq!(
+            decide(&c, Some(&stale), now, Some("on"), now - 10_000),
+            None
+        );
         assert_eq!(decide(&c, None, now, Some("off"), now - 10_000), Some("on"));
     }
 }

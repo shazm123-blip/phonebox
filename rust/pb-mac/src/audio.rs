@@ -284,7 +284,10 @@ pub fn scale_channels(current: &[f32], target: f32) -> Vec<f32> {
         return vec![target; current.len()];
     }
     let factor = target / avg;
-    let mut levels: Vec<f32> = current.iter().map(|&c| (c * factor).clamp(0.0, 1.0)).collect();
+    let mut levels: Vec<f32> = current
+        .iter()
+        .map(|&c| (c * factor).clamp(0.0, 1.0))
+        .collect();
     for _ in 0..levels.len() {
         let missing = target * levels.len() as f32 - levels.iter().copied().sum::<f32>();
         let open = levels.iter().filter(|&&l| l < 1.0).count();
@@ -381,6 +384,7 @@ pub fn failed_read_max_age_ms(failures: i32) -> i64 {
 
 struct AudioCache {
     last_output: Option<u32>,
+    checked_at: Option<i64>,
     failures: i32,
     cached: Option<AudioSnapshot>,
     at: i64,
@@ -394,6 +398,7 @@ impl Default for AudioCache {
     fn default() -> Self {
         Self {
             last_output: None,
+            checked_at: None,
             failures: 0,
             cached: None,
             at: 0,
@@ -440,45 +445,48 @@ impl AudioControl {
 
     /// Returns the last cached reading without blocking, triggering a background refresh when stale.
     pub fn snapshot(self: &Arc<Self>) -> Option<AudioSnapshot> {
-        let output = selected_output_id();
         let now = monotonic_ms();
-        let (cached, start_args) = {
+        let (cached, ticket, generation) = {
             let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if output != st.last_output {
-                st.last_output = output;
-                st.failures = 0;
-                st.at = 0;
-                st.generation += 1;
-            }
-            let cached = st.cached;
-            let generation = st.generation;
-            let max_age = match cached {
-                Some(c) if c.can_control => MAX_AGE_MS,
-                Some(_) => SLOW_READ_MAX_AGE_MS,
-                None => failed_read_max_age_ms(st.failures),
-            };
-            let start = if (st.at == 0 || now - st.at >= max_age) && st.refreshing_gen != generation
+            if st.refreshing_gen == st.generation
+                || st.checked_at.is_some_and(|at| now - at < MAX_AGE_MS)
             {
-                st.refreshing_gen = generation;
-                st.seq += 1;
-                Some((st.seq, generation))
-            } else {
-                None
-            };
-            (cached, start)
+                return st.cached;
+            }
+            st.checked_at = Some(now);
+            st.refreshing_gen = st.generation;
+            st.seq += 1;
+            (st.cached, st.seq, st.generation)
         };
-
-        if let Some((ticket, generation)) = start_args {
-            let this = Arc::clone(self);
-            std::thread::spawn(move || {
-                let s = read_master_native();
-                this.store(ticket, generation, s);
+        // Even the first default-device lookup can block CoreAudio for tens of ms.
+        let this = Arc::clone(self);
+        std::thread::spawn(move || {
+            let output = selected_output_id();
+            {
                 let mut st = this.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if st.refreshing_gen == generation {
-                    st.refreshing_gen = -1;
+                if st.generation != generation {
+                    return;
                 }
-            });
-        }
+                let ttl = match st.cached {
+                    Some(c) if c.can_control => 0,
+                    Some(_) => SLOW_READ_MAX_AGE_MS,
+                    None => failed_read_max_age_ms(st.failures),
+                };
+                if output == st.last_output && st.at != 0 && now - st.at < ttl {
+                    st.refreshing_gen = -1;
+                    return;
+                }
+                if output != st.last_output {
+                    st.last_output = output;
+                    st.failures = 0;
+                }
+            }
+            this.store(ticket, generation, read_master_native());
+            let mut st = this.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if st.refreshing_gen == generation {
+                st.refreshing_gen = -1;
+            }
+        });
         cached
     }
 
@@ -530,6 +538,7 @@ impl AudioControl {
     fn invalidate(&self) {
         let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         st.generation += 1;
+        st.checked_at = None;
         st.at = 0;
     }
 

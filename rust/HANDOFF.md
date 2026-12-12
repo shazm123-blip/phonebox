@@ -1,4 +1,19 @@
-# PhoneBox macOS Rust Port — Final Delivery Summary (Wave 6 Complete)
+# PhoneBox macOS Rust Agent
+
+## Current verification
+
+Use the [P1 verification guide](../docs/p1-20261212/README.md) and
+[measured comparison](../docs/p1-20261212/report.html) for the current test scope.
+The [P0 release guide](../docs/p0-20261212/README.md) describes the separate Rust download channel.
+Both local builds use version 0.11.0. Identify them by their binary SHA-256 values in
+[raw.json](../docs/p1-20261212/raw.json).
+
+The macOS build job checks all 12 Cargo manifests and runs the packaged Agent against
+[required synthetic cases](contracts/macos.json). The first usable CPU sample must arrive
+within 1.2 seconds at P95 over 30 subscriptions. Historical recordings in ignored directories
+are optional local comparisons. They are outside the scope of this gate.
+
+## Historical delivery summary (Wave 6)
 
 ## Scope of the recorded results
 

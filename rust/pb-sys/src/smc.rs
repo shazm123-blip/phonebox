@@ -127,7 +127,9 @@ impl AppleSmc {
 
     fn find_keys(&mut self) -> bool {
         let count = match self.read_raw(four_cc("#KEY"), None) {
-            Some(data) if data.len() == 4 => u32::from_be_bytes([data[0], data[1], data[2], data[3]]),
+            Some(data) if data.len() == 4 => {
+                u32::from_be_bytes([data[0], data[1], data[2], data[3]])
+            }
             _ => 0,
         };
         let limit = count.min(MAX_KEYS);
@@ -161,7 +163,9 @@ impl AppleSmc {
         if data.len() != 4 {
             return None;
         }
-        Some(f64::from(f32::from_le_bytes([data[0], data[1], data[2], data[3]])))
+        Some(f64::from(f32::from_le_bytes([
+            data[0], data[1], data[2], data[3],
+        ])))
     }
 
     fn read_raw(&self, key: u32, expected_type: Option<u32>) -> Option<Vec<u8>> {
