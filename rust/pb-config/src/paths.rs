@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP_NAME: &str = "PhoneBox";
-pub const VERSION: &str = "0.11.0";
+pub const VERSION: &str = env!("PHONEBOX_RELEASE_VERSION");
+pub const UPDATE_REPO: &str = "shazm123-blip/phonebox";
 /// 100-nanosecond ticks between 0001-01-01T00:00:00Z and 1970-01-01T00:00:00Z.
 const DOTNET_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
 

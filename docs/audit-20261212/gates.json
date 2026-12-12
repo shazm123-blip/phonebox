@@ -1,0 +1,292 @@
+{
+  "rust": {
+    "app": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 0,
+      "passed": 4,
+      "clippy_diagnostics": []
+    },
+    "pb-ai": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 101,
+      "passed": 26,
+      "clippy_diagnostics": [
+        {
+          "message": "consider using `sort_by_key`",
+          "location": "src/always.rs:204:5"
+        },
+        {
+          "message": "this `if` statement can be collapsed",
+          "location": "src/antigravity.rs:952:5"
+        },
+        {
+          "message": "this `if` statement can be collapsed",
+          "location": "src/antigravity_sessions.rs:898:5"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/github.rs:106:37"
+        },
+        {
+          "message": "this function has too many arguments (8/7)",
+          "location": "src/hooks.rs:1012:1"
+        },
+        {
+          "message": "this OR pattern can be rewritten using a range",
+          "location": "src/vibe_quota.rs:289:47"
+        },
+        {
+          "message": "this OR pattern can be rewritten using a range",
+          "location": "src/vibe_quota.rs:312:42"
+        }
+      ]
+    },
+    "pb-assets": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 0,
+      "passed": 2,
+      "clippy_diagnostics": []
+    },
+    "pb-bridge": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 101,
+      "passed": 5,
+      "clippy_diagnostics": [
+        {
+          "message": "this `if` statement can be collapsed",
+          "location": "src/wifi_adb.rs:561:9"
+        }
+      ]
+    },
+    "pb-config": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 101,
+      "passed": 14,
+      "clippy_diagnostics": [
+        {
+          "message": "the use of negated comparison operators on partially ordered types produces code that is hard to read and refactor, please consider using the `partial_cmp` method instead, to make it clear that the two values could be incomparable",
+          "location": "src/media_assets.rs:656:12"
+        },
+        {
+          "message": "this `if` statement can be collapsed",
+          "location": "src/lib.rs:1312:13"
+        }
+      ]
+    },
+    "pb-gate": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 0,
+      "passed": 7,
+      "clippy_diagnostics": []
+    },
+    "pb-mac": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 0,
+      "passed": 34,
+      "clippy_diagnostics": []
+    },
+    "pb-pair": {
+      "tests_exit": 0,
+      "fmt_exit": 0,
+      "clippy_exit": 0,
+      "passed": 2,
+      "clippy_diagnostics": []
+    },
+    "pb-push": {
+      "tests_exit": 0,
+      "fmt_exit": 0,
+      "clippy_exit": 0,
+      "passed": 4,
+      "clippy_diagnostics": []
+    },
+    "pb-sys": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 0,
+      "passed": 6,
+      "clippy_diagnostics": []
+    },
+    "pb-tls": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 0,
+      "passed": 5,
+      "clippy_diagnostics": []
+    },
+    "pb-widgets": {
+      "tests_exit": 0,
+      "fmt_exit": 1,
+      "clippy_exit": 101,
+      "passed": 36,
+      "clippy_diagnostics": [
+        {
+          "message": "this `if` statement can be collapsed",
+          "location": "src/bambu.rs:325:9"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/bambu.rs:381:6"
+        },
+        {
+          "message": "this `if` statement can be collapsed",
+          "location": "src/bambu.rs:878:9"
+        },
+        {
+          "message": "this function has too many arguments (8/7)",
+          "location": "src/bambu.rs:1648:1"
+        },
+        {
+          "message": "this function has too many arguments (9/7)",
+          "location": "src/bambu.rs:1742:1"
+        },
+        {
+          "message": "this function has too many arguments (9/7)",
+          "location": "src/bambu.rs:1837:1"
+        },
+        {
+          "message": "unnecessary use of `clone` to create a slice from a reference",
+          "location": "src/computer_time.rs:129:66"
+        },
+        {
+          "message": "useless conversion to the same type: `serde_json::Value`",
+          "location": "src/computer_time.rs:152:37"
+        },
+        {
+          "message": "this block may be rewritten with the `?` operator",
+          "location": "src/computer_time.rs:545:16"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/deck.rs:165:12"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/deck.rs:454:19"
+        },
+        {
+          "message": "you seem to want to iterate on a map's values",
+          "location": "src/deck.rs:521:23"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/discord.rs:445:6"
+        },
+        {
+          "message": "this function has too many arguments (8/7)",
+          "location": "src/discord.rs:1193:5"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/discord.rs:1472:22"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/jellyfin.rs:578:6"
+        },
+        {
+          "message": "the `Err`-variant returned from this function is very large",
+          "location": "src/jellyfin.rs:698:30"
+        },
+        {
+          "message": "this `if` statement can be collapsed",
+          "location": "src/llamaswap.rs:254:24"
+        },
+        {
+          "message": "the borrowed expression implements the required traits",
+          "location": "src/mail.rs:765:45"
+        },
+        {
+          "message": "the borrowed expression implements the required traits",
+          "location": "src/mail.rs:777:43"
+        },
+        {
+          "message": "this `if` can be collapsed into the outer `match`",
+          "location": "src/mqtt.rs:443:21"
+        },
+        {
+          "message": "this `if` has identical blocks",
+          "location": "src/mqtt.rs:1051:52"
+        },
+        {
+          "message": "this `if` statement can be collapsed",
+          "location": "src/mqtt.rs:1283:13"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/mqtt.rs:1899:31"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/obs.rs:930:22"
+        },
+        {
+          "message": "this `if` statement can be collapsed",
+          "location": "src/pets.rs:173:13"
+        },
+        {
+          "message": "consider using `sort_by_key`",
+          "location": "src/photos.rs:1135:5"
+        },
+        {
+          "message": "consider using `sort_by_key`",
+          "location": "src/slack.rs:1128:17"
+        },
+        {
+          "message": "consider using `sort_by_key`",
+          "location": "src/slack.rs:1253:9"
+        },
+        {
+          "message": "this `if` has identical blocks",
+          "location": "src/spotify.rs:589:60"
+        },
+        {
+          "message": "consider using `sort_by_key`",
+          "location": "src/steam.rs:1612:9"
+        },
+        {
+          "message": "this returns a `Result<_, ()>`",
+          "location": "src/stocks.rs:408:1"
+        },
+        {
+          "message": "very complex type used. Consider factoring parts into `type` definitions",
+          "location": "src/trello.rs:658:26"
+        },
+        {
+          "message": "consider using `sort_by_key`",
+          "location": "src/update.rs:390:5"
+        },
+        {
+          "message": "this returns a `Result<_, ()>`",
+          "location": "src/update.rs:613:5"
+        },
+        {
+          "message": "this returns a `Result<_, ()>`",
+          "location": "src/websites.rs:71:1"
+        }
+      ]
+    }
+  },
+  "android_lint": {
+    "OldTargetApi": 1,
+    "RequiresFeature": 1,
+    "UnusedAttribute": 2,
+    "AppBundleLocaleChanges": 1,
+    "GradleDependency": 3,
+    "DiscouragedApi": 1,
+    "Typos": 1,
+    "UnusedTranslation": 1,
+    "HardwareIds": 1,
+    "CustomX509TrustManager": 1,
+    "InsecureBaseConfiguration": 1,
+    "DataExtractionRules": 1,
+    "StaticFieldLeak": 2,
+    "MonochromeLauncherIcon": 1
+  }
+}

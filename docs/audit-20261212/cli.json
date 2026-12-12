@@ -1,0 +1,36 @@
+{
+  "net": {
+    "read": [
+      0,
+      true
+    ],
+    "port_file": true,
+    "usb_file": true,
+    "save": [
+      0,
+      true
+    ],
+    "saved": 17891,
+    "invalid": [
+      1,
+      false
+    ]
+  },
+  "rust": {
+    "read": [
+      0,
+      false
+    ],
+    "port_file": false,
+    "usb_file": false,
+    "save": [
+      0,
+      false
+    ],
+    "saved": 17890,
+    "invalid": [
+      0,
+      false
+    ]
+  }
+}

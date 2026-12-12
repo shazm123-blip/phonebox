@@ -324,7 +324,7 @@ pub fn default_config_object() -> Map<String, Value> {
         },
         "updates": {
             "auto": true,
-            "repo": "ersinkoc/phonebox"
+            "repo": ""
         },
         "claude": {
             "phoneApprovals": true,
@@ -540,7 +540,10 @@ pub fn default_config_object() -> Map<String, Value> {
     }"##;
     let val: Value = serde_json::from_str(DEFAULT_CONFIG_JSON).expect("valid default config");
     match val {
-        Value::Object(m) => m,
+        Value::Object(mut m) => {
+            m.get_mut("updates").expect("default update settings")["repo"] = json!(paths::UPDATE_REPO);
+            m
+        }
         _ => unreachable!(),
     }
 }
@@ -966,6 +969,13 @@ pub fn load_normalized_config(path: &Path) -> (Map<String, Value>, i64) {
         if let Ok(Value::Object(user_obj)) = serde_json::from_str::<Value>(&cleaned) {
             merge_object(&mut cfg, &user_obj);
         }
+    }
+    // Older Rust builds persisted the upstream .NET default. Resolve it in memory
+    // without rewriting the user's file or changing a custom release repository.
+    if let Some(repo) = cfg.get_mut("updates").and_then(|u| u.get_mut("repo"))
+        && repo.as_str().is_some_and(|r| r.trim().eq_ignore_ascii_case("ersinkoc/phonebox"))
+    {
+        *repo = json!(paths::UPDATE_REPO);
     }
     normalize_credentials(&mut cfg);
     ensure_lan_tokens(&mut cfg);
@@ -1634,12 +1644,13 @@ mod tests {
         assert_eq!(parsed["pages"][0]["widgets"][2]["id"], "stat");
         assert_eq!(parsed["pages"][0]["widgets"][3]["id"], "stat-2");
 
-        // Exact byte-for-byte comparison with recorded .NET 10 GET /api/settings body when present.
+        // The Rust distribution has a different default release repository.
         let recorded_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../app-cases/http/api-settings-get.body");
         if tmp_dir.is_none() && recorded_path.exists() {
             let recorded = fs::read_to_string(recorded_path).expect("read recorded settings body");
-            assert_eq!(json_str, recorded);
+            assert_eq!(parsed["updates"]["repo"], paths::UPDATE_REPO);
+            assert_eq!(json_str, recorded.replace(r#""ersinkoc/phonebox""#, &format!(r#""{}""#, paths::UPDATE_REPO)));
         }
         if let Some(d) = tmp_dir {
             let _ = fs::remove_dir_all(d);

@@ -8,6 +8,7 @@
 # Running it again updates PhoneBox or repairs the installation; settings are kept.
 #
 # Options:
+#   --rust              use the native Rust agent on Apple silicon (separate release channel)
 #   --yes               answer every question with its default (unattended)
 #   --no-phone          do not install the app on a phone over USB (for a Wi-Fi-only phone)
 #   --serial <id>       the phone to use when several are connected (see "adb devices")
@@ -21,6 +22,7 @@
 set -euo pipefail
 
 repo="ersinkoc/phonebox"
+agent_prefix="PhoneBoxAgent"
 package="net.oxog.phonebox.deskpanel"
 default_port=8765
 # browsers open no page on these (the Fetch Standard's bad ports), so the settings page could not be reached there
@@ -136,9 +138,9 @@ sha256_of() {
 check_sum() { # check_sum file sums-file
   local name expected actual
   name="$(basename "$1")"
-  expected="$(awk -v n="$name" '{ f = $2; sub(/^\*/, "", f); if (f == n) { print tolower($1); exit } }' "$2")"
+  expected="$(awk -v n="$name" '{ f = $2; sub(/^\*/, "", f); if (f == n) { count++; hash = tolower($1) } } END { if (count == 1) print hash }' "$2")"
   if [ -z "$expected" ]; then
-    printf '%s\n' "$name is not listed in the release checksums." >&2
+    printf '%s\n' "$name must be listed exactly once in the release checksums." >&2
     return 1
   fi
   actual="$(sha256_of "$1" | tr 'A-F' 'a-f')"
@@ -526,6 +528,7 @@ install_phone_app() { # install_phone_app apk serial -> 0 when installed
 main() {
   while [ $# -gt 0 ]; do
     case "$1" in
+      --rust) repo="shazm123-blip/phonebox"; agent_prefix="PhoneBoxAgentRust" ;;
       --yes|-y) yes=1 ;;
       --no-phone) phone=0 ;;
       --serial) [[ $# -ge 2 && -n $2 && $2 != -* ]] || die "--serial needs a value"; serial="$2"; shift ;;
@@ -541,7 +544,7 @@ main() {
           || die "--port $port is a port browsers refuse to open, so the settings page could not be reached there; choose another one"
         shift ;;
       --dry-run) dry=1 ;;
-      -h|--help) sed -n '2,20p' "$0" 2>/dev/null || echo "See https://github.com/$repo#quick-start"; exit 0 ;;
+      -h|--help) sed -n '2,21p' "$0" 2>/dev/null || echo "See https://github.com/$repo#quick-start"; exit 0 ;;
       *) die "unknown option: $1 (see --help)" ;;
     esac
     shift
@@ -573,6 +576,9 @@ main() {
   have curl || have wget || die "curl or wget is needed to download PhoneBox."
   have sha256sum || have shasum || die "sha256sum (coreutils) or shasum is needed to check the download."
   rid="$os-$arch"
+  if [ "$agent_prefix" = PhoneBoxAgentRust ] && [ "$rid" != osx-arm64 ]; then
+    die "--rust requires an Apple silicon Mac."
+  fi
   detect_pm
   ok "$( [ "$os" = osx ] && echo "macOS $(sw_vers -productVersion 2>/dev/null)" || echo "Linux $(uname -r)"), $arch${pm:+, package manager: $pm}"
 
@@ -589,10 +595,10 @@ main() {
   trap 'rm -rf "$tmp"' EXIT
 
   step "Downloading PhoneBox $ver"
-  local zip_name="PhoneBoxAgent-$ver-$rid.zip" sums
+  local zip_name="$agent_prefix-$ver-$rid.zip" sums
   sums="$tmp/SHA256SUMS-$ver.txt"
   download "$base/SHA256SUMS-$ver.txt" "$sums" || die "release $ver was not found ($base)."
-  info "$zip_name (about 45 MB) ..."
+  info "$zip_name ..."
   download "$base/$zip_name" "$tmp/$zip_name" || die "the download failed: $base/$zip_name"
   check_sum "$tmp/$zip_name" "$sums" || die "the agent download could not be verified. Nothing was installed."
   check_provenance "$tmp/$zip_name"

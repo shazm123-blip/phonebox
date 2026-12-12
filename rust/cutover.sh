@@ -11,7 +11,8 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 rust_app="$root/rust/dist/PhoneBox.app"
-rust_dmg="$root/rust/dist/PhoneBox-0.11.0-arm64.dmg"
+version="$("$root/rust/release-version.sh")"
+rust_dmg="$root/rust/dist/PhoneBoxRust-$version-osx-arm64.dmg"
 rust_bin="$root/rust/dist/publish/PhoneBoxAgent"
 target_app="/Applications/PhoneBox.app"
 backup_app="/Applications/PhoneBox.app.dotnet-backup"

@@ -1,0 +1,402 @@
+{
+ "before": [
+  {
+   "info_ms": 13.66,
+   "wait_s": 0,
+   "first_state_ms": 42.76,
+   "cpu_ms": 2001.248,
+   "total_ms": 2014.91,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o644",
+    "0o644"
+   ]
+  },
+  {
+   "info_ms": 22.951,
+   "wait_s": 0,
+   "first_state_ms": 52.777,
+   "cpu_ms": 2002.875,
+   "total_ms": 2025.829,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o644",
+    "0o644"
+   ]
+  },
+  {
+   "info_ms": 23.472,
+   "wait_s": 0,
+   "first_state_ms": 53.272,
+   "cpu_ms": 2001.946,
+   "total_ms": 2025.422,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o644",
+    "0o644"
+   ]
+  },
+  {
+   "info_ms": 23.807,
+   "wait_s": 5,
+   "first_state_ms": 64.504,
+   "cpu_ms": 2004.067,
+   "total_ms": 7036.831,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o644",
+    "0o644"
+   ]
+  },
+  {
+   "info_ms": 21.022,
+   "wait_s": 5,
+   "first_state_ms": 46.16,
+   "cpu_ms": 2002.532,
+   "total_ms": 7031.111,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o644",
+    "0o644"
+   ]
+  },
+  {
+   "info_ms": 23.006,
+   "wait_s": 5,
+   "first_state_ms": 64.138,
+   "cpu_ms": 2005.317,
+   "total_ms": 7032.204,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o644",
+    "0o644"
+   ]
+  }
+ ],
+ "after": [
+  {
+   "info_ms": 23.044,
+   "wait_s": 0,
+   "first_state_ms": 52.057,
+   "cpu_ms": 2001.123,
+   "total_ms": 2024.169,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o600",
+    "0o600"
+   ]
+  },
+  {
+   "info_ms": 16.512,
+   "wait_s": 0,
+   "first_state_ms": 49.572,
+   "cpu_ms": 2002.691,
+   "total_ms": 2019.206,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o600",
+    "0o600"
+   ]
+  },
+  {
+   "info_ms": 23.184,
+   "wait_s": 0,
+   "first_state_ms": 52.271,
+   "cpu_ms": 2001.976,
+   "total_ms": 2025.163,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o600",
+    "0o600"
+   ]
+  },
+  {
+   "info_ms": 21.214,
+   "wait_s": 5,
+   "first_state_ms": 59.475,
+   "cpu_ms": 2003.581,
+   "total_ms": 7031.488,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o600",
+    "0o600"
+   ]
+  },
+  {
+   "info_ms": 23.695,
+   "wait_s": 5,
+   "first_state_ms": 62.313,
+   "cpu_ms": 2004.146,
+   "total_ms": 7030.507,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o600",
+    "0o600"
+   ]
+  },
+  {
+   "info_ms": 24.928,
+   "wait_s": 5,
+   "first_state_ms": 61.542,
+   "cpu_ms": 2004.815,
+   "total_ms": 7033.896,
+   "pc_keys": [
+    "cpu",
+    "cpuCoreMaxLoad",
+    "cpuCoreVoltage",
+    "cpuCores",
+    "cpuCoresPower",
+    "cpuName",
+    "cpuPower",
+    "cpuTemp",
+    "disks",
+    "gpu",
+    "gpus",
+    "netDownBps",
+    "netUpBps",
+    "ramTotalGb",
+    "ramUsedGb",
+    "runId",
+    "seq",
+    "swapTotalGb",
+    "swapUsedGb",
+    "uptimeSec"
+   ],
+   "modes": [
+    "0o600",
+    "0o600"
+   ]
+  }
+ ]
+}

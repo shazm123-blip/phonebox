@@ -1,3 +1,4 @@
+mod installer;
 mod units;
 
 use std::io::Write;
@@ -159,10 +160,7 @@ async fn run_server(
         .and_then(|m| m.get("enabled"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let lan_port = lan_obj
-        .and_then(|m| m.get("port"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(8766) as u16;
+    let lan_port = installer::wifi_port(&live);
 
     let lan_port_problem = if lan_enabled && lan_port != port {
         pb_tls::lan::port_problem(lan_port, IpAddr::V4(Ipv4Addr::UNSPECIFIED)).map(str::to_string)
@@ -694,8 +692,19 @@ fn main() {
     install_hangup_guard();
 
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--print-install-dir") {
-        println!("{}", pb_config::paths::config_dir().display());
+    let (config_path, _) = resolve_config_path(&args);
+    let probe = args.iter().any(|a| a == "--print-install-dir");
+    let result = if probe {
+        installer::run(&args, &config_path)
+    } else {
+        installer::protect_settings(&config_path)
+    };
+    if let Err(error) = result {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+    if probe {
+        println!("{}", pb_config::paths::install_dir().display());
         return;
     }
 

@@ -1,0 +1,60 @@
+{
+  "rust": {
+    "app": 4,
+    "pb-ai": 26,
+    "pb-assets": 2,
+    "pb-bridge": 5,
+    "pb-config": 14,
+    "pb-gate": 7,
+    "pb-mac": 34,
+    "pb-pair": 2,
+    "pb-push": 4,
+    "pb-sys": 6,
+    "pb-tls": 5,
+    "pb-widgets": 39
+  },
+  "installer": 10,
+  "installer_cases": [
+    "test_empty_home",
+    "test_existing_tokens_and_repository_migration",
+    "test_generate_missing_tokens_once",
+    "test_invalid_args_and_protected_paths",
+    "test_legacy_config_and_mixed_case",
+    "test_malformed_settings_are_not_replaced",
+    "test_occupied_and_wifi_ports",
+    "test_packaged_installer_offline",
+    "test_read_only_directory_with_custom_repository",
+    "test_symlink_is_reported_before_startup"
+  ],
+  "unix": 7,
+  "unix_cases": [
+    "test_explicit_serial_targets_only_that_phone",
+    "test_failed_update_preserves_app_without_uninstall_or_launch",
+    "test_missing_source_installer_serial_preserves_following_options",
+    "test_newer_android_sources_are_built_before_install",
+    "test_no_serial_installs_and_opens_the_phone_app",
+    "test_an_option_cannot_be_used_as_a_missing_serial_or_version",
+    "test_valid_serial_and_version_are_accepted"
+  ],
+  "metadata": [
+    "PASS: 0.11.0; Android metadata; 162 widgets; 33 templates; README/demo counts",
+    "PASS: 25 interface variants; Android, Windows, and README language lists and native placeholders"
+  ],
+  "packaging": [
+    "app: identifier \"net.oxog.phonebox.agent\"",
+    "zip: identifier \"net.oxog.phonebox.agent\"",
+    "PASS: PhoneBoxRust-0.11.0-osx-arm64.dmg",
+    "PhoneBoxRust-0.11.0-osx-arm64.dmg: OK",
+    "PhoneBoxAgentRust-0.11.0-osx-arm64.zip: OK"
+  ],
+  "workflow": "Local YAML parse and release artifact layout simulation only",
+  "release_checksums": [
+    "9d3153629d53c61ac2275a644b347911426b7f9a7dd7228f9bb690eb3079fac8  PhoneBoxRust-0.11.0-osx-arm64.dmg",
+    "ddddc2392a81a87aa5d761ffd0f99568d1668aaebbcfc5b78932aed07a1324da  PhoneBoxAgentRust-0.11.0-osx-arm64.zip"
+  ],
+  "signing": "ad hoc",
+  "total": 165,
+  "app_clippy": "cargo clippy --offline --locked --manifest-path rust/app/Cargo.toml --all-targets -- -D warnings passed",
+  "config_fixture_recheck": "14 passed with locally recorded fixtures (not counted twice)",
+  "build_note": "Local rust-objcopy could not load libLLVM. Packaging stripped both executables with /usr/bin/strip; signature checks passed."
+}

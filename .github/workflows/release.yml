@@ -91,21 +91,28 @@ jobs:
           - { os: ubuntu-24.04-arm, rid: linux-arm64, tfm: net10.0 }
           - { os: macos-latest, rid: osx-arm64, tfm: net10.0 }
           - { os: macos-15-intel, rid: osx-x64, tfm: net10.0 }
+          - { os: macos-latest, rid: osx-arm64, rust: true }
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       actions: read # SignPath fetches the unsigned agent from this run's artifacts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      - if: ${{ !matrix.rust }}
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
       - name: Unit tests
+        if: ${{ !matrix.rust }}
         run: dotnet test agent/PhoneBox.Agent.Tests --nologo
       # Self-contained single file: no .NET runtime to install. Not compressed (the zip is barely smaller and a
       # compressed bundle costs about 90 MB more memory in a process that runs all day); native libraries stay
       # loose next to the exe instead of being extracted to the temp folder at run time.
+      - name: Build the separate Apple silicon Rust agent
+        if: matrix.rust
+        run: rust/build-agent.sh out
       - name: Publish (self-contained, single file)
+        if: ${{ !matrix.rust }}
         run: dotnet publish agent/PhoneBox.Agent -c Release -f ${{ matrix.tfm }} -r ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true -o out --nologo
       # PhoneBox's own certificate (tools/make-macos-signing-cert.sh): every release has the same designated
       # requirement, so macOS keeps the Accessibility permission across updates (#269). Without the secrets the release
@@ -135,11 +142,14 @@ jobs:
           $exe = if ($IsWindows) { 'out/PhoneBoxAgent.exe' } else { 'out/PhoneBoxAgent' }
           python tools/smoke-agent.py $exe --version '${{ needs.version.outputs.version }}'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test the signed Rust installer
+        if: matrix.rust
+        run: python3 rust/test-installer.py out/PhoneBoxAgent
       - name: Zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path out/* -DestinationPath "dist/PhoneBoxAgent-${{ needs.version.outputs.version }}-${{ matrix.rid }}.zip"
+          Compress-Archive -Path out/* -DestinationPath "dist/PhoneBoxAgent${{ matrix.rust && 'Rust' || '' }}-${{ needs.version.outputs.version }}-${{ matrix.rid }}.zip"
       # The per-user installer (packaging/windows/PhoneBox.iss) around the same signed PhoneBoxAgent.exe as the zip. It is
       # installed, started, upgraded over and uninstalled on this runner before it is released. Its own file is not
       # Authenticode-signed (SignPath signs PhoneBoxAgent.exe), so SmartScreen may warn on a downloaded copy.
@@ -168,12 +178,12 @@ jobs:
       - name: Build and check the disk image
         if: startsWith(matrix.rid, 'osx-')
         run: |
-          dmg="dist/PhoneBox-${{ needs.version.outputs.version }}-${{ matrix.rid }}.dmg"
+          dmg="dist/PhoneBox${{ matrix.rust && 'Rust' || '' }}-${{ needs.version.outputs.version }}-${{ matrix.rid }}.dmg"
           tools/make-macos-dmg.sh dmg "$RUNNER_TEMP/dmg/PhoneBox.app" '${{ needs.version.outputs.version }}' "$dmg"
           tools/check-macos-dmg.sh "$dmg" out/PhoneBoxAgent '${{ needs.version.outputs.version }}'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-agent-${{ matrix.rid }}
+          name: release-agent-${{ matrix.rust && 'rust-' || '' }}${{ matrix.rid }}
           path: dist/
 
   publish:
@@ -206,12 +216,14 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 11
-          test "$(find . -maxdepth 1 -type f -name '*.zip' | wc -l)" -eq 6
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 13
+          test "$(find . -maxdepth 1 -type f -name '*.zip' | wc -l)" -eq 7
           test -f "PhoneBoxAgent-${{ needs.version.outputs.version }}-win-arm64.zip"
-          test "$(find . -maxdepth 1 -type f -name '*.dmg' | wc -l)" -eq 2
+          test "$(find . -maxdepth 1 -type f -name '*.dmg' | wc -l)" -eq 3
           test "$(find . -maxdepth 1 -type f -name '*-setup.exe' | wc -l)" -eq 1
           test "$(find . -maxdepth 1 -type f -name '*.apk' | wc -l)" -eq 1
+          test -f "PhoneBoxAgentRust-${{ needs.version.outputs.version }}-osx-arm64.zip"
+          test -f "PhoneBoxRust-${{ needs.version.outputs.version }}-osx-arm64.dmg"
           sha256sum * > "SHA256SUMS-${{ needs.version.outputs.version }}.txt"
           cat "SHA256SUMS-${{ needs.version.outputs.version }}.txt"
       - name: Release notes from CHANGELOG.md

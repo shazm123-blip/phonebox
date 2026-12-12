@@ -1,33 +1,30 @@
 #!/usr/bin/env bash
 # Builds the standalone pure-Rust PhoneBox agent for macOS (arm64), wraps it into
-# PhoneBox.app and PhoneBox-<version>-arm64.dmg using the upstream tools/make-macos-dmg.sh,
+# PhoneBox.app and PhoneBoxRust-<version>-osx-arm64.dmg using the upstream tools/make-macos-dmg.sh,
 # signs both artifacts, and verifies the disk image with tools/check-macos-dmg.sh.
 #
 # Output lands in rust/dist/ (does not modify /Applications or ~/Library/LaunchAgents):
 #   rust/dist/publish/PhoneBoxAgent          — stripped standalone CLI/LaunchAgent binary
 #   rust/dist/PhoneBox.app                   — macOS menu bar app bundle (LSUIElement)
-#   rust/dist/PhoneBox-<version>-arm64.dmg   — verified HFS+/UDZO disk image
+#   rust/dist/PhoneBoxRust-<version>-osx-arm64.dmg   — verified HFS+/UDZO disk image
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist="$root/rust/dist"
 pub="$dist/publish"
-version="0.11.0"
+version="$("$root/rust/release-version.sh")"
 ident="net.oxog.phonebox.agent"
 sign_id="${PHONEBOX_SIGN_IDENTITY:--}"
 
 echo "==> [1/5] Building Rust Release binary (aarch64-apple-darwin)..."
-cargo build --release --manifest-path "$root/rust/app/Cargo.toml"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/phonebox-release.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+"$root/rust/build-agent.sh" "$stage/publish"
 
-src_bin="$root/rust/app/target/release/phoneboxagent"
-[ -x "$src_bin" ] || { echo "Missing built binary: $src_bin" >&2; exit 1; }
-
-echo "==> [2/5] Staging and stripping standalone PhoneBoxAgent..."
-rm -rf "$pub" "$dist/PhoneBox.app"
-mkdir -p "$pub"
-cp "$src_bin" "$pub/PhoneBoxAgent"
-chmod +x "$pub/PhoneBoxAgent"
-/usr/bin/strip "$pub/PhoneBoxAgent"
+echo "==> [2/5] Staging standalone PhoneBoxAgent..."
+mkdir -p "$dist"
+rm -rf "$pub"
+mv "$stage/publish" "$pub"
 
 echo "==> [3/5] Wrapping PhoneBox.app via tools/make-macos-dmg.sh..."
 "$root/tools/make-macos-dmg.sh" app "$pub" "$version" "$dist/PhoneBox.app"
@@ -51,12 +48,17 @@ sign_artifact() {
 sign_artifact "$pub/PhoneBoxAgent"
 sign_artifact "$dist/PhoneBox.app"
 
-dmg="$dist/PhoneBox-$version-arm64.dmg"
+dmg="$dist/PhoneBoxRust-$version-osx-arm64.dmg"
+zip="$dist/PhoneBoxAgentRust-$version-osx-arm64.zip"
 echo "==> [5/5] Creating and verifying $dmg..."
 "$root/tools/make-macos-dmg.sh" dmg "$dist/PhoneBox.app" "$version" "$dmg"
 "$root/tools/check-macos-dmg.sh" "$dmg" "$pub/PhoneBoxAgent" "$version"
 
+(cd "$pub" && /usr/bin/zip -q "$stage/agent.zip" PhoneBoxAgent)
+mv "$stage/agent.zip" "$zip"
+(cd "$dist" && shasum -a 256 "$(basename "$dmg")" "$(basename "$zip")" > "SHA256SUMS-$version.txt" &&
+    shasum -a 256 -c "SHA256SUMS-$version.txt")
 echo ""
 echo "Packaged artifacts:"
-ls -lh "$pub/PhoneBoxAgent" "$dmg"
+ls -lh "$pub/PhoneBoxAgent" "$dmg" "$zip" "$dist/SHA256SUMS-$version.txt"
 du -sh "$dist/PhoneBox.app"
