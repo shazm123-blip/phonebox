@@ -33,7 +33,7 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
                 inkSecondaryHex: "475569",
                 focalAccentHex: "2563EB",
                 focalGlowHex: "38BDF8",
-                dangerHex: "DC2626"
+                dangerHex: "B91C1C"
             )
         case "amoled":
             return .legacyDark(stageKey: "amoled", bg: "000000", surface: "07090D", elevated: "0F131B", inset: "05070A")
@@ -67,7 +67,7 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
         inkSecondaryHex: "94A3B8",
         focalAccentHex: "38BDF8",
         focalGlowHex: "E0F2FE",
-        dangerHex: "EF4444"
+        dangerHex: "FCA5A5"
     )
 
     public static let dinggaoLight = DinggaoThemeResolution(
@@ -81,7 +81,7 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
         inkSecondaryHex: "475569",
         focalAccentHex: "2563EB",
         focalGlowHex: "38BDF8",
-        dangerHex: "DC2626"
+        dangerHex: "B91C1C"
     )
 
     private static func legacyDark(
@@ -99,7 +99,7 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
             inkSecondaryHex: inkSecondary,
             focalAccentHex: "38BDF8",
             focalGlowHex: "E0F2FE",
-            dangerHex: "EF4444"
+            dangerHex: "FCA5A5"
         )
     }
 }

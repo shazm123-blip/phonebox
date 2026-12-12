@@ -54,29 +54,19 @@ private struct PanelScreen: View {
     @StateObject private var usbStatus = USBStatus()
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Spacer(minLength: 0)
-                Button {
-                    showingOptions = true
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 19))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Paired computers")
-            }
-            .padding(.horizontal, 4)
-            .background(.bar)
-            // A new identity builds the panel again with a fresh client and USB link: switching computers (a page with
-            // that computer's layout), pairing or forgetting one (the others to ask), pairing the same computer again
-            // (new addresses or token), or a new pick (the computer to go back to, even when the pick is the computer
-            // already on screen). An outstanding probe or pick check of the old client is discarded.
-            PanelBody(computer: computer, others: pairing.others, preferred: pairing.pickElsewhere, status: usbStatus)
-                .id(PanelIdentity(shown: computer, pick: pairing.preferredID, paired: pairing.computers))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
+        // A new identity builds the panel again with a fresh client and USB link: switching computers (a page with
+        // that computer's layout), pairing or forgetting one (the others to ask), pairing the same computer again
+        // (new addresses or token), or a new pick (the computer to go back to, even when the pick is the computer
+        // already on screen). An outstanding probe or pick check of the old client is discarded.
+        PanelBody(
+            computer: computer,
+            others: pairing.others,
+            preferred: pairing.pickElsewhere,
+            status: usbStatus,
+            onOpenOptions: { showingOptions = true }
+        )
+        .id(PanelIdentity(shown: computer, pick: pairing.preferredID, paired: pairing.computers))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showingOptions) {
             ComputerOptionsView(computer: computer, usb: usbStatus)
                 .environmentObject(pairing)
@@ -90,14 +80,22 @@ private struct PanelBody: View {
     let others: [PairedComputer]
     let preferred: PairedComputer?
     let status: USBStatus
+    let onOpenOptions: () -> Void
     @EnvironmentObject private var pairing: PairingStore
     @StateObject private var usb: USBLink
 
-    init(computer: PairedComputer, others: [PairedComputer], preferred: PairedComputer?, status: USBStatus) {
+    init(
+        computer: PairedComputer,
+        others: [PairedComputer],
+        preferred: PairedComputer?,
+        status: USBStatus,
+        onOpenOptions: @escaping () -> Void
+    ) {
         self.computer = computer
         self.others = others
         self.preferred = preferred
         self.status = status
+        self.onOpenOptions = onOpenOptions
         _usb = StateObject(wrappedValue: USBLink(computer: computer))
     }
 
@@ -108,7 +106,8 @@ private struct PanelBody: View {
             preferred: preferred,
             usb: usb,
             onSwitch: { from, found in pairing.follow(from: from, to: found.id) },
-            onSelect: { id in pairing.choose(id, from: computer.id) }
+            onSelect: { id in pairing.choose(id, from: computer.id) },
+            onOpenOptions: onOpenOptions
         )
         .onReceive(usb.$isConnected) { status.isConnected = $0 }
     }

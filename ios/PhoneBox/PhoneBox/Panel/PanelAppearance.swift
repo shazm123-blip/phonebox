@@ -27,7 +27,7 @@ extension Color {
 }
 
 private struct ArtworkColor: EnvironmentKey {
-    static let defaultValue = Color(panelHex: "2dd4bf")
+    static let defaultValue = Color(panelHex: "38BDF8")
 }
 extension EnvironmentValues {
     var artworkColor: Color {
@@ -43,14 +43,28 @@ struct PanelGlow: View {
     @Binding var tint: Color
     let accent: Color
     let background: Color
+    @Environment(\.dinggaoStage) private var stage
+
+    private var glowOpacity: Double {
+        let theme = model.display["theme"].string
+        if theme == "amoled" { return 0 }
+        if !stage.isDark { return 0.16 }
+        if theme == "graphite" { return 0.40 }
+        return 0.55
+    }
+
     var body: some View {
         let id = model.display["artTint"].bool(true) ? media.value["artId"].string : ""
-        let theme = model.display["theme"].string
-        AmbientGradient(tint: tint, background: background).equatable().opacity(
-            theme == "amoled" ? 0 : theme == "graphite" ? 0.45 : 1
-        )
+        let taskKey = "\(id)|\(model.display["accent"].string)|\(stage.resolution.stageKey)|\(stage.increasedContrast)"
+        Group {
+            if glowOpacity > 0 {
+                AmbientGradient(tint: tint, background: background, opacity: glowOpacity).equatable()
+            } else {
+                Color.clear
+            }
+        }
         .allowsHitTesting(false)
-        .task(id: id + model.display["accent"].string) {
+        .task(id: taskKey) {
             guard !id.isEmpty, id != "0",
                 let r = await model.client.request(method: "GET", pathAndQuery: "/api/art?id=" + id.encoded),
                 r.status == 200
@@ -131,6 +145,7 @@ struct PanelGlow: View {
 private struct AmbientGradient: View, Equatable {
     let tint: Color
     let background: Color
+    let opacity: Double
     var body: some View {
         Canvas(opaque: true) { context, size in
             context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(background))
@@ -139,11 +154,12 @@ private struct AmbientGradient: View, Equatable {
                 let color = UIColor(tint)
 
                 for (x, y, w, h, a) in [(0.1, 1.0, 0.35, 0.42, 0.06), (0.78, 0.30, 0.42, 0.56, 0.16)] {
+                    let scaledAlpha = min(1.0, max(0.0, a * opacity))
                     guard
                         let gradient = CGGradient(
                             colorsSpace: space,
                             colors: [
-                                color.withAlphaComponent((a * 255).rounded() / 255).cgColor,
+                                color.withAlphaComponent((scaledAlpha * 255).rounded() / 255).cgColor,
                                 color.withAlphaComponent(0).cgColor,
                             ] as CFArray, locations: [0, 1])
                     else { continue }

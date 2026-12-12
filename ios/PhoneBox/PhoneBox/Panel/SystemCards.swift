@@ -117,7 +117,6 @@ struct HistoryPlot: View {
 }
 
 struct MetricCard: View {
-    @Environment(\.panelCellHeight) private var cellHeight
     let model: PanelModel
     let type: String
     let options: Value
@@ -131,13 +130,25 @@ struct MetricCard: View {
     var body: some View {
         let pc = feed.value["pc"]
         if type == "meters" {
-            resources(pc)
+            DinggaoSystemMetersCard(pc: pc)
         } else if type == "gpu" {
-            ScrollView {
-                VStack(spacing: 10) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 12) {
                     CardHeading(pc["gpu"]["name"].string.or("GPU"), "memorychip")
-                    meter("GPU", pc["gpu"]["util"], .number(100), "%", Metric.color("gpu"))
-                    meter("VRAM", pc["gpu"]["vramUsed"], pc["gpu"]["vramTotal"], " GB", Metric.color("vram"))
+                    DinggaoResourceMeterRow(
+                        symbol: "memorychip",
+                        title: "GPU",
+                        used: pc["gpu"]["util"].double,
+                        total: 100,
+                        unit: "%"
+                    )
+                    DinggaoResourceMeterRow(
+                        symbol: "cube.transparent",
+                        title: "VRAM",
+                        used: pc["gpu"]["vramUsed"].double,
+                        total: pc["gpu"]["vramTotal"].double,
+                        unit: "GB"
+                    )
                 }
             }
         } else if type == "gauge" {
@@ -146,87 +157,175 @@ struct MetricCard: View {
             PanelRing(
                 progress: (Metric.value(key, feed.value) ?? 0) / max(1, maxValue),
                 value: Metric.reading(key, feed.value, bits: bits), title: Metric.title(key), color: Metric.color(key))
+        } else if type == "stat" {
+            statCard(pc)
         } else {
-            GeometryReader { geo in
-                let key = keys.first ?? "cpu"
-                let stat = type == "stat"
-                let height = cellHeight ?? geo.size.height
-                let size: CGFloat =
-                    stat ? min(40, max(16, (height - 22) * 0.3)) : min(34, max(18, (height - 11) * 0.15))
-                let net = key == "down" && keys.contains("up")
-                let heading =
-                    net
-                    ? "网络"
-                    : key == "ram"
-                        ? "内存" : !stat && key == "cpu" ? "处理器" : !stat && key == "gpu" ? "图形" : Metric.title(key)
-                let info =
-                    net
-                    ? networkInfo : key == "gpu" ? pc["gpu"]["name"].string : key == "cpu" ? pc["cpuName"].string : ""
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        PanelCaption(name: heading, color: Metric.color(key))
-                        Spacer(minLength: 2)
-                        if !stat { Text(info).font(.system(size: 11)).foregroundColor(.panelMuted) }
-                    }.frame(height: 14).padding(.bottom, 1)
-                    if !stat && keys.count > 1 {
-                        HStack(spacing: 14) {
-                            ForEach(keys.indices, id: \.self) { i in
-                                let k = keys[i]
-                                let prefix = k == "up" ? "↑ " : k == "down" ? "↓ " : Metric.title(k) + " "
-                                (Text(prefix).font(.system(size: 12))
-                                    + Text(Metric.reading(k, feed.value, bits: bits)).kerning(-0.4).font(
-                                        .system(size: 20, weight: .semibold)))
-                                    .foregroundColor(Metric.color(k))
-                            }
-                        }.frame(height: 25)
-                    } else {
-                        let parts = reading(key, pc)
-                        HStack(alignment: .firstTextBaseline, spacing: stat ? 2 : 3) {
-                            Text(parts.0).kerning(-0.02 * size).font(.system(size: size, weight: .medium))
-                            Text(parts.1).offset(x: -0.5).font(.system(size: stat ? 15 : 12.5)).foregroundColor(
-                                .panelMuted)
-                            if !stat && !parts.2.isEmpty {
-                                Spacer()
-                                Text(parts.2).font(.system(size: 11)).padding(.horizontal, 7).frame(height: 20)
-                                    .background(
-                                        Color.primary.opacity(15.0 / 255),
-                                        in: RoundedRectangle(cornerRadius: 8, style: .circular)
-                                    ).foregroundColor(Color(panelHex: "cdd5df"))
-                            }
-                        }.frame(height: (size * 1.23).rounded()).offset(y: stat ? 0.5 : 0)
-                        if stat && !parts.2.isEmpty {
-                            Text(parts.2).font(.system(size: 13)).foregroundColor(.panelMuted).frame(height: 17)
-                        }
-                    }
-                    if !stat {
-                        HistoryPlot(
-                            series: keys.map { model.history[$0] ?? [] }, colors: keys.map(Metric.color),
-                            limit: historyLimit(net), grid: true, historyLength: Metric.historyLength,
-                            contentHeight: height - 30 - (keys.count > 1 ? 25 : (size * 1.23).rounded())
-                        )
-                        .padding(.horizontal, -12).padding(.top, 4).padding(.bottom, 1)
-                    }
-                }.lineLimit(1).minimumScaleFactor(0.5).monospacedDigit().padding(.top, stat ? 11 : 10).padding(
-                    .horizontal, 13
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(alignment: .bottom) {
-                    if stat {
-                        HistoryPlot(
-                            series: keys.map { model.history[$0] ?? [] }, colors: keys.map(Metric.color),
-                            limit: historyLimit(net), historyLength: Metric.historyLength
-                        )
-                        .frame(height: height * 0.52).opacity(0.5).padding([.horizontal, .bottom], 1)
-                    }
-                }
-            }
+            chartCard(pc)
         }
     }
-    private func historyLimit(_ net: Bool) -> Double {
-        if net {
-            return max(1, model.history["down"]?.max() ?? 0, model.history["up"]?.max() ?? 0) * 1.15
+
+    @ViewBuilder
+    private func chartCard(_ pc: Value) -> some View {
+        let orderedKeys: [String] = {
+            if keys.contains("down") && keys.contains("up") {
+                return ["down", "up"] + keys.filter { $0 != "down" && $0 != "up" }
+            }
+            return keys
+        }()
+        let key = orderedKeys.first ?? "cpu"
+        let extraKeys = Array(orderedKeys.dropFirst())
+        let net = key == "down" && extraKeys.contains("up")
+        let heading = net
+            ? "网络"
+            : key == "ram"
+                ? "内存" : key == "cpu" ? "处理器" : key == "gpu" ? "图形" : Metric.title(key)
+        let primaryLabel: String = {
+            if net { return "↓" }
+            if key == "up" { return "↑" }
+            if key == "down" { return "↓" }
+            return Metric.title(key)
+        }()
+        let info = net
+            ? networkInfo
+            : key == "gpu" ? pc["gpu"]["name"].string : key == "cpu" ? pc["cpuName"].string : ""
+        let parts = reading(key, pc)
+        let extraSeries: [DinggaoChartExtraSeries] = extraKeys.map { ek in
+            let label = ek == "up" ? "↑" : (ek == "down" ? "↓" : Metric.title(ek))
+            return DinggaoChartExtraSeries(
+                key: ek,
+                label: label,
+                liveText: Metric.reading(ek, feed.value, bits: bits),
+                history: model.history[ek] ?? []
+            )
         }
-        return keys.contains("cpu") || keys.contains("gpu") ? 100 : 0
+        let ramTotal: Double? = {
+            switch key {
+            case "ram": return pc["ramTotalGb"].double
+            case "swap": return pc["swapTotalGb"].double
+            case "vram": return pc["gpu"]["vramTotal"].double
+            default: return nil
+            }
+        }()
+        let isPct = ["cpu", "gpu"].contains(key)
+        let isNetRate = ["down", "up", "net"].contains(key)
+        let utilPct: Double? = {
+            if isPct { return Metric.value(key, feed.value) }
+            if ["ram", "swap", "vram"].contains(key), let used = Metric.value(key, feed.value), let total = ramTotal, total > 0 {
+                return used * 100.0 / total
+            }
+            return nil
+        }()
+        let tempC: Double? = {
+            if isPct { return Metric.value(key + "temp", feed.value) }
+            if ["cputemp", "gputemp", "hotspot"].contains(key) { return Metric.value(key, feed.value) }
+            return nil
+        }()
+        let alert = DinggaoStatAlert.evaluate(utilizationPercent: utilPct, temperatureCelsius: tempC)
+        let extraMax = extraSeries.compactMap { $0.history.max() }.max() ?? 0
+        let ceiling: Double = {
+            if net || isNetRate {
+                return max(1024, max(model.history[key]?.max() ?? 0, extraMax) * 1.18)
+            }
+            if isPct { return max(100, extraMax) }
+            if let total = ramTotal, total > 0 { return max(total, extraMax) }
+            return max(1, max(model.history[key]?.max() ?? 0, extraMax) * 1.15)
+        }()
+
+        DinggaoOpticalScannerChartCard(
+            title: heading,
+            hardwareInfo: info,
+            primaryKey: key,
+            primaryLabel: primaryLabel,
+            liveValue: parts.0,
+            liveUnit: parts.1,
+            livePillText: net ? "" : parts.2,
+            primaryHistory: model.history[key] ?? [],
+            extraSeries: extraSeries,
+            tempHistory: isPct ? (model.history[key + "temp"] ?? []) : [],
+            ceiling: ceiling,
+            historyCapacity: Metric.historyLength,
+            ramTotalGb: ramTotal,
+            isPercentage: isPct,
+            isNetworkRate: isNetRate,
+            bits: bits,
+            alert: alert
+        )
+    }
+
+    @ViewBuilder
+    private func statCard(_ pc: Value) -> some View {
+        let key = keys.first ?? "cpu"
+        let net = key == "down" && keys.contains("up")
+        let heading = net ? "网络" : key == "ram" ? "内存" : Metric.title(key)
+        let parts = reading(key, pc)
+        let ramTotal: Double? = {
+            switch key {
+            case "ram": return pc["ramTotalGb"].double
+            case "swap": return pc["swapTotalGb"].double
+            case "vram": return pc["gpu"]["vramTotal"].double
+            default: return nil
+            }
+        }()
+
+        let pillText: String = {
+            if net {
+                let upRaw = Metric.reading("up", feed.value, bits: bits)
+                return upRaw == "—" ? "" : "↑ " + upRaw.replacingOccurrences(of: " ", with: "")
+            }
+            if ["ram", "swap", "vram"].contains(key), let used = Metric.value(key, feed.value), let total = ramTotal, total > 0 {
+                return "\(number(used))/\(number(total))G"
+            }
+            return parts.2
+        }()
+
+        let cornerTag: String = {
+            if net, let pingMs = feed.value["ping"]["ms"].double {
+                return String(format: "%.0f ms", pingMs)
+            }
+            return "实时"
+        }()
+
+        let utilPct: Double? = {
+            if ["cpu", "gpu"].contains(key) { return Metric.value(key, feed.value) }
+            if ["ram", "swap", "vram"].contains(key), let used = Metric.value(key, feed.value), let total = ramTotal, total > 0 {
+                return used * 100.0 / total
+            }
+            return nil
+        }()
+        let tempC: Double? = {
+            if ["cpu", "gpu"].contains(key) { return Metric.value(key + "temp", feed.value) }
+            if ["cputemp", "gputemp", "hotspot"].contains(key) { return Metric.value(key, feed.value) }
+            return nil
+        }()
+        let alert = DinggaoStatAlert.evaluate(utilizationPercent: utilPct, temperatureCelsius: tempC)
+
+        let ceiling: Double = {
+            if net {
+                return max(1024, max(model.history["down"]?.max() ?? 0, model.history["up"]?.max() ?? 0) * 1.18)
+            }
+            if ["cpu", "gpu"].contains(key) { return 100 }
+            if let total = ramTotal, total > 0 { return total }
+            return max(1, (model.history[key]?.max() ?? 0) * 1.15)
+        }()
+
+        DinggaoStatCardView(
+            title: heading,
+            primaryKey: key,
+            secondaryKey: net ? "up" : nil,
+            liveValue: parts.0,
+            liveUnit: parts.1,
+            livePillText: pillText,
+            liveCornerTag: cornerTag,
+            primaryHistory: model.history[key] ?? [],
+            secondaryHistory: net ? (model.history["up"] ?? []) : [],
+            tempHistory: ["cpu", "gpu"].contains(key) ? (model.history[key + "temp"] ?? []) : [],
+            ceiling: ceiling,
+            historyCapacity: Metric.historyLength,
+            ramTotalGb: ramTotal,
+            bits: bits,
+            alert: alert,
+            suppressShadow: model.display["noShadows"].bool()
+        )
     }
 
     private var networkInfo: String {
@@ -248,6 +347,9 @@ struct MetricCard: View {
         {
             return (String(format: "%.0f", used * 100 / total), "%", number(used) + " / " + number(total) + " GB")
         }
+        if ["cputemp", "gputemp", "hotspot"].contains(key), let temp = Metric.value(key, feed.value) {
+            return (String(format: "%.0f", floor(temp + 0.5)), "°C", "")
+        }
         let parts = raw.split(separator: " ")
         let sub =
             key == "down" && keys.contains("up")
@@ -255,70 +357,6 @@ struct MetricCard: View {
                 "↑ " + Metric.reading("up", feed.value, bits: bits),
                 feed.value["ping"]["ms"].double == nil ? "" : Metric.reading("ping", feed.value)) : ""
         return (String(parts.first ?? "—"), parts.dropFirst().joined(separator: " "), sub)
-    }
-    private func resources(_ pc: Value) -> some View {
-        let gpu = pc["gpu"]
-        let disks = pc["disks"].list
-        let uptime = pc["uptimeSec"].int()
-        let rows =
-            1 + ((gpu["vramTotal"].double ?? 0) > 0 ? 1 : 0) + (pc["swapTotalGb"].int() > 0 ? 1 : 0)
-            + (disks.isEmpty ? 0 : 1)
-        return VStack(spacing: 8) {
-            HStack {
-                PanelCaption(name: "内存", color: Metric.color("ram"))
-                Spacer()
-                if uptime > 0 {
-                    Text("已运行 \(uptime/3600) 小时 \(uptime/60%60) 分钟").font(.system(size: 11)).foregroundColor(
-                        .panelMuted)
-                }
-            }.frame(height: 14)
-            GeometryReader { geo in
-                let extra = max(
-                    0, ((cellHeight.map { $0 - 43 } ?? geo.size.height) - CGFloat(rows * 29 - 6)) / CGFloat(rows + 1))
-                VStack(spacing: 6 + extra) {
-                    meter("内存", pc["ramUsedGb"], pc["ramTotalGb"], " GB", Metric.color("ram"))
-                    if (gpu["vramTotal"].double ?? 0) > 0 {
-                        meter(
-                            joined("VRAM", gpu["name"].string), gpu["vramUsed"], gpu["vramTotal"], " GB",
-                            Metric.color("vram"))
-                    }
-                    if pc["swapTotalGb"].int() > 0 {
-                        meter("Swap", pc["swapUsedGb"], pc["swapTotalGb"], " GB", Metric.color("swap"))
-                    }
-                    if !disks.isEmpty {
-                        HStack(spacing: 8) {
-                            ForEach(disks.indices, id: \.self) { i in
-                                let disk = disks[i]
-                                meter(
-                                    disk["name"].string == "/" ? "磁盘" : disk["name"].string, disk["usedGb"],
-                                    disk["totalGb"], "", Color(panelHex: "94a3b8"))
-                            }
-                        }
-                    }
-                }.padding(.top, extra)
-            }
-        }.padding(.horizontal, 13).padding(.top, 10).padding(.bottom, 11)
-    }
-    private func meter(_ name: String, _ value: Value, _ total: Value, _ suffix: String, _ color: Color) -> some View {
-        let ratio = min(1, max(0, (value.double ?? 0) / max(1, total.double ?? 1)))
-        return VStack(spacing: 3) {
-            HStack(spacing: 3) {
-                Text(name).foregroundColor(.panelMuted)
-                Spacer(minLength: 0)
-                if let n = value.double, let t = total.double, t > 0 {
-                    Text(
-                        suffix.isEmpty ? String(format: "%.0f%%", ratio * 100) : number(n) + " / " + number(t) + suffix
-                    ).monospacedDigit().foregroundColor(Color(panelHex: "d5dce5"))
-                } else {
-                    Text("—")
-                }
-            }.font(.system(size: 11.5)).lineLimit(1).minimumScaleFactor(0.5).frame(height: 14)
-            GeometryReader { geo in
-                Capsule().fill(Color.primary.opacity(20.0 / 255)).overlay(alignment: .leading) {
-                    Capsule().fill(color).frame(width: geo.size.width * ratio)
-                }
-            }.frame(height: 6)
-        }
     }
 }
 
@@ -350,8 +388,13 @@ struct QuotaCard: View {
     @ObservedObject var feed: PanelFeed
     let options, defaults: Value
     let single: Bool
+    @Environment(\.dinggaoStage) private var stage
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var index = 0
     @State private var last = Date()
+    @State private var rotationPaused = false
+
     private var providers: [Value] {
         let filter = options["providers"] == .null ? defaults["providers"] : options["providers"]
         let ids = filter.list.map(\.string)
@@ -362,60 +405,95 @@ struct QuotaCard: View {
         }
     }
     private var rotating: Bool { !single && options["rotate"].bool(defaults["rotate"].bool(true)) }
+
     private func advance() {
-        index = (index + 1) % max(1, providers.count)
+        guard !providers.isEmpty else { return }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
+            index = (index + 1) % providers.count
+        }
         last = Date()
     }
+
     var body: some View {
         let overview = feed.value["overview"]
         let items = providers
         let requested = single ? 1 : options["pageSize"].int(defaults["pageSize"].int(2))
         let n = min(items.count, requested <= 0 || (!single && !rotating) ? items.count : min(6, requested))
-        if !single && options["showOverview"].bool() && overview != .null {
-            DisclosureGroup("用量总览 · " + overview["windowDays"].string + " 天") {
-                ScrollView {
-                    InfoRow("预估费用", value: joined(overview["totalCost"].string, overview["currencyCode"].string))
-                    InfoRow("Token", value: overview["totalTokens"].string)
-                    let rows = overview["subscriptions"].list + overview["topModels"].list
-                    ForEach(rows.indices, id: \.self) { i in
-                        let row = rows[i]
-                        DetailLine(
-                            row.first("modelName", "name"),
-                            joined(
-                                row["tokens"].string, row["cost"].string,
-                                row["currencyCode"].string.or(overview["currencyCode"].string)))
+
+        VStack(spacing: 10) {
+            if !single && options["showOverview"].bool() && overview != .null {
+                DisclosureGroup("用量总览 · " + overview["windowDays"].string + " 天") {
+                    ScrollView {
+                        InfoRow("预估费用", value: joined(overview["totalCost"].string, overview["currencyCode"].string))
+                        InfoRow("Token", value: overview["totalTokens"].string)
+                        let rows = overview["subscriptions"].list + overview["topModels"].list
+                        ForEach(rows.indices, id: \.self) { i in
+                            let row = rows[i]
+                            DetailLine(
+                                row.first("modelName", "name"),
+                                joined(
+                                    row["tokens"].string, row["cost"].string,
+                                    row["currencyCode"].string.or(overview["currencyCode"].string)))
+                        }
                     }
                 }
+                .foregroundColor(stage.inkPrimary)
             }
-        }
-        if n == 0 {
-            CardEmpty("暂无额度数据", "chart.pie")
-        } else {
-            GeometryReader { geo in
-                let visible = (0..<n).map { items[(index + $0) % items.count] }
-                let wide = geo.size.width > 420
-                let insets = visible.map { CGFloat($0["limits"].list.count >= 4 ? 22 : 30) }
-                let weights = visible.map {
-                    items.count > n && n == 2 ? 1.0 : Double(max(1, $0["limits"].list.count)) + 0.3
+
+            if n == 0 {
+                CardEmpty("暂无额度数据", "chart.pie")
+            } else {
+                let visibleIndicesList = (0..<n).map { (index + $0) % items.count }
+                let visible = visibleIndicesList.map { items[$0] }
+
+                if !single && items.count > n {
+                    DinggaoQuotaProviderBar(
+                        providers: items,
+                        visibleIndices: Set(visibleIndicesList),
+                        rotating: rotating,
+                        paused: rotationPaused,
+                        onSelect: { picked in
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
+                                index = picked % items.count
+                            }
+                            last = Date()
+                        },
+                        onTogglePause: {
+                            rotationPaused.toggle()
+                            last = Date()
+                        }
+                    )
                 }
-                let free = max(0, geo.size.width - insets.reduce(0, +) - CGFloat(n - 1) * 10)
-                ZStack(alignment: .topLeading) {
-                    ForEach(visible.indices, id: \.self) { i in
-                        let width = insets[i] + free * weights[i] / weights.reduce(0, +)
-                        let x =
-                            insets.prefix(i).reduce(0, +) + free * weights.prefix(i).reduce(0, +) / weights.reduce(0, +)
-                            + CGFloat(i * 10)
-                        let h = max(1, (geo.size.height + 10) / CGFloat(n) - 10)
-                        QuotaProvider(p: visible[i], options: options, single: single)
-                            .frame(width: wide ? width : geo.size.width, height: wide ? geo.size.height : h)
-                            .offset(x: wide ? x : 0, y: wide ? 0 : CGFloat(i) * (h + 10))
+
+                let shouldRotate = rotating && !rotationPaused && items.count > n && scenePhase == .active
+                let interval = max(2, options["rotateInterval"].int(defaults["rotateInterval"].int(8)))
+                GeometryReader { geo in
+                    let wide = geo.size.width > 420
+                    let gap: CGFloat = 12
+                    let w = wide ? max(1, (geo.size.width - gap * CGFloat(n - 1)) / CGFloat(n)) : geo.size.width
+                    let h = wide ? geo.size.height : max(1, (geo.size.height - gap * CGFloat(n - 1)) / CGFloat(n))
+
+                    ZStack(alignment: .topLeading) {
+                        ForEach(visible.indices, id: \.self) { i in
+                            let provider = visible[i]
+                            QuotaProvider(p: provider, options: options, single: single)
+                                .id(provider["id"].string + "-\(i)")
+                                .frame(width: w, height: h)
+                                .offset(x: wide ? CGFloat(i) * (w + gap) : 0, y: wide ? 0 : CGFloat(i) * (h + gap))
+                        }
                     }
-                }.frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
-            }
-            .contentShape(Rectangle()).onTapGesture { if items.count > n { advance() } }
-            .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now in
-                let interval = options["rotateInterval"].int(defaults["rotateInterval"].int(8))
-                if rotating && items.count > n && now.timeIntervalSince(last) >= Double(max(2, interval)) { advance() }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if items.count > n { advance() }
+                }
+                .task(id: "\(shouldRotate)-\(interval)-\(items.count)-\(n)-\(last.timeIntervalSinceReferenceDate)") {
+                    guard shouldRotate else { return }
+                    try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    advance()
+                }
             }
         }
     }
@@ -424,263 +502,288 @@ struct QuotaCard: View {
 private struct QuotaProvider: View {
     let p, options: Value
     let single: Bool
-    @Environment(\.colorScheme) private var scheme
-    private var style: (String, String) {
-        let id = String(p["id"].string.prefix { $0 != "@" })
-        return [
-            "codex": ("◎", scheme == .light ? "161616" : "e5e7eb"), "antigravity": ("✦", "38bdf8"),
-            "claude": ("✳", "d97757"), "commandcode": ("⌘", "fbbf24"), "cursor": ("◆", "67e8f9"),
-            "grok": ("✶", "f8fafc"), "ollama": ("◉", "a5b4fc"), "zai": ("◇", "4ade80"), "minimax": ("◆", "f472b6"),
-            "cline": ("⬡", "7dd3fc"), "vibe": ("◇", "9b59b6"),
-        ][id] ?? ("●", "94a3b8")
-    }
-    var body: some View {
-        let limits = PanelRuntime.quotaLimits(p, index: single ? options["limit"].int() : nil)
-        let compact = limits.count >= 4
-        let color = Color(panelHex: style.1)
-        let shape = RoundedRectangle(cornerRadius: 18, style: .circular)
-        GeometryReader { geo in
-            let base = min(geo.size.width, geo.size.height)
-            let font = max(14, min(21, base * 0.02 + 9))
-            let size = max(11, min(16, base * 0.018 + 5))
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    Text(style.0).font(.system(size: font * 1.13)).foregroundColor(color)
-                        .frame(width: style.0 == "✦" ? font * 0.68 : nil).minimumScaleFactor(1)
-                    Text(p["name"].string).fontWeight(.bold).offset(y: -0.5)
-                    if !p["plan"].string.isEmpty {
-                        Text(p["plan"].string).font(.system(size: font * 0.73, weight: .semibold)).foregroundColor(
-                            color
-                        )
-                        .padding(.horizontal, 8).padding(.vertical, 2).background(
-                            color.opacity(0.15), in: RoundedRectangle(cornerRadius: 7))
-                    }
-                    Spacer(minLength: 0)
-                    if let ts = p["updatedAt"].double {
-                        Text(duration(Date().timeIntervalSince1970 - ts / 1000) + " ago").offset(y: 1).font(
-                            .system(size: font * 0.73)
-                        )
-                        .foregroundColor(.panelDim)
-                    }
-                }.font(.system(size: font)).frame(height: max(19, (font * 1.2).rounded() + 1)).padding(
-                    .bottom, compact ? 2 : 0)
-                if limits.isEmpty {
-                    CardEmpty(p["error"].string.or("暂无数据"))
-                } else {
-                    rings(limits, color, compact, size, geo.size)
-                }
-                if !single && options["sessionDetails"].bool(true) && p["codex"] != .null && geo.size.height > 300 {
-                    details(p["codex"], base: base)
-                }
-                if geo.size.height > 175 && !p.first("extra", "error").isEmpty {
-                    HStack {
-                        Text(p["extra"].string).fontWeight(
-                            p["extra"].string.hasPrefix("Limit reached") ? .bold : .regular
-                        ).foregroundColor(
-                            p["extra"].string.hasPrefix("Limit reached") ? Color(panelHex: "f87171") : .panelMuted)
-                        Spacer()
-                        Text(p["error"].string).foregroundColor(.red)
-                    }.font(.system(size: 11)).frame(height: 14)
-                }
-            }.lineLimit(1).minimumScaleFactor(0.5).monospacedDigit()
-        }.padding(.horizontal, compact ? 11 : 15).padding(.vertical, compact ? 9 : 11)
-            .background(
-                Canvas { ctx, size in
-                    ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.primary.opacity(11.0 / 255)))
-                    ctx.withCGContext { c in
-                        let tint = UIColor(color)
-                        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-                            let gradient = CGGradient(
-                                colorsSpace: space,
-                                colors: [
-                                    tint.withAlphaComponent(0.13).cgColor, tint.withAlphaComponent(0).cgColor,
-                                ] as CFArray, locations: [0, 1])
-                        else { return }
-                        c.translateBy(x: size.width / 2, y: 1)
-                        c.scaleBy(x: max(1, size.width - 2) * 0.63, y: max(1, size.height - 2) * 0.49)
-                        c.drawRadialGradient(
-                            gradient, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 1, options: [])
-                    }
-                }
-            ).clipShape(shape).overlay(
-                shape.strokeBorder(Color.primary.opacity(20.0 / 255)))
-    }
+    @Environment(\.dinggaoStage) private var stage
 
-    private func rings(_ limits: [Value], _ color: Color, _ compact: Bool, _ size: CGFloat, _ card: CGSize) -> some View
-    {
-        GeometryReader { geo in
-            let stacked = !compact && card.width <= card.height * 0.75
-            let cols = stacked ? 1 : (compact && card.width < card.height * 2 ? 2 : limits.count)
-            let rows = (limits.count + cols - 1) / cols
-            let gap: CGFloat = compact ? 14 : min(28, max(6, min(card.width, card.height) * 0.03))
-            let w = max(1, (geo.size.width + gap) / CGFloat(cols) - gap)
-            let h = max(
-                1,
-                min(
-                    stacked ? w + 69 : CGFloat.infinity,
-                    (geo.size.height + (compact ? 6 : 0)) / CGFloat(rows) - (compact ? 6 : 0)))
-            VStack(spacing: compact ? 6 : 0) {
-                ForEach(0..<rows, id: \.self) { row in
-                    HStack(spacing: gap) {
-                        ForEach(0..<cols, id: \.self) { col in
-                            let i = row * cols + col
-                            if i < limits.count {
-                                ring(limits[i], color, compact, size, card.height, stacked).frame(width: w, height: h)
-                            }
-                        }
-                    }
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.padding(.top, compact ? 2 : 6).padding(.bottom, compact ? 2 : 0)
-    }
-    private func ring(_ limit: Value, _ color: Color, _ compact: Bool, _ size: CGFloat, _ h: CGFloat, _ stacked: Bool)
-        -> some View
-    {
-        let now = Date()
-        let pct = limit["percent"].double ?? 0
-        let win = limit["windowSec"].double ?? 0
-        let reset = limit["resetsAt"].double.map { Date(timeIntervalSince1970: $0 / 1000) }
-        let left = reset?.timeIntervalSince(now) ?? 0
-        let elapsed = win > 0 && reset != nil ? min(1, max(0, 1 - left / win)) : nil
-        let shade =
-            pct >= 95 || limit["severity"].string == "critical"
-            ? Color(panelHex: "ef4444")
-            : pct >= 80 || limit["severity"].string == "warning" ? Color(panelHex: "f59e0b") : color
-        let label = limit["label"].string.replacingOccurrences(of: "5-hour", with: "5小时").replacingOccurrences(
-            of: "Weekly", with: "每周")
-        return VStack(spacing: 0) {
-            GeometryReader { geo in
-                let d = min(geo.size.height, geo.size.width)
-                ZStack {
-                    Canvas { context, size in
-                        let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                        let radius = d * 0.42
-                        let style = StrokeStyle(lineWidth: d * 0.09, lineCap: .round)
-                        func arc(_ fraction: Double) -> Path {
-                            var path = Path()
-                            path.addArc(
-                                center: center, radius: radius, startAngle: .degrees(-90),
-                                endAngle: .degrees(360 * fraction - 90), clockwise: false)
-                            return path
-                        }
-                        context.stroke(arc(1), with: .color(.primary.opacity(20.0 / 255)), style: style)
-                        if pct > 0 { context.stroke(arc(min(1, pct / 100)), with: .color(shade), style: style) }
-                        if let elapsed {
-                            context.translateBy(x: center.x, y: center.y)
-                            context.rotate(by: .degrees(360 * elapsed))
-                            var mark = Path()
-                            mark.move(to: CGPoint(x: 0, y: -radius - d * 0.07))
-                            mark.addLine(to: CGPoint(x: 0, y: -radius + d * 0.07))
-                            context.stroke(
-                                mark, with: .color(.primary.opacity(0.85)),
-                                style: StrokeStyle(lineWidth: d * 0.025, lineCap: .round))
-                        }
-                    }.frame(width: d, height: d)
-                    HStack(spacing: 1) {
-                        Text(limit["percent"].double == nil ? "—" : String(format: "%.0f", pct)).kerning(-0.0042 * d)
-                            .offset(x: 0.5)
-                            .font(.system(size: max(12, d * 0.21), weight: .medium))
-                        Text("%").font(.system(size: max(6, d * 0.0945), weight: .medium)).foregroundColor(.panelMuted)
-                    }
-                }.frame(width: d * 0.84, height: d * 0.84).position(x: geo.size.width / 2, y: geo.size.height / 2)
-            }
-            if h > 120 {
-                VStack(spacing: 0) {
-                    Text(label).font(.system(size: compact ? size : size * 1.08, weight: .semibold)).frame(
-                        height: compact ? ceil(size * 1.24) : ceil(size * 1.08 * 1.24))
-                    if h > 175 && !compact && p["id"].string == "codex" {
-                        Text(String(format: "剩余 %.0f%%", max(0, 100 - pct))).fontWeight(.semibold).foregroundColor(
-                            Color(panelHex: "86efac")
-                        )
-                        .frame(height: 14)
-                    }
-                    if h > 175, let reset {
-                        Text(resetTime(reset, now) + " · " + duration(left) + "后").font(
-                            .system(size: compact ? size * 0.92 : size)
-                        ).foregroundColor(compact ? .panelDim : .panelMuted).frame(
-                            height: (size * (compact ? 1.15 : 1.25)).rounded())
-                    } else if h > 175 && !limit["resetDescription"].string.isEmpty {
-                        Text(limit["resetDescription"].string).foregroundColor(.panelMuted)
-                    }
-                    if h > 230, !compact, let elapsed {
-                        let untilFull = (100 - pct) * win * elapsed / max(1, pct)
-                        let fast = elapsed >= 0.04 && pct >= 1 && untilFull < left
-                        let calm = elapsed < 0.04 || pct < 1 || pct - elapsed * 100 < -10
-                        let early = pct - elapsed * 100 > 10
-                        Text(
-                            pct >= 100
-                                ? "已达上限"
-                                : fast
-                                    ? "按当前速率：" + duration(untilFull) + "后用尽" : calm ? "余量充足" : early ? "使用较快" : "进度正常"
-                        )
-                        .foregroundColor(
-                            fast || pct >= 100
-                                ? Color(panelHex: "f87171")
-                                : calm ? Color(panelHex: "86efac") : early ? Color(panelHex: "fbbf24") : .panelMuted
-                        ).frame(height: 14).padding(.top, 2)
-                    } else if h > 230, !compact, let expected = limit["expectedPercent"].double {
-                        Text(String(format: "预期 %.0f%%", expected))
-                    }
-                }.font(.system(size: size)).padding(.top, compact ? 2 : size * 0.35).padding(.bottom, stacked ? 6 : 0)
-            }
-        }
-    }
-    private func duration(_ seconds: Double) -> String {
-        let mins = max(0, Int(exactly: (seconds / 60).rounded()) ?? 0)
-        if mins >= 1440 { return "\(mins/1440) 天 \(mins/60%24) 小时" }
-        if mins >= 60 { return "\(mins/60) 小时 \(mins%60) 分钟" }
-        return "\(mins) 分钟"
-    }
-    private func resetTime(_ date: Date, _ now: Date) -> String {
+    private static let sameDayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm" : "EEE HH:mm"
-        return f.string(from: date)
-    }
-    private func tokens(_ v: Value) -> String {
-        guard let n = v.double else { return "—" }
-        if n >= 1e6 { return String(format: "%.1fM", n / 1e6) }
-        if n >= 1e3 { return String(format: "%.1fk", n / 1e3) }
-        return v.string
-    }
-    @ViewBuilder
-    private func details(_ c: Value, base: CGFloat) -> some View {
-        let font = min(14, max(10.5, 5 + base * 0.015))
-        let line = (font * 1.24).rounded()
-        let model = !c["model"].string.isEmpty
-        let total = c["totalTokens"].double != nil
-        let breakdown = c["totalInput"].double != nil || c["totalOutput"].double != nil
-        let context = c["lastInput"].double != nil && (c["contextWindow"].double ?? 0) > 0
-        if model || total || breakdown || context {
-            VStack(alignment: .leading, spacing: 2) {
-                if model {
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let otherDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "EEE HH:mm"
+        return f
+    }()
+
+    var body: some View {
+        let limits = PanelRuntime.quotaLimits(p, index: single ? options["limit"].int() : nil)
+        let horizontal = DinggaoQuotaFormat.prefersHorizontalMeters(limitCount: limits.count, isSingleWidget: single)
+        let symbolName = DinggaoProviderEmblem.systemSymbol(for: p["id"].string)
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let now = Date()
+
+        GeometryReader { geo in
+            let hPad: CGFloat = min(18, max(12, geo.size.width * 0.036))
+            let vPad: CGFloat = min(16, max(11, geo.size.height * 0.032))
+            let hasCriticalExtra = p["extra"].string.lowercased().contains("limit reached") || !p["error"].string.isEmpty
+
+            VStack(alignment: .leading, spacing: 0) {
+                // Provider Architectural Header (Monochrome SF Symbol emblem + bold title + clean plan badge + Chinese age)
+                HStack(spacing: 9) {
+                    Image(systemName: symbolName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(stage.focalAccent)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(stage.insetSurface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(stage.hairline, lineWidth: 0.75)
+                        )
+
+                    Text(p["name"].string.or(p["id"].string))
+                        .font(.system(size: min(19, max(15, geo.size.width * 0.038)), weight: .semibold))
+                        .foregroundColor(stage.inkPrimary)
+                        .lineLimit(1)
+
+                    let plan = p["plan"].string
+                    if !plan.isEmpty && plan.lowercased() != p["name"].string.lowercased() {
+                        Text(plan)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(stage.focalAccent)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.10))
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(stage.focalAccent.opacity(stage.isDark ? 0.30 : 0.22), lineWidth: 0.75)
+                            )
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let ts = p["updatedAt"].double {
+                        Text(DinggaoQuotaFormat.relativeAge(now.timeIntervalSince1970 - ts / 1000.0))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(stage.inkTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.bottom, horizontal ? 12 : 8)
+
+                // Adaptive Scheme C Body: 1-3 limits -> #84/#04 Radial Dials | 4+ limits -> Monthly Budget Cap Meters
+                if limits.isEmpty {
+                    CardEmpty(p["error"].string.or("暂无数据"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if horizontal {
+                    horizontalMeters(limits, now: now)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                } else {
+                    radialDials(limits, now: now, cardSize: geo.size)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                // Codex Local Session Context Window Meter Footer
+                if !single && options["sessionDetails"].bool(true) && p["codex"] != .null && geo.size.height > 290 {
+                    DinggaoCodexSessionFooter(codex: p["codex"])
+                }
+
+                // Footer extra / error notice strip
+                if geo.size.height > 175 && !p.first("extra", "error").isEmpty {
                     HStack(spacing: 6) {
-                        Text("最近本地会话")
-                        Spacer(minLength: 0)
-                        Text(joined(c["model"].string, c["effort"].string)).fontWeight(.semibold).foregroundColor(
-                            .panelText)
-                    }.frame(height: line)
+                        if hasCriticalExtra {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(stage.danger)
+                        }
+                        if !p["extra"].string.isEmpty {
+                            Text(p["extra"].string)
+                                .font(.system(size: 11.5, weight: hasCriticalExtra ? .semibold : .medium))
+                                .foregroundColor(hasCriticalExtra ? stage.danger : stage.inkSecondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        Spacer(minLength: 4)
+                        if !p["error"].string.isEmpty {
+                            Text(p["error"].string)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(stage.danger)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.top, 8)
                 }
-                if total {
-                    HStack(spacing: 6) {
-                        Text("会话 Token 数")
-                        Spacer(minLength: 0)
-                        Text(tokens(c["totalTokens"])).fontWeight(.semibold).foregroundColor(.panelText)
-                    }.frame(height: line)
-                }
-                if breakdown {
-                    Text(
-                        "输入 \(tokens(c["totalInput"])) · 输出 \(tokens(c["totalOutput"])) · 缓存 \(tokens(c["totalCached"])) · 推理 \(tokens(c["totalReasoning"]))"
-                    )
-                    .frame(height: line)
-                }
-                if context {
-                    Text("上次输入 \(tokens(c["lastInput"])) / \(tokens(c["contextWindow"]))（上下文容量）").frame(height: line)
-                }
-            }.font(.system(size: font)).foregroundColor(.panelMuted).minimumScaleFactor(1).lineLimit(1)
-                .padding(.top, 6).padding(.bottom, 5).frame(maxWidth: .infinity, alignment: .leading)
-                .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(20.0 / 255)).frame(height: 1) }
-                .padding(.top, 6)
+            }
+            .padding(.horizontal, hPad)
+            .padding(.vertical, vPad)
         }
+        .background(shape.fill(stage.surface))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(stage.hairline, lineWidth: 0.85))
+        .overlay(alignment: .top) {
+            if stage.isDark {
+                LinearGradient(
+                    colors: [.clear, stage.specularTop, .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(height: 0.85)
+                .padding(.horizontal, 18)
+                .allowsHitTesting(false)
+            }
+        }
+        .shadow(
+            color: (stage.isDark || stage.noShadows) ? .clear : Color(panelHex: "0F172A").opacity(0.055),
+            radius: 14, x: 0, y: 6
+        )
+        .shadow(
+            color: (stage.isDark || stage.noShadows) ? .clear : Color(panelHex: "2563EB").opacity(0.05),
+            radius: 8, x: 0, y: 2
+        )
+    }
+
+    private func radialDials(_ limits: [Value], now: Date, cardSize: CGSize) -> some View {
+        let stacked = cardSize.width <= cardSize.height * 0.72 && limits.count > 1
+        let gap: CGFloat = min(22, max(10, cardSize.width * 0.032))
+
+        return Group {
+            if stacked {
+                VStack(spacing: gap) {
+                    ForEach(limits.indices, id: \.self) { i in
+                        dialItem(limits[i], now: now, showDetails: cardSize.height > 200)
+                    }
+                }
+            } else {
+                HStack(spacing: gap) {
+                    ForEach(limits.indices, id: \.self) { i in
+                        dialItem(limits[i], now: now, showDetails: cardSize.height > 175)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
+        }
+    }
+
+    private func dialItem(_ limit: Value, now: Date, showDetails: Bool) -> some View {
+        let info = evaluateLimit(limit, now: now)
+        let secondaryHint: String? = {
+            if let pct = info.percent, pct.isFinite, p["id"].string.lowercased().hasPrefix("codex") {
+                let clamped = min(100, max(0, pct))
+                return String(format: "剩余 %.0f%%", max(0, 100 - clamped))
+            }
+            if let expected = limit["expectedPercent"].double {
+                return String(format: "预期 %.0f%%", expected)
+            }
+            return nil
+        }()
+
+        return DinggaoQuotaArcDial(
+            label: info.label,
+            percent: info.percent,
+            elapsedFraction: info.elapsed,
+            severity: info.severity,
+            statusText: info.statusText,
+            resetLine: info.resetLine,
+            secondaryHint: secondaryHint,
+            showDetails: showDetails
+        )
+    }
+
+    private func horizontalMeters(_ limits: [Value], now: Date) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 10) {
+                ForEach(limits.indices, id: \.self) { i in
+                    let info = evaluateLimit(limits[i], now: now)
+                    DinggaoQuotaCapMeterRow(
+                        label: info.label,
+                        percent: info.percent,
+                        elapsedFraction: info.elapsed,
+                        severity: info.severity,
+                        statusText: info.statusText,
+                        resetLine: info.resetLine
+                    )
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private struct EvaluatedLimit {
+        let label: String
+        let percent: Double?
+        let elapsed: Double?
+        let severity: DinggaoQuotaSeverity
+        let statusText: String
+        let resetLine: String
+    }
+
+    private func evaluateLimit(_ limit: Value, now: Date) -> EvaluatedLimit {
+        let label = DinggaoQuotaFormat.localizeLimitLabel(limit["label"].string)
+        let pct = limit["percent"].double
+        let win = limit["windowSec"].double
+        let resetDate = limit["resetsAt"].double.map { Date(timeIntervalSince1970: $0 / 1000.0) }
+        let remaining = resetDate?.timeIntervalSince(now)
+        let severity = DinggaoQuotaSeverity.evaluate(percent: pct, serverSeverity: limit["severity"].string)
+        let (elapsed, pace) = DinggaoQuotaPace.evaluate(
+            percent: pct,
+            windowSeconds: win,
+            remainingSeconds: remaining
+        )
+
+        let statusText: String = {
+            switch pace {
+            case .exhausted: return "已达上限"
+            case .burningFast(let untilFull): return "\(DinggaoQuotaFormat.duration(untilFull))后用尽"
+            case .fast: return "使用较快"
+            case .onTrack:
+                switch severity {
+                case .critical: return "接近上限"
+                case .warning: return "用量偏高"
+                case .normal: return "进度正常"
+                }
+            case .comfortable:
+                switch severity {
+                case .critical: return "接近上限"
+                case .warning: return "用量偏高"
+                case .normal: return "余量充足"
+                }
+            case .unknown:
+                switch severity {
+                case .critical: return "接近上限"
+                case .warning: return "用量偏高"
+                case .normal: return ""
+                }
+            case .idle: return pct == nil ? "暂无数据" : "待机空闲"
+            }
+        }()
+
+        let resetLine: String = {
+            if let resetDate, let remaining {
+                let fmt = Calendar.current.isDate(resetDate, inSameDayAs: now)
+                    ? Self.sameDayFormatter
+                    : Self.otherDayFormatter
+                return "\(fmt.string(from: resetDate)) · \(DinggaoQuotaFormat.duration(remaining))后"
+            }
+            return limit["resetDescription"].string
+        }()
+
+        return EvaluatedLimit(
+            label: label,
+            percent: pct,
+            elapsed: elapsed,
+            severity: severity,
+            statusText: statusText,
+            resetLine: resetLine
+        )
     }
 }

@@ -8,6 +8,9 @@ struct DinggaoStage: Equatable {
     let resolution: DinggaoThemeResolution
     let increasedContrast: Bool
     let reduceTransparency: Bool
+    let noShadows: Bool
+
+    static let sharedRGBColorSpace = CGColorSpaceCreateDeviceRGB()
 
     var isDark: Bool { resolution.isDark }
     var colorScheme: ColorScheme { isDark ? .dark : .light }
@@ -37,7 +40,11 @@ struct DinggaoStage: Equatable {
     }
     var focalGlow: Color { Color(panelHex: resolution.focalGlowHex) }
     var focalDeep: Color { isDark ? Color(panelHex: "2563EB") : Color(panelHex: "1D4ED8") }
-    var danger: Color { Color(panelHex: resolution.dangerHex) }
+    var danger: Color {
+        if !isDark && increasedContrast { return Color(panelHex: "991B1B") }
+        if isDark && increasedContrast { return Color(panelHex: "FECACA") }
+        return Color(panelHex: resolution.dangerHex)
+    }
 
     var hairline: Color {
         let alpha: Double = increasedContrast ? (isDark ? 0.24 : 0.22) : (isDark ? 0.10 : 0.09)
@@ -66,18 +73,24 @@ struct DinggaoStage: Equatable {
     }
     var uiFocalGlow: UIColor { UIColor(panelHex: resolution.focalGlowHex) }
     var uiFocalDeep: UIColor { UIColor(panelHex: isDark ? "2563EB" : "1D4ED8") }
-    var uiDanger: UIColor { UIColor(panelHex: resolution.dangerHex) }
+    var uiDanger: UIColor {
+        if !isDark && increasedContrast { return UIColor(panelHex: "991B1B") }
+        if isDark && increasedContrast { return UIColor(panelHex: "FECACA") }
+        return UIColor(panelHex: resolution.dangerHex)
+    }
 
     static func resolve(
         themeName: String,
         systemScheme: ColorScheme,
         increasedContrast: Bool = false,
-        reduceTransparency: Bool = false
+        reduceTransparency: Bool = false,
+        noShadows: Bool = false
     ) -> DinggaoStage {
         DinggaoStage(
             resolution: DinggaoThemeResolution.resolve(themeName: themeName, systemIsDark: systemScheme == .dark),
             increasedContrast: increasedContrast,
-            reduceTransparency: reduceTransparency
+            reduceTransparency: reduceTransparency,
+            noShadows: noShadows
         )
     }
 
@@ -147,13 +160,32 @@ struct DinggaoSurfaceChrome: ViewModifier {
                 )
             )
             .shadow(
-                color: (!stage.isDark && !suppressShadow) ? Color(panelHex: "0F172A").opacity(0.055) : .clear,
+                color: (!stage.isDark && !suppressShadow && !stage.noShadows) ? Color(panelHex: "0F172A").opacity(0.055) : .clear,
                 radius: 14, x: 0, y: 6
             )
             .shadow(
-                color: (!stage.isDark && !suppressShadow) ? Color(panelHex: "2563EB").opacity(0.06) : .clear,
+                color: (!stage.isDark && !suppressShadow && !stage.noShadows) ? Color(panelHex: "2563EB").opacity(0.06) : .clear,
                 radius: 8, x: 0, y: 2
             )
+    }
+}
+
+/// Weak-target `CADisplayLink` trampoline that breaks the `RunLoop -> CADisplayLink -> UIView` retain cycle.
+final class DinggaoWeakDisplayLinkProxy: NSObject {
+    private weak var target: AnyObject?
+    private let selector: Selector
+
+    init(target: AnyObject, selector: Selector) {
+        self.target = target
+        self.selector = selector
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let target else {
+            link.invalidate()
+            return
+        }
+        _ = target.perform(selector, with: link)
     }
 }
 

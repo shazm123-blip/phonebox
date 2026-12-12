@@ -24,6 +24,7 @@ extension String {
     @Published private(set) var config = Value.null
     @Published private(set) var connection = "连接中"
     @Published var selected = ""
+    private(set) var transitionForward = true
     @Published var paused = false
     @Published private(set) var night = false
     private var awakeUntil = Date.distantPast
@@ -198,8 +199,13 @@ extension String {
     }
 
     func touch() { lastTouch = Date() }
-    func select(_ id: String, manual: Bool = true) {
-        guard pages.contains(where: { $0.id == id }) else { return }
+    func select(_ id: String, manual: Bool = true, forward: Bool? = nil) {
+        guard let nextIndex = pages.firstIndex(where: { $0.id == id }) else { return }
+        if let forward {
+            transitionForward = forward
+        } else if let currentIndex = pages.firstIndex(where: { $0.id == selected }), currentIndex != nextIndex {
+            transitionForward = nextIndex > currentIndex
+        }
         if manual {
             touch()
             held = nil

@@ -164,7 +164,7 @@ struct MediaCard: View {
                 }
 
                 if showSeek {
-                    TimelineView(.periodic(from: .now, by: 1)) { clock in
+                    TimelineView(.periodic(from: .now, by: playing ? 1 : 60)) { clock in
                         DinggaoVernierSeekBar(
                             positionMs: position(clock.date),
                             durationMs: duration,
@@ -302,7 +302,8 @@ struct MediaCard: View {
                     title: m["title"].string.or("暂无播放内容"),
                     pointSize: titlePt,
                     centered: centered,
-                    availableWidth: textWidth
+                    availableWidth: textWidth,
+                    inkPrimaryHex: stage.resolution.inkPrimaryHex
                 )
                 .equatable()
 
@@ -325,6 +326,7 @@ struct MediaCard: View {
                 .tracking(1.1)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(stage.inkSecondary)
+                .lineLimit(1)
             if multiplePlayers {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 10.5, weight: .semibold))
@@ -341,9 +343,10 @@ struct MediaCard: View {
                 model.send("media/select?step=1")
             } label: {
                 label
-                    .frame(minHeight: 32)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
+            .padding(.vertical, -10)
             .accessibilityLabel("切换播放器，当前 \(appName)")
         } else {
             label
@@ -411,10 +414,12 @@ private struct TrackTitle: View, Equatable {
     let title: String
     let pointSize: CGFloat
     let centered: Bool
+    let availableWidth: CGFloat
+    let inkPrimaryHex: String
     @Environment(\.dinggaoStage) private var stage
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.title == rhs.title && lhs.pointSize == rhs.pointSize && lhs.centered == rhs.centered
-            && lhs.availableWidth == rhs.availableWidth
+            && lhs.availableWidth == rhs.availableWidth && lhs.inkPrimaryHex == rhs.inkPrimaryHex
     }
     private func attributedTitle(_ attributes: [NSAttributedString.Key: Any]) -> NSAttributedString {
         let string = NSMutableAttributedString(string: title, attributes: attributes)
@@ -480,5 +485,4 @@ private struct TrackTitle: View, Equatable {
         }.frame(height: leading * (width > availableWidth ? 2 : 1))
             .accessibilityElement(children: .ignore).accessibilityLabel(title)
     }
-    let availableWidth: CGFloat
 }

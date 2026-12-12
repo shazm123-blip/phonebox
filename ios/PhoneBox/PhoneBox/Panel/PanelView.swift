@@ -15,18 +15,23 @@ extension Color {
 
 struct PanelView: View {
     @StateObject private var model: PanelModel
+    private var onOpenOptions: (() -> Void)? = nil
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var artworkColor = Color(panelHex: "38BDF8")
     @State private var shift = CGSize.zero
     private let heartbeat = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     init(
         computer: PairedComputer, others: [PairedComputer], preferred: PairedComputer?, usb: USBLink,
-        onSwitch: @escaping @MainActor (String, PairedComputer) -> Void, onSelect: @escaping @MainActor (String) -> Void
+        onSwitch: @escaping @MainActor (String, PairedComputer) -> Void,
+        onSelect: @escaping @MainActor (String) -> Void,
+        onOpenOptions: (() -> Void)? = nil
     ) {
+        self.onOpenOptions = onOpenOptions
         _model = StateObject(
             wrappedValue: PanelModel(
                 computer: computer, others: others, preferred: preferred,
@@ -38,7 +43,8 @@ struct PanelView: View {
             themeName: model.display["theme"].string,
             systemScheme: systemScheme,
             increasedContrast: colorSchemeContrast == .increased,
-            reduceTransparency: reduceTransparency
+            reduceTransparency: reduceTransparency,
+            noShadows: model.display["noShadows"].bool()
         )
     }
     private var background: Color { stage.background }
@@ -56,40 +62,76 @@ struct PanelView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                background.ignoresSafeArea()
-                PanelGlow(
-                    model: model, media: model.feed("media"), tint: $artworkColor, accent: accent,
-                    background: background
-                ).offset(shift)
-                if let page = model.pages.first(where: { $0.id == model.selected }) {
-                    let picture = page.raw["photoBg"]["enabled"].bool() && page.raw["pictureRev"] != .null
-                    let rev = picture ? page.raw["pictureRev"] : model.config["wallpaperRev"]
-                    if rev != .null {
-                        let prefix = picture ? "wallpaper?page=" + page.id.encoded + "&v=" : "wallpaper?v="
-                        let settings = picture ? page.raw["photoBg"] : model.display["wallpaper"]
-                        AgentPicture(client: model.client, path: prefix + rev.string.encoded, symbol: "")
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .blur(radius: min(20, max(0, settings["blur"].double ?? 0)))
-                            .overlay(background.opacity(min(0.9, max(0, (settings["dim"].double ?? 45) / 100))))
-                            .allowsHitTesting(false)
-                    }
-                }
                 if model.pages.isEmpty {
-                    VStack(spacing: 14) {
-                        Image(systemName: "desktopcomputer").font(.largeTitle).foregroundColor(accent)
-                        Text(model.computers[0].name).font(.title2.bold())
-                        Text(model.config == .null ? model.connection : "请在电脑上启用一个面板页面").foregroundStyle(.secondary)
-                        Button("重新连接") { model.refresh() }.buttonStyle(.bordered)
-                    }
-                } else {
-                    VStack(spacing: 0) {
-                        PanelPager(model: model)
-                        if model.display["pageBar"].string == "bar" {
-                            navigation
+                    ZStack(alignment: .topTrailing) {
+                        VStack(spacing: 14) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 36, weight: .light))
+                                .foregroundColor(stage.focalAccent)
+                            Text(model.computers[0].name)
+                                .font(.title2.weight(.semibold))
+                                .foregroundColor(stage.inkPrimary)
+                            Text(model.config == .null ? model.connection : "请在电脑上启用一个面板页面")
+                                .font(.callout)
+                                .foregroundColor(stage.inkSecondary)
+                            HStack(spacing: 12) {
+                                Button("重新连接") { model.refresh() }
+                                    .buttonStyle(.bordered)
+                                    .frame(minHeight: 44)
+                                if let onOpenOptions {
+                                    Button("已配对电脑", action: onOpenOptions)
+                                        .buttonStyle(.bordered)
+                                        .frame(minHeight: 44)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if let onOpenOptions {
+                            DinggaoFloatingOptionsButton(action: onOpenOptions)
+                                .padding(.top, 8)
+                                .padding(.trailing, 10)
                         }
                     }
-                    .overlay(alignment: model.display["controlsTop"].bool() ? .top : .bottom) {
-                        if !["hidden", "bar"].contains(model.display["pageBar"].string) { dots(width: geo.size.width) }
+                } else {
+                    let pageBarMode = model.display["pageBar"].string
+                    let controlsTop = model.display["controlsTop"].bool()
+                    let showDock = !["hidden", "bar"].contains(pageBarMode)
+
+                    VStack(spacing: 0) {
+                        if showDock && controlsTop {
+                            DinggaoMorphPaginationDock(
+                                model: model,
+                                onOpenOptions: onOpenOptions,
+                                availableWidth: geo.size.width
+                            )
+                            .padding(.top, 2)
+                        }
+
+                        PanelPager(
+                            model: model,
+                            compactTop: showDock && controlsTop,
+                            compactBottom: (showDock && !controlsTop) || pageBarMode == "bar"
+                        )
+
+                        if pageBarMode == "bar" {
+                            navigation
+                        } else if showDock && !controlsTop {
+                            DinggaoMorphPaginationDock(
+                                model: model,
+                                onOpenOptions: onOpenOptions,
+                                availableWidth: geo.size.width
+                            )
+                            .padding(.bottom, 2)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if pageBarMode == "hidden", let onOpenOptions {
+                            DinggaoFloatingOptionsButton(action: onOpenOptions)
+                                .opacity((stage.reduceTransparency || stage.increasedContrast) ? 1.0 : 0.75)
+                                .padding(.trailing, 12)
+                                .padding(.bottom, 8)
+                        }
                     }
                     .offset(shift)
                     .simultaneousGesture(TapGesture().onEnded { model.touch() })
@@ -108,10 +150,24 @@ struct PanelView: View {
                         .padding().frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
                     }.buttonStyle(.plain).accessibilityHint("点按唤醒面板")
                 }
-                if !model.notice.isEmpty {
-                    Text(model.notice).font(.callout).padding().background(.regularMaterial, in: Capsule())
-                        .padding().frame(maxHeight: .infinity, alignment: .top).allowsHitTesting(false)
+                VStack {
+                    if !model.notice.isEmpty {
+                        DinggaoNoticeToast(message: model.notice)
+                            .padding(.top, 12)
+                            .padding(.horizontal, 16)
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .move(edge: .top).combined(with: .opacity)
+                            )
+                    }
+                    Spacer(minLength: 0)
                 }
+                .animation(
+                    reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.34, dampingFraction: 0.78),
+                    value: model.notice
+                )
+                .allowsHitTesting(false)
                 if let item = model.approvals.first {
                     DecisionCard(item: item, model: model).id(item["id"].string)
                 }
@@ -124,6 +180,32 @@ struct PanelView: View {
                 model.viewport = $0
                 model.reportBattery()
             }
+        }
+        .background {
+            GeometryReader { fullGeo in
+                ZStack {
+                    background
+                    PanelGlow(
+                        model: model, media: model.feed("media"), tint: $artworkColor, accent: accent,
+                        background: background
+                    )
+                    .offset(shift)
+                    if let page = model.pages.first(where: { $0.id == model.selected }) {
+                        let picture = page.raw["photoBg"]["enabled"].bool() && page.raw["pictureRev"] != .null
+                        let rev = picture ? page.raw["pictureRev"] : model.config["wallpaperRev"]
+                        if rev != .null {
+                            let prefix = picture ? "wallpaper?page=" + page.id.encoded + "&v=" : "wallpaper?v="
+                            let settings = picture ? page.raw["photoBg"] : model.display["wallpaper"]
+                            AgentPicture(client: model.client, path: prefix + rev.string.encoded, symbol: "")
+                                .frame(width: fullGeo.size.width, height: fullGeo.size.height)
+                                .blur(radius: min(20, max(0, settings["blur"].double ?? 0)))
+                                .overlay(background.opacity(min(0.9, max(0, (settings["dim"].double ?? 45) / 100))))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
+            }
+            .ignoresSafeArea()
         }
         .environment(\.artworkColor, artworkColor)
         .environment(\.dinggaoStage, stage)
@@ -144,90 +226,80 @@ struct PanelView: View {
         }
     }
 
-    private func dots(width: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            if model.pages.count > 1 {
-                ForEach(model.pages) { page in
-                    let active = page.id == model.selected
-                    Button {
-                        model.select(page.id)
-                    } label: {
-                        Capsule().fill(
-                            active && model.paused
-                                ? Color(panelHex: "f59e0b") : .primary.opacity(active ? 179.0 / 255 : 56.0 / 255)
-                        )
-                        .frame(width: active ? 16 : 6, height: 6)
-                        .background {
-                            if active && !model.display["noShadows"].bool() {
-                                RoundedRectangle(cornerRadius: 11, style: .circular)
-                                    .fill(Color(panelHex: "22c55e").opacity(0.7)).frame(width: 24, height: 22)
-                                    .blur(radius: 4)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 11, style: .circular).blendMode(.destinationOut)
-                                    )
-                                    .compositingGroup()
-                            }
-                        }
-                        .frame(
-                            width: min(24, max(10, (width - 96) / CGFloat(max(1, model.pages.count)))), height: 22
-                        )
-                        .contentShape(Rectangle())
-                    }.accessibilityLabel(page.title).accessibilityAddTraits(active ? .isSelected : [])
-                }
-            }
-            Menu {
-                ForEach(model.pages) { p in Button(p.title) { model.select(p.id) } }
-                Button("刷新面板") { model.refresh() }
-            } label: {
-                PanelGlyph.pages.fill(Color.primary.opacity(0.5)).frame(width: 10, height: 10).frame(
-                    width: 22, height: 22
-                ).contentShape(Rectangle())
-            }.padding(.leading, 4).padding(.trailing, 2).accessibilityLabel("页面 · " + model.connection)
-            if model.display["rotationEnabled"].bool() {
-                Button {
-                    model.paused.toggle()
-                } label: {
-                    (model.paused ? PanelGlyph.play : .pause).fill(
-                        model.paused ? Color(panelHex: "f59e0b") : .primary.opacity(0.65)
-                    ).frame(width: 10, height: 10).frame(width: 22, height: 20)
-                        .contentShape(Rectangle())
-                }.accessibilityLabel(model.paused ? "继续轮播" : "暂停轮播")
-            }
-        }.buttonStyle(.plain)
-            .padding(.leading, 5).padding(.trailing, model.display["rotationEnabled"].bool() ? 7 : 11).frame(height: 24)
-            .background(model.paused ? Color(panelHex: "141008").opacity(0.78) : .clear, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color(panelHex: "f59e0b").opacity(model.paused ? 0.55 : 0)))
-    }
-
     private var navigation: some View {
         HStack(spacing: 6) {
             Menu {
                 ForEach(model.pages) { p in Button(p.title) { model.select(p.id) } }
+                Divider()
                 Button("刷新面板") { model.refresh() }
             } label: {
                 Label(model.connection, systemImage: model.connection == "USB" ? "cable.connector" : "wifi")
-                    .font(.caption.weight(.medium)).foregroundColor(model.connection == "离线" ? .orange : .secondary)
-                    .frame(minWidth: 64, minHeight: 44)
+                    .font(.caption.weight(.medium))
+                    .foregroundColor(model.connection == "离线" ? stage.danger : stage.inkSecondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 58, minHeight: 44)
             }
-            Spacer(minLength: 0)
             if model.pages.count > 1 {
-                ForEach(model.pages.prefix(7)) { page in
-                    Button {
-                        model.select(page.id)
-                    } label: {
-                        Text(page.title).font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.7)
-                            .foregroundColor(model.selected == page.id ? .accentColor : .secondary).frame(minHeight: 44)
-                    }.accessibilityLabel(page.title).accessibilityAddTraits(
-                        page.id == model.selected ? .isSelected : [])
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(model.pages) { page in
+                            let active = model.selected == page.id
+                            Button {
+                                model.select(page.id)
+                            } label: {
+                                Text(page.title)
+                                    .font(.caption.weight(active ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundColor(active ? stage.focalAccent : stage.inkSecondary)
+                                    .padding(.horizontal, 10)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel(page.title)
+                            .accessibilityAddTraits(active ? .isSelected : [])
+                        }
+                    }
+                    .frame(minWidth: 0)
                 }
+                .frame(maxWidth: .infinity)
+            } else {
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
-            Button {
-                model.paused.toggle()
-            } label: {
-                Image(systemName: model.paused ? "play.fill" : "pause.fill").frame(width: 56, height: 44)
-            }.accessibilityLabel(model.paused ? "继续轮播" : "暂停轮播")
-        }.padding(.horizontal, 16)
+            let showPause =
+                model.display["rotationEnabled"].bool()
+                || model.display["idleReturnSec"].int(90) > 0
+                || model.paused
+            if showPause {
+                Button {
+                    model.paused.toggle()
+                } label: {
+                    Image(systemName: model.paused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(model.paused ? stage.focalAccent : stage.inkSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(model.paused ? "继续自动切换" : "暂停自动切换")
+            }
+            if let onOpenOptions {
+                Button(action: onOpenOptions) {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(stage.inkSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("已配对电脑")
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .background(stage.surface.opacity(stage.reduceTransparency ? 1.0 : 0.88))
+        .overlay(alignment: .top) {
+            Rectangle().fill(stage.hairline).frame(height: 0.75)
+        }
     }
 }
 
@@ -253,14 +325,16 @@ extension View {
 
 private struct PanelPager: View {
     @ObservedObject var model: PanelModel
+    var compactTop = false
+    var compactBottom = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var controls: [CGRect] = []
-    @State private var forward = true
 
     var body: some View {
+        let forward = model.transitionForward
         ZStack {
             if let page = model.pages.first(where: { $0.id == model.selected }) {
-                NativePage(page: page, model: model)
+                NativePage(page: page, model: model, compactTop: compactTop, compactBottom: compactBottom)
                     .id(page.id)
                     .transition(.asymmetric(
                         insertion: .move(edge: forward ? .trailing : .leading),
@@ -273,16 +347,18 @@ private struct PanelPager: View {
         .onPreferenceChange(PanelDragRegions.self) { controls = $0 }
         .simultaneousGesture(
             DragGesture(minimumDistance: 12, coordinateSpace: .global)
-                .onChanged { value in
+                .onChanged { _ in
                     model.touch()
-                    if value.translation.width != 0 { forward = value.translation.width < 0 }
                 }
                 .onEnded { value in
                     guard !model.night, !controls.contains(where: { $0.contains(value.startLocation) }),
                         let id = PanelPage.swipeDestination(in: model.pages, from: model.selected,
                             horizontal: value.translation.width, vertical: value.translation.height)
                     else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { model.select(id) }
+                    let swipeForward = value.translation.width < 0
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                        model.select(id, forward: swipeForward)
+                    }
                 }
         )
     }
@@ -322,6 +398,8 @@ private struct NativePage: View {
 
     let page: PanelPage
     @ObservedObject var model: PanelModel
+    var compactTop = false
+    var compactBottom = false
 
     var body: some View {
         GeometryReader { geo in
@@ -331,6 +409,7 @@ private struct NativePage: View {
             let gap = CGFloat(min(24, max(0, page.raw["appearance"]["gap"].int(8))))
             let cw = (geo.size.width + gap) / CGFloat(layout.columns)
             let ch = (geo.size.height + gap) / CGFloat(layout.rows)
+            let noShadows = model.display["noShadows"].bool()
             ZStack(alignment: .topLeading) {
                 ForEach(layout.reflow(hidden: hidden)) { cell in
                     let left = edge(cw * CGFloat(cell.x))
@@ -340,33 +419,54 @@ private struct NativePage: View {
                     let h = max(1, edge(ch * CGFloat(cell.y + cell.height) - gap) - top)
                     let type = cell.widget["type"].string
                     let bare = [
-                        "clock", "analog", "wordclock", "button", "note", "pagebuttons", "label", "quotas", "processes",
+                        "clock", "analog", "wordclock", "button", "note", "pagebuttons", "label",
+                        "quotas", "quotaring", "codexbar", "processes", "topprocs",
                     ].contains(type)
                     let inset: CGFloat =
                         [
-                            "clock", "media", "processes", "quotas", "stat", "chart", "meters", "forecast", "sessions",
-                            "github",
+                            "clock", "media", "processes", "topprocs", "quotas", "quotaring", "codexbar",
+                            "stat", "chart", "meters", "forecast", "sessions", "github",
                         ].contains(type) ? 0 : min(16, min(w, h) * 0.075)
                     let radius = CGFloat(max(0, min(32, cell.widget["appearance"]["radius"].int(20))))
-                    let shape = RoundedRectangle(cornerRadius: bare ? 0 : radius, style: .circular)
-                    PanelWidget(widget: cell.widget, pageID: page.id, model: model)
-                        .environment(\.panelCellHeight, ["stat", "chart", "meters"].contains(type) ? rawHeight : nil)
-                        .id(cell.widget["type"].string)
-                        .padding(inset)
-                        .frame(width: w, height: h)
-                        .foregroundColor(.panelText)
-                        .background(bare ? Color.clear : fill)
-                        .clipShape(shape).overlay(
-                            shape.strokeBorder(bare ? Color.clear : Color.primary.opacity(20.0 / 255))
-                        )
-                        .opacity(hidden.contains(cell.id) ? 0 : 1)
-                        .allowsHitTesting(!hidden.contains(cell.id))
-                        .accessibilityHidden(hidden.contains(cell.id))
-                        .offset(x: left, y: top)
+                    let shape = RoundedRectangle(cornerRadius: bare ? 0 : radius, style: .continuous)
+                    Group {
+                        if bare {
+                            PanelWidget(widget: cell.widget, pageID: page.id, model: model)
+                                .environment(\.panelCellHeight, ["stat", "chart", "meters"].contains(type) ? rawHeight : nil)
+                                .id(cell.widget["type"].string)
+                                .padding(inset)
+                                .frame(width: w, height: h)
+                                .foregroundColor(stage.inkPrimary)
+                        } else {
+                            PanelWidget(widget: cell.widget, pageID: page.id, model: model)
+                                .environment(\.panelCellHeight, ["stat", "chart", "meters"].contains(type) ? rawHeight : nil)
+                                .id(cell.widget["type"].string)
+                                .padding(inset)
+                                .frame(width: w, height: h)
+                                .foregroundColor(stage.inkPrimary)
+                                .clipShape(shape)
+                                .background {
+                                    shape.fill(fill)
+                                        .shadow(
+                                            color: (stage.isDark || noShadows) ? .clear : Color(panelHex: "0F172A").opacity(0.055),
+                                            radius: 12, x: 0, y: 5
+                                        )
+                                }
+                                .overlay(
+                                    shape.strokeBorder(stage.hairline, lineWidth: 0.85)
+                                )
+                        }
+                    }
+                    .opacity(hidden.contains(cell.id) ? 0 : 1)
+                    .allowsHitTesting(!hidden.contains(cell.id))
+                    .accessibilityHidden(hidden.contains(cell.id))
+                    .offset(x: left, y: top)
                 }
             }.frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }.onPreferenceChange(HiddenPanelCards.self) { if hidden != $0 { hidden = $0 } }
-            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 17)
+            .padding(.horizontal, 14)
+            .padding(.top, compactTop ? 4 : 12)
+            .padding(.bottom, compactBottom ? 4 : 14)
     }
 }
 

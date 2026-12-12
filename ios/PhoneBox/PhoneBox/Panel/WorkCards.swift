@@ -6,149 +6,219 @@ struct WorkCard: View {
     @ObservedObject var feed: PanelFeed
     let model: PanelModel
     let options: Value
+    @Environment(\.dinggaoStage) private var stage
+    @Environment(\.scenePhase) private var scenePhase
     @State private var detail: Value?
+
     var body: some View {
         let github = type == "github"
-        let g = feed.value["github"]
-        let order = ["waiting", "failed", "busy", "shell", "completed", "stopped", "idle"]
-        let sessions = feed.value["sessions"].list.sorted {
-            let a = order.firstIndex(of: $0["status"].string) ?? order.count
-            let b = order.firstIndex(of: $1["status"].string) ?? order.count
-            return a == b ? $0["since"].int() > $1["since"].int() : a < b
-        }
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                PanelCaption(name: github ? "GitHub" : "会话", color: Color(panelHex: github ? "cbd5e1" : "d97757"))
-                if github {
-                    if !g["user"].string.isEmpty { Text("@" + g["user"].string).foregroundColor(.panelMuted) }
-                    Spacer()
-                    if g["notifications"].double != nil {
-                        Label(g["notifications"].string, systemImage: "bell").padding(.horizontal, 8).frame(height: 18)
-                            .background(
-                                Color.primary.opacity(20.0 / 255),
-                                in: RoundedRectangle(cornerRadius: 8, style: .circular))
-                    }
-                } else {
-                    let idle = sessions.filter { $0["status"].string == "idle" }.count
-                    Text("\(sessions.count-idle) 个进行中 · \(idle) 个空闲").foregroundColor(.panelMuted)
-                }
-            }.font(.system(size: 11.5)).monospacedDigit().lineLimit(1).frame(height: github ? 18 : 14).padding(
-                .bottom, github ? 3 : 0)
-            if github {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 3) {
-                        if !g["error"].string.isEmpty {
-                            CardEmpty(g["error"].string)
-                        } else if g["user"].string.isEmpty {
-                            CardEmpty("请在电脑上连接 GitHub")
-                        } else {
-                            prs("待审查请求", g["reviewRequests"].list)
-                            prs("我的拉取请求", g["myPrs"].list)
-                            if options["notifications"].bool() { prs("通知", g["notificationItems"].list) }
-                        }
-                    }
-                }
-            } else if sessions.isEmpty {
-                CardEmpty("没有活跃会话", "terminal")
-            } else {
-                ScrollView {
-                    let columns =
-                        options["layout"].string == "list"
-                        ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum: 165), spacing: 8)]
-                    LazyVGrid(columns: columns, spacing: 6) {
-                        ForEach(sessions.indices, id: \.self) { i in
-                            let s = sessions[i]
-                            Button {
-                                detail = s
-                            } label: {
-                                session(s)
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }.padding(.horizontal, 13).padding(.vertical, 11).frame(maxHeight: .infinity, alignment: .top)
-            .sheet(isPresented: Binding(get: { detail != nil }, set: { if !$0 { detail = nil } })) {
-                if let item = detail { SessionDetail(original: item, model: model, feed: feed) }
-            }
-    }
-    private func session(_ s: Value) -> some View {
-        let status = s["status"].string
-        let color = statusColor(status)
-        let minutes = max(0, (Int(Date().timeIntervalSince1970) - s["since"].int() / 1000) / 60)
-        let tool = s["tool"].string
-        return HStack(spacing: 8) {
-            Circle().fill(color).frame(width: 8, height: 8).shadow(color: status == "idle" ? .clear : color, radius: 4)
-            Text(
-                ["codex": "◎", "antigravity": "✦", "claude": "✳", "cursor": "◆"][tool]
-                    ?? String(tool.prefix(1)).uppercased()
-            ).font(.system(size: 12)).frame(width: 14).foregroundColor(
-                tool == "antigravity" ? Color(panelHex: "38bdf8") : .panelText)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(s.first("title", "project", "name", "tool")).font(.system(size: 12.5, weight: .semibold)).frame(
-                    height: 16)
-                Text(joined(s.first("model", "waitingFor", "lastTool").or(tool), s["effort"].string)).font(
-                    .system(size: 10)
-                ).foregroundColor(.panelMuted).frame(height: 13)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            if s["since"].double != nil {
-                Text(minutes == 0 ? "现在" : minutes < 60 ? "\(minutes) 分" : "\(minutes/60) 小时 \(minutes%60) 分").font(
-                    .system(size: 11)
-                ).foregroundColor(status == "busy" ? Color(panelHex: "fcd34d") : .panelMuted).fixedSize()
-            }
-        }.lineLimit(1).padding(.horizontal, 11).frame(height: 44)
-            .background(Color.primary.opacity(9.0 / 255), in: RoundedRectangle(cornerRadius: 10, style: .circular))
-            .opacity(
-                status == "idle" ? 0.62 : 1
-            )
-            .contentShape(Rectangle()).accessibilityValue(status)
-    }
-    private func statusColor(_ status: String) -> Color {
-        switch status {
-        case "busy": return Color(panelHex: "f59e0b")
-        case "shell": return Color(panelHex: "60a5fa")
-        case "waiting": return Color(panelHex: "ef4444")
-        case "completed": return .green
-        case "failed": return .red
-        default: return .panelDim
-        }
-    }
-    @ViewBuilder private func prs(_ title: String, _ rows: [Value]) -> some View {
-        HStack {
-            Text(title).tracking(1.05).font(.system(size: 10.5, weight: .semibold)).foregroundColor(.panelMuted)
-            Spacer()
-            Text(String(rows.count)).font(.system(size: 10.5, weight: .bold))
-        }.frame(height: 13)
-        if rows.isEmpty {
-            Text(title == "待审查请求" ? "没有待审查的请求" : title == "通知" ? "暂无通知" : "暂无未关闭的拉取请求").font(.system(size: 12)).frame(
-                height: 22
-            ).padding(.bottom, 5)
+        if github {
+            githubBody
         } else {
-            ForEach(rows.indices, id: \.self) { i in
-                let r = rows[i]
-                let repo = r["repo"].string
-                let path = r["type"].string == "Issue" ? "issues" : "pull"
-                let number = r["number"].int()
-                let label = VStack(alignment: .leading, spacing: 4) {
-                    Text((r["draft"].bool() ? "草稿 · " : "") + r["title"].string).font(.subheadline.weight(.medium))
-                        .lineLimit(2)
-                    Text(
-                        [
-                            repo, number > 0 ? "#\(number)" : "", r["author"].string, r["ci"].string,
-                            r["review"].string, r["reason"].string, moment(r["updated"]),
-                        ].filter { !$0.isEmpty }
-                            .joined(separator: " · ")
-                    )
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            sessionsBody
+        }
+    }
+
+    private var sessionsBody: some View {
+        let sessions = feed.value["sessions"].list.sorted { lhs, rhs in
+            let a = DinggaoSessionStatus(rawStatus: lhs["status"].string).sortRank
+            let b = DinggaoSessionStatus(rawStatus: rhs["status"].string).sortRank
+            return a == b ? lhs["since"].int() > rhs["since"].int() : a < b
+        }
+        let activeSessions = sessions.filter { DinggaoSessionStatus(rawStatus: $0["status"].string).isActive }
+        let idleSessions = sessions.filter { !DinggaoSessionStatus(rawStatus: $0["status"].string).isActive }
+        let waitingCount = sessions.filter { DinggaoSessionStatus(rawStatus: $0["status"].string) == .waiting }.count
+        let failedCount = sessions.filter { DinggaoSessionStatus(rawStatus: $0["status"].string) == .failed }.count
+        let workingCount = sessions.filter {
+            let st = DinggaoSessionStatus(rawStatus: $0["status"].string)
+            return st == .busy || st == .shell
+        }.count
+        let listOnly = options["layout"].string == "list"
+        let animationsEnabled = !model.night && scenePhase == .active
+        let now = Date()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            DinggaoSessionsHeader(
+                activeCount: workingCount,
+                waitingCount: waitingCount,
+                failedCount: failedCount,
+                idleCount: idleSessions.count
+            )
+
+            if sessions.isEmpty {
+                CardEmpty("没有活跃会话", "terminal")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !activeSessions.isEmpty {
+                            let activeColumns = listOnly
+                                ? [GridItem(.flexible())]
+                                : [GridItem(.adaptive(minimum: 280), spacing: 8)]
+                            LazyVGrid(columns: activeColumns, spacing: 8) {
+                                ForEach(activeSessions.indices, id: \.self) { i in
+                                    let s = activeSessions[i]
+                                    Button {
+                                        detail = s
+                                    } label: {
+                                        DinggaoSessionRowCard(
+                                            session: s,
+                                            now: now,
+                                            animationsEnabled: animationsEnabled
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        if !activeSessions.isEmpty && !idleSessions.isEmpty {
+                            HStack(spacing: 8) {
+                                Text("近期空闲")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .tracking(0.4)
+                                    .foregroundColor(stage.inkTertiary)
+                                Rectangle()
+                                    .fill(stage.hairline)
+                                    .frame(height: 0.75)
+                            }
+                            .padding(.top, 4)
+                        }
+
+                        if !idleSessions.isEmpty {
+                            let columns = listOnly
+                                ? [GridItem(.flexible())]
+                                : [GridItem(.adaptive(minimum: 245), spacing: 8)]
+                            LazyVGrid(columns: columns, spacing: 8) {
+                                ForEach(idleSessions.indices, id: \.self) { i in
+                                    let s = idleSessions[i]
+                                    Button {
+                                        detail = s
+                                    } label: {
+                                        DinggaoSessionRowCard(
+                                            session: s,
+                                            now: now,
+                                            animationsEnabled: animationsEnabled
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.bottom, 2)
                 }
-                if let url = URL(string: "https://github.com/" + repo + "/\(path)/\(number)"), url.host == "github.com",
-                    number > 0, ["", "PullRequest", "Issue"].contains(r["type"].string)
-                {
-                    Link(destination: url) { label }.foregroundColor(.primary)
-                } else {
-                    label
+            }
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 13)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .overlay(alignment: .top) {
+            if stage.isDark {
+                LinearGradient(
+                    colors: [.clear, stage.specularTop, .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(height: 0.85)
+                .padding(.horizontal, 16)
+                .allowsHitTesting(false)
+            }
+        }
+        .sheet(isPresented: Binding(get: { detail != nil }, set: { if !$0 { detail = nil } })) {
+            if let item = detail {
+                SessionDetail(original: item, model: model, feed: feed)
+                    .environment(\.dinggaoStage, stage)
+            }
+        }
+    }
+
+    private var githubBody: some View {
+        let g = feed.value["github"]
+        let notifCount: Int? = g["notifications"].double.flatMap { raw in
+            guard raw.isFinite else { return nil }
+            let clamped = min(max(0.0, raw.rounded()), Double(Int.max / 2))
+            return Int(clamped)
+        }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            DinggaoGitHubHeader(
+                username: g["user"].string,
+                notifications: notifCount
+            )
+
+            if !g["error"].string.isEmpty {
+                CardEmpty(g["error"].string, "exclamationmark.triangle")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if g["user"].string.isEmpty {
+                CardEmpty("请在电脑上连接 GitHub", "arrow.triangle.branch")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        githubSection(
+                            title: "待审查请求",
+                            emptyText: "没有待审查的请求",
+                            rows: g["reviewRequests"].list,
+                            emphasizesReview: true
+                        )
+                        githubSection(
+                            title: "我的拉取请求",
+                            emptyText: "暂无未关闭的拉取请求",
+                            rows: g["myPrs"].list,
+                            emphasizesReview: false
+                        )
+                        if options["notifications"].bool() {
+                            githubSection(
+                                title: "通知",
+                                emptyText: "暂无未读通知",
+                                rows: g["notificationItems"].list,
+                                emphasizesReview: false
+                            )
+                        }
+                    }
+                    .padding(.bottom, 2)
                 }
-                Divider()
+            }
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 13)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .overlay(alignment: .top) {
+            if stage.isDark {
+                LinearGradient(
+                    colors: [.clear, stage.specularTop, .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(height: 0.85)
+                .padding(.horizontal, 16)
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func githubSection(title: String, emptyText: String, rows: [Value], emphasizesReview: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            DinggaoGitHubSectionHeader(
+                title: title,
+                count: rows.count,
+                highlightWhenNonEmpty: emphasizesReview
+            )
+            if rows.isEmpty {
+                DinggaoGitHubEmptyRow(text: emptyText)
+            } else {
+                VStack(spacing: 7) {
+                    ForEach(rows.indices, id: \.self) { i in
+                        let r = rows[i]
+                        DinggaoGitHubPRRow(
+                            item: r,
+                            updatedText: moment(r["updated"]),
+                            emphasizesReview: emphasizesReview
+                        )
+                    }
+                }
             }
         }
     }
@@ -177,7 +247,17 @@ private struct SessionDetail: View {
                         "waitingFor", "outcome",
                     ], id: \.self
                 ) { key in
-                    if !item[key].string.isEmpty { InfoRow(key, value: item[key].string) }
+                    let raw = item[key].string
+                    if !raw.isEmpty {
+                        InfoRow(
+                            DinggaoSessionFormat.fieldLabel(for: key),
+                            value: DinggaoSessionFormat.formatFieldValue(
+                                key: key,
+                                rawString: raw,
+                                numericValue: item[key].double
+                            )
+                        )
+                    }
                 }
                 if item["tool"].string.lowercased() == "workbuddy" {
                     let wb = feed.value["workbuddy"]
@@ -245,60 +325,114 @@ struct ProcessCard: View {
     @ObservedObject var feed: PanelFeed
     let model: PanelModel
     let allowKill: Bool
+    @Environment(\.dinggaoStage) private var stage
     @State private var group = ""
     @State private var byMemory = false
+
     var body: some View {
         let rows = feed.value["groups"].list.sorted { a, b in
             let key = byMemory ? "memMb" : "cpu"
             return (a[key].double ?? 0) > (b[key].double ?? 0)
         }
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                PanelCaption(name: "进程", color: Color(panelHex: "f472b6"))
-                if !rows.isEmpty { Text("\(rows.count) 组").font(.system(size: 12)).foregroundColor(.panelMuted) }
-                Spacer(minLength: 0)
-                HStack(spacing: 0) {
-                    ForEach([false, true], id: \.self) { memory in
-                        Button {
-                            byMemory = memory
-                        } label: {
-                            Text(memory ? "RAM" : "CPU").font(.system(size: 12, weight: .semibold)).offset(
-                                x: memory ? 0 : 0.5
-                            )
-                            .foregroundColor(memory == byMemory ? .panelText : .panelMuted)
-                            .padding(.horizontal, 14).frame(height: 25)
-                            .background(
-                                Color.primary.opacity(memory == byMemory ? 36.0 / 255 : 0),
-                                in: RoundedRectangle(cornerRadius: 8, style: .circular))
-                        }.accessibilityAddTraits(memory == byMemory ? .isSelected : [])
-                    }
-                }.buttonStyle(.plain).padding(3).background(
-                    Color.primary.opacity(15.0 / 255), in: RoundedRectangle(cornerRadius: 10, style: .circular))
-            }.frame(height: 30)
+        let breakdownEntries: [(name: String, value: Double)] = rows.map { row in
+            (
+                name: row.first("title", "name"),
+                value: byMemory ? (row["memMb"].double ?? 0) : (row["cpu"].double ?? 0)
+            )
+        }
+        let segments = DinggaoProcessBreakdown.compute(entries: breakdownEntries, maxTop: 4)
+        let peakMetric = max(1.0, rows.first.map { byMemory ? ($0["memMb"].double ?? 0) : ($0["cpu"].double ?? 0) } ?? 1.0)
+        let totalCount = feed.value["total"].int()
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 10) {
+            // Architectural Header + Tactile 60fps Sliding Sort Pill (CPU / 内存)
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(stage.focalAccent)
+                    Text("进程")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .tracking(0.4)
+                        .foregroundColor(stage.inkSecondary)
+                }
+
+                if !rows.isEmpty {
+                    let badgeText = totalCount > 0 ? "\(rows.count) 组 · \(totalCount) 进程" : "\(rows.count) 组"
+                    Text(badgeText)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(stage.inkTertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                DinggaoProcessSortSegment(byMemory: $byMemory)
+            }
+            .frame(minHeight: 44)
+
             if rows.isEmpty {
-                Text("测量中…").font(.system(size: 13)).foregroundColor(.panelMuted).frame(
-                    maxWidth: .infinity, maxHeight: .infinity)
+                CardEmpty("正在采集进程数据…", "cpu")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 24)], spacing: 8) {
+                // Top-4 Monochrome Storage Breakdown Bar
+                DinggaoProcessBreakdownBar(segments: segments, byMemory: byMemory)
+
+                // Adaptive 2-Column Precision Process Row Cards (>= 54 pt touch targets)
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 10)], spacing: 8) {
                         ForEach(rows.indices, id: \.self) { i in
                             let row = rows[i]
-                            HStack {
-                                Text(row.first("title", "name")).lineLimit(1)
-                                if row["locked"].bool() { Image(systemName: "lock.fill").font(.caption) }
-                                Spacer()
-                                Text(String(format: "%.1f%%", row["cpu"].double ?? 0)).foregroundColor(.accentColor)
-                                Text("\(row["memMb"].int()) MB").frame(width: 86, alignment: .trailing)
-                            }.font(.subheadline.monospacedDigit()).padding(.vertical, 7)
-                                .contentShape(Rectangle())
-                                .onTapGesture { group = row["name"].string }
-                                .accessibilityAddTraits(.isButton)
+                            Button {
+                                group = row["name"].string
+                            } label: {
+                                DinggaoProcessRowCard(
+                                    rank: i + 1,
+                                    row: row,
+                                    byMemory: byMemory,
+                                    peakMetric: peakMetric
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
+                    .padding(.bottom, 2)
                 }
             }
-        }.sheet(isPresented: Binding(get: { !group.isEmpty }, set: { if !$0 { group = "" } })) {
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(shape.fill(stage.surface))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(stage.hairline, lineWidth: 0.85))
+        .overlay(alignment: .top) {
+            if stage.isDark {
+                LinearGradient(
+                    colors: [.clear, stage.specularTop, .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(height: 0.85)
+                .padding(.horizontal, 18)
+                .allowsHitTesting(false)
+            }
+        }
+        .shadow(
+            color: (stage.isDark || model.display["noShadows"].bool())
+                ? .clear : Color(panelHex: "0F172A").opacity(0.055),
+            radius: 14, x: 0, y: 6
+        )
+        .shadow(
+            color: (stage.isDark || model.display["noShadows"].bool())
+                ? .clear : Color(panelHex: "2563EB").opacity(0.05),
+            radius: 8, x: 0, y: 2
+        )
+        .sheet(isPresented: Binding(get: { !group.isEmpty }, set: { if !$0 { group = "" } })) {
             ProcessDetail(name: group, model: model, allowKill: allowKill)
+                .environment(\.dinggaoStage, stage)
         }
     }
 }
@@ -318,15 +452,23 @@ private struct ProcessDetail: View {
                 if instances.isEmpty { Text(data == .null ? "正在查询" : "暂无进程") }
                 ForEach(instances.indices, id: \.self) { i in
                     let row = instances[i]
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(row.first("session", "window", "args").or(name)).lineLimit(3)
-                            Text("PID \(row["pid"].int())  ·  \(row["memMb"].int()) MB").font(.caption).foregroundStyle(
-                                .secondary)
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.first("session", "window", "args").or(name))
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(3)
+                            Text(
+                                "PID \(row["pid"].int()) · \(DinggaoProcessFormat.memory(mb: row["memMb"].double ?? 0))"
+                            )
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                         }
                         Spacer()
                         if allowKill && !data["locked"].bool() && !row["locked"].bool() && row["pid"].int() > 0 {
-                            Button("结束", role: .destructive) { target = row["pid"].int() }.disabled(busy)
+                            Button("结束", role: .destructive) { target = row["pid"].int() }
+                                .buttonStyle(.bordered)
+                                .frame(minHeight: 44)
+                                .disabled(busy)
                         }
                     }
                 }
