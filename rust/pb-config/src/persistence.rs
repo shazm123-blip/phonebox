@@ -261,7 +261,7 @@ impl ConfigStore {
     /// Persists generated `lan.token` and `lan.webhookToken` to disk if missing, keeping Wi-Fi
     /// tokens stable across restarts (`ConfigStore.PersistGenerated`, `Config.cs:2185-2205`).
     pub fn persist_generated(&self) -> std::io::Result<()> {
-        let mut cache = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.gate.write().unwrap_or_else(|e| e.into_inner());
         let raw = match fs::read_to_string(&self.path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -301,6 +301,8 @@ impl ConfigStore {
             return Err(error);
         }
         *cache = None;
+        drop(cache);
+        self.notify_changed();
         Ok(())
     }
 
@@ -328,7 +330,7 @@ impl ConfigStore {
             return Err((400, "Settings must be a JSON object".to_string()));
         };
 
-        let mut cache = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.gate.write().unwrap_or_else(|e| e.into_inner());
         let current_version = paths::file_mtime_dotnet_ticks(&self.path);
         if let Some(exp) = expected_version
             && exp != current_version
@@ -336,7 +338,10 @@ impl ConfigStore {
             return Err((409, CONFLICT_ERROR.to_string()));
         }
 
-        let (existing, _) = load_normalized_config(&self.path);
+        let existing = match cache.as_ref() {
+            Some((cached_ticks, arc)) if *cached_ticks == current_version => (**arc).clone(),
+            _ => load_normalized_config(&self.path).0,
+        };
         let mut merged = default_config_object();
         merge_object(&mut merged, obj);
         normalize_credentials(&mut merged);
@@ -380,16 +385,31 @@ impl ConfigStore {
         {
             let _ = f.set_modified(prev + std::time::Duration::from_millis(1));
         }
-        *cache = None;
+        let new_ticks = paths::file_mtime_dotnet_ticks(&self.path);
+        let mut cached_map = match val {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        if let Some(repo) = cached_map
+            .get_mut("updates")
+            .and_then(|u| u.get_mut("repo"))
+            && repo
+                .as_str()
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("ersinkoc/phonebox"))
+        {
+            *repo = json!(paths::UPDATE_REPO);
+        }
+        *cache = Some((new_ticks, std::sync::Arc::new(cached_map)));
         drop(cache);
         self.page_pictures.cleanup(&live_page_ids);
-        Ok(paths::file_mtime_dotnet_ticks(&self.path))
+        self.notify_changed();
+        Ok(new_ticks)
     }
 
     /// Advances `config.json` mtime monotonically without rewriting its contents (`ConfigStore.Touch`,
     /// `Config.cs:1584-1597`) and returns the new `.NET` mtime ticks.
     pub fn touch(&self) -> i64 {
-        let mut cache = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.gate.write().unwrap_or_else(|e| e.into_inner());
         let before = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         let now = std::time::SystemTime::now();
         let target = match before {
@@ -401,8 +421,13 @@ impl ConfigStore {
         } else if let Ok(raw) = fs::read(&self.path) {
             let _ = fs::write(&self.path, raw);
         }
-        *cache = None;
-        paths::file_mtime_dotnet_ticks(&self.path)
+        let new_ticks = paths::file_mtime_dotnet_ticks(&self.path);
+        if let Some((ticks, _)) = cache.as_mut() {
+            *ticks = new_ticks;
+        }
+        drop(cache);
+        self.notify_changed();
+        new_ticks
     }
 
     pub fn config_dir(&self) -> PathBuf {

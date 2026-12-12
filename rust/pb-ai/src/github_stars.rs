@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -240,54 +241,89 @@ impl GitHubStarsMonitor {
     }
 
     fn poll_repos(self: &Arc<Self>, repos: Vec<String>) {
-        for repo in repos {
+        if !repos.is_empty() {
             let now_ms = now_epoch_ms();
-            {
+            let initially_blocked = {
                 let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if now_ms < g.blocked_until_ms {
-                    break;
+                now_ms < g.blocked_until_ms
+            };
+            if !initially_blocked {
+                const MAX_WORKERS: usize = 4;
+                let workers = repos.len().min(MAX_WORKERS);
+                let next_idx = AtomicUsize::new(0);
+                let rate_limited = AtomicBool::new(false);
+                let gh_token: OnceLock<Option<String>> = OnceLock::new();
+                let run_worker = || {
+                    loop {
+                        if rate_limited.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(repo) = repos.get(idx) else {
+                            break;
+                        };
+                        {
+                            let now_check = now_epoch_ms();
+                            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if now_check < g.blocked_until_ms {
+                                rate_limited.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        let url = format!("https://api.github.com/repos/{repo}");
+                        let mut ans = http_get(
+                            &url,
+                            &[("Accept", "application/vnd.github+json")],
+                            Duration::from_secs(15),
+                            MAX_BODY_BYTES,
+                        );
+                        if let Ok(ref resp) = ans
+                            && resp.status >= 500
+                            && let Some(token) = gh_token.get_or_init(gh_auth_token).as_deref()
+                        {
+                            let auth = format!("Bearer {token}");
+                            ans = http_get(
+                                &url,
+                                &[
+                                    ("Accept", "application/vnd.github+json"),
+                                    ("Authorization", &auth),
+                                ],
+                                Duration::from_secs(15),
+                                MAX_BODY_BYTES,
+                            );
+                        }
+                        let now_after = now_epoch_ms();
+                        let today = local_today();
+                        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let key = repo.to_ascii_lowercase();
+                        let mut entry = g.repos.remove(&key).unwrap_or_else(RepoEntry::new);
+                        let blocked_until = apply_answer(&mut entry, ans, now_after);
+                        if let Some(until) = blocked_until {
+                            g.blocked_until_ms = g.blocked_until_ms.max(until);
+                            rate_limited.store(true, Ordering::Relaxed);
+                        }
+                        if entry.error.is_none()
+                            && let Some(stars) = entry.stars
+                        {
+                            let hist = g
+                                .history
+                                .get_or_insert_with(|| load_history(&self.history_path));
+                            record_history(hist, &key, today, stars, &self.history_path);
+                        }
+                        g.repos.insert(key, entry);
+                    }
+                };
+                if workers <= 1 {
+                    run_worker();
+                } else {
+                    thread::scope(|s| {
+                        for _ in 1..workers {
+                            s.spawn(run_worker);
+                        }
+                        run_worker();
+                    });
                 }
             }
-            let url = format!("https://api.github.com/repos/{repo}");
-            let mut ans = http_get(
-                &url,
-                &[("Accept", "application/vnd.github+json")],
-                Duration::from_secs(15),
-                MAX_BODY_BYTES,
-            );
-            if let Ok(ref resp) = ans
-                && resp.status >= 500
-                && let Some(token) = gh_auth_token()
-            {
-                let auth = format!("Bearer {token}");
-                ans = http_get(
-                    &url,
-                    &[
-                        ("Accept", "application/vnd.github+json"),
-                        ("Authorization", &auth),
-                    ],
-                    Duration::from_secs(15),
-                    MAX_BODY_BYTES,
-                );
-            }
-            let now_after = now_epoch_ms();
-            let today = local_today();
-            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let key = repo.to_ascii_lowercase();
-            let mut entry = g.repos.remove(&key).unwrap_or_else(RepoEntry::new);
-            let blocked_until = apply_answer(&mut entry, ans, now_after);
-            if let Some(until) = blocked_until {
-                g.blocked_until_ms = until;
-            }
-            if entry.error.is_none()
-                && let Some(stars) = entry.stars
-            {
-                let hist = g
-                    .history
-                    .get_or_insert_with(|| load_history(&self.history_path));
-                record_history(hist, &key, today, stars, &self.history_path);
-            }
-            g.repos.insert(key, entry);
         }
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.in_flight = false;

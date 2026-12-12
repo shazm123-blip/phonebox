@@ -71,14 +71,22 @@ pub fn phone_title(via: Option<&str>) -> String {
     }
 }
 
-/// Opens a URL, file, or folder via `/usr/bin/open` without blocking.
+/// Opens a URL, file, or folder via `/usr/bin/open` without blocking or leaking zombie children.
 pub fn open_url(target: &str) {
-    let _ = Command::new("/usr/bin/open")
+    if let Ok(mut child) = Command::new("/usr/bin/open")
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        let _ = std::thread::Builder::new()
+            .name("pb-open-reap".to_string())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 /// Thread-safe wakeup to exit the running AppKit menu bar loop immediately.

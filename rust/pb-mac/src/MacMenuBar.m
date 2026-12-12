@@ -36,6 +36,7 @@ enum {
 @property (nonatomic, strong) NSMenu *menu;
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMenuItem *> *itemsByTag;
+@property (nonatomic, strong) dispatch_group_t inflightGroup;
 @property (nonatomic, assign) BOOL stopped;
 @end
 
@@ -52,14 +53,15 @@ static _Atomic int32_t g_stop_requested = 0;
 }
 
 - (void)menuClicked:(id)sender {
-    if (![sender isKindOfClass:[NSMenuItem class]]) {
+    if (self.stopped || ![sender isKindOfClass:[NSMenuItem class]]) {
         return;
     }
     int32_t tag = (int32_t)[(NSMenuItem *)sender tag];
     PbMenuClickFn fn = self.cfg.on_click;
     void *ctx = self.cfg.ctx;
-    if (fn != NULL) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_group_t grp = self.inflightGroup;
+    if (fn != NULL && grp != nil) {
+        dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             fn(ctx, tag);
         });
     }
@@ -77,10 +79,14 @@ static _Atomic int32_t g_stop_requested = 0;
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
     (void)flag;
+    if (self.stopped) {
+        return NO;
+    }
     PbMenuReopenFn fn = self.cfg.on_reopen;
     void *ctx = self.cfg.ctx;
-    if (fn != NULL) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_group_t grp = self.inflightGroup;
+    if (fn != NULL && grp != nil) {
+        dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             fn(ctx);
         });
     }
@@ -200,6 +206,7 @@ void pb_menubar_run(const PbMenuBarConfig *cfg) {
         PBMenuController *ctrl = [[PBMenuController alloc] init];
         ctrl.cfg = *cfg;
         ctrl.itemsByTag = [NSMutableDictionary dictionary];
+        ctrl.inflightGroup = dispatch_group_create();
         g_controller = ctrl;
 
         [app setDelegate:ctrl];
@@ -254,8 +261,15 @@ void pb_menubar_run(const PbMenuBarConfig *cfg) {
                 [app run];
             }
         } @finally {
+            ctrl.stopped = YES;
+            [menu setDelegate:nil];
+            [app setDelegate:nil];
             [bar removeStatusItem:statusItem];
             g_controller = nil;
+            // Drain any in-flight GCD menu callbacks before returning so Rust does not free `ctx` early.
+            if (ctrl.inflightGroup != nil) {
+                dispatch_group_wait(ctrl.inflightGroup, DISPATCH_TIME_FOREVER);
+            }
             atomic_store(&g_stop_requested, 0);
         }
     }

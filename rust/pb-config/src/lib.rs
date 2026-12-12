@@ -12,7 +12,8 @@ pub mod widget_edits;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use serde_json::{Map, Value, json};
 
@@ -208,7 +209,10 @@ fn unique_id(base: &str, used: &mut HashSet<String>) -> String {
 
 /// Default `AgentConfig` skeleton with exact C# property declaration order matching `ConfigStore.WriteOpts`.
 pub fn default_config_object() -> Map<String, Value> {
-    const DEFAULT_CONFIG_JSON: &str = r##"{
+    static DEFAULT: OnceLock<Map<String, Value>> = OnceLock::new();
+    DEFAULT
+        .get_or_init(|| {
+            const DEFAULT_CONFIG_JSON: &str = r##"{
         "codexBar": {
             "providers": ["claude", "codex", "antigravity", "grok", "vibe"],
             "rotate": true,
@@ -539,15 +543,18 @@ pub fn default_config_object() -> Map<String, Value> {
             "startMuted": false
         }
     }"##;
-    let val: Value = serde_json::from_str(DEFAULT_CONFIG_JSON).expect("valid default config");
-    match val {
-        Value::Object(mut m) => {
-            m.get_mut("updates").expect("default update settings")["repo"] =
-                json!(paths::UPDATE_REPO);
-            m
-        }
-        _ => unreachable!(),
-    }
+            let val: Value =
+                serde_json::from_str(DEFAULT_CONFIG_JSON).expect("valid default config");
+            match val {
+                Value::Object(mut m) => {
+                    m.get_mut("updates").expect("default update settings")["repo"] =
+                        json!(paths::UPDATE_REPO);
+                    m
+                }
+                _ => unreachable!(),
+            }
+        })
+        .clone()
 }
 
 /// Deep-merges `src` into `dst` (case-insensitive key matching, preserving `dst`'s key order).
@@ -556,13 +563,25 @@ fn merge_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     for (sk, sv) in src {
         if sv.is_null() {
             // Remove null optional fields (WhenWritingNull)
-            if let Some(existing_key) = dst.keys().find(|dk| dk.eq_ignore_ascii_case(sk)).cloned() {
+            if dst.contains_key(sk) {
+                dst.shift_remove(sk);
+            } else if let Some(existing_key) =
+                dst.keys().find(|dk| dk.eq_ignore_ascii_case(sk)).cloned()
+            {
                 dst.shift_remove(&existing_key);
             }
             continue;
         }
-        let existing_key = dst.keys().find(|dk| dk.eq_ignore_ascii_case(sk)).cloned();
-        if let Some(ek) = existing_key {
+        if let Some(slot) = dst.get_mut(sk) {
+            match (slot, sv) {
+                (Value::Object(d_obj), Value::Object(s_obj)) => {
+                    merge_object(d_obj, s_obj);
+                }
+                (slot, new_v) => {
+                    *slot = new_v.clone();
+                }
+            }
+        } else if let Some(ek) = dst.keys().find(|dk| dk.eq_ignore_ascii_case(sk)).cloned() {
             match (dst.get_mut(&ek), sv) {
                 (Some(Value::Object(d_obj)), Value::Object(s_obj)) => {
                     merge_object(d_obj, s_obj);
@@ -1005,12 +1024,26 @@ pub fn load_normalized_config(path: &Path) -> (Map<String, Value>, i64) {
     }
 }
 
-type CachedConfig = Option<(i64, std::sync::Arc<Map<String, Value>>)>;
+type CachedConfig = Option<(i64, Arc<Map<String, Value>>)>;
+type ChangeHook = dyn Fn() + Send + Sync;
+
+type PublicCacheKey = (Option<String>, bool);
+
+struct PublicCacheEntry {
+    cfg_ver: i64,
+    change_seq: u64,
+    dir_mtimes: [Option<std::time::SystemTime>; 5],
+    cached_at: std::time::Instant,
+    json: Arc<String>,
+}
 
 pub struct ConfigStore {
     path: PathBuf,
-    gate: Mutex<CachedConfig>,
+    gate: RwLock<CachedConfig>,
     commit_gate: Mutex<()>,
+    change_seq: AtomicU64,
+    watchers: Mutex<Vec<Weak<ChangeHook>>>,
+    public_cache: Mutex<HashMap<PublicCacheKey, PublicCacheEntry>>,
     wallpaper: media_assets::WallpaperStore,
     page_pictures: media_assets::PagePictures,
     font: media_assets::FontStore,
@@ -1097,12 +1130,50 @@ impl ConfigStore {
             .unwrap_or_else(paths::config_dir);
         Self {
             path,
-            gate: Mutex::new(None),
+            gate: RwLock::new(None),
             commit_gate: Mutex::new(()),
+            change_seq: AtomicU64::new(0),
+            watchers: Mutex::new(Vec::new()),
+            public_cache: Mutex::new(HashMap::new()),
             wallpaper: media_assets::WallpaperStore::new(dir.clone(), "wallpaper", "wallpaper"),
             page_pictures: media_assets::PagePictures::new(dir.join("page-pictures")),
             font: media_assets::FontStore::new(dir.clone()),
             sounds: media_assets::SoundUploads::new(dir.join("sounds")),
+        }
+    }
+
+    /// Registers a weak callback invoked whenever settings are saved, touched, or reloaded.
+    pub fn add_change_hook(&self, hook: Weak<ChangeHook>) {
+        let mut w = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        w.retain(|h| h.strong_count() > 0);
+        w.push(hook);
+    }
+
+    /// Monotonically increasing counter bumped on every settings change notification.
+    pub fn change_seq(&self) -> u64 {
+        self.change_seq.load(Ordering::Acquire)
+    }
+
+    /// Bumps `change_seq`, clears cached public projections, and wakes all live change hooks.
+    pub fn notify_changed(&self) {
+        self.change_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut pc) = self.public_cache.lock() {
+            pc.clear();
+        }
+        let hooks: Vec<Arc<ChangeHook>> = {
+            let mut w = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(w.len());
+            w.retain(|h| match h.upgrade() {
+                Some(arc) => {
+                    live.push(arc);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for h in hooks {
+            h();
         }
     }
 
@@ -1139,37 +1210,46 @@ impl ConfigStore {
 
     /// Reads live normalized config and `.NET` mtime ticks (`X-Config-Version`).
     pub fn get_live(&self) -> (Map<String, Value>, i64) {
-        let mut cache = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let ticks = paths::file_mtime_dotnet_ticks(&self.path);
-        if let Some((cached_ticks, ref cfg)) = *cache
-            && cached_ticks == ticks
-        {
-            return ((**cfg).clone(), ticks);
-        }
-        let (cfg, loaded_ticks) = load_normalized_config(&self.path);
-        let arc = std::sync::Arc::new(cfg.clone());
-        *cache = Some((loaded_ticks, arc));
-        (cfg, loaded_ticks)
+        let (arc, ticks) = self.get_cached();
+        ((*arc).clone(), ticks)
     }
 
     /// Returns a zero-copy cached config snapshot when `config.json` mtime is unchanged.
-    pub fn get_cached(&self) -> (std::sync::Arc<Map<String, Value>>, i64) {
-        let mut cache = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+    /// Runs `stat()` and disk reload outside the lock so concurrent readers never block.
+    pub fn get_cached(&self) -> (Arc<Map<String, Value>>, i64) {
         let ticks = paths::file_mtime_dotnet_ticks(&self.path);
-        if let Some((cached_ticks, ref cfg)) = *cache
-            && cached_ticks == ticks
         {
-            return (std::sync::Arc::clone(cfg), ticks);
+            let cache = self.gate.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_ticks, ref cfg)) = *cache
+                && cached_ticks == ticks
+            {
+                return (Arc::clone(cfg), ticks);
+            }
         }
         let (cfg, loaded_ticks) = load_normalized_config(&self.path);
-        let arc = std::sync::Arc::new(cfg);
-        *cache = Some((loaded_ticks, std::sync::Arc::clone(&arc)));
+        let arc = Arc::new(cfg);
+        let mut reloaded_existing = false;
+        {
+            let mut cache = self.gate.write().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_ticks, ref existing)) = *cache
+                && cached_ticks == loaded_ticks
+            {
+                return (Arc::clone(existing), loaded_ticks);
+            }
+            if cache.is_some() {
+                reloaded_existing = true;
+            }
+            *cache = Some((loaded_ticks, Arc::clone(&arc)));
+        }
+        if reloaded_existing {
+            self.notify_changed();
+        }
         (arc, loaded_ticks)
     }
 
     /// Returns the last-known mtime version without re-reading the file body.
     pub fn cached_version(&self) -> i64 {
-        let cache = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = self.gate.read().unwrap_or_else(|e| e.into_inner());
         if let Some((ticks, _)) = *cache {
             return ticks;
         }

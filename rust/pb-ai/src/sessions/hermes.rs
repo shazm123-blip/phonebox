@@ -8,9 +8,47 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
+    fs,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime},
 };
+
+type DbStamp = (Option<SystemTime>, u64, Option<SystemTime>, u64);
+
+fn file_stamp(p: &Path) -> (Option<SystemTime>, u64) {
+    fs::symlink_metadata(p)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| (m.modified().ok(), m.len()))
+        .unwrap_or((None, 0))
+}
+
+/// Fingerprints a SQLite database together with its `-wal` sidecar (`mtime + len`).
+fn sqlite_stamp(db: &Path) -> Option<DbStamp> {
+    let meta = db.symlink_metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut wal_os = db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let (wal_mt, wal_len) = file_stamp(Path::new(&wal_os));
+    Some((meta.modified().ok(), meta.len(), wal_mt, wal_len))
+}
+
+#[derive(Clone)]
+struct CachedBoard {
+    stamp: DbStamp,
+    meta_stamp: (Option<SystemTime>, u64),
+    titles: bool,
+    limit: i64,
+    value: Option<Value>,
+}
+
+fn board_cache() -> &'static Mutex<HashMap<PathBuf, CachedBoard>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBoard>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn open(path: &Path) -> Option<Connection> {
     if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -108,9 +146,22 @@ fn agent(conn: &Connection, name: &str, profile: bool, online: bool, now: i64) -
     json!({"name":name,"status":status,"sessions":n,"tokens":tokens,"cost":(cost*10000.).round()/10000.,"lastActive":ms,"model":model})
 }
 fn board(dir: &Path, titles: bool, limit: i64) -> Option<Value> {
-    let conn = open(&dir.join("kanban.db"))?;
+    let db_path = dir.join("kanban.db");
+    let stamp = sqlite_stamp(&db_path)?;
+    let meta_path = dir.join("board.json");
+    let meta_stamp = file_stamp(&meta_path);
+    if let Ok(g) = board_cache().lock()
+        && let Some(c) = g.get(dir)
+        && c.stamp == stamp
+        && c.meta_stamp == meta_stamp
+        && c.titles == titles
+        && c.limit == limit
+    {
+        return c.value.clone();
+    }
+    let conn = open(&db_path)?;
     let slug = dir.file_name()?.to_str()?;
-    let meta = work::read(&dir.join("board.json"), 65536).unwrap_or_default();
+    let meta = work::read(&meta_path, 65536).unwrap_or_default();
     let counts: Map<String, Value> = conn
         .prepare("SELECT status,count(*) FROM tasks GROUP BY status")
         .ok()?
@@ -130,9 +181,25 @@ fn board(dir: &Path, titles: bool, limit: i64) -> Option<Value> {
         Ok(json!({"id":r.get::<_,String>(0)?,"status":r.get::<_,Option<String>>(1)?.as_deref().unwrap_or("todo"),
             "title":title,"assignee":r.get::<_,Option<String>>(3)?,"priority":r.get::<_,Option<i64>>(4)?.unwrap_or(0)}))
     }).ok()?.flatten().collect();
-    Some(
+    let val = Some(
         json!({"slug":slug,"name":meta["name"].as_str().unwrap_or(slug),"icon":meta["icon"].as_str(),"color":meta["color"].as_str(),"counts":counts,"tasks":tasks}),
-    )
+    );
+    if let Ok(mut g) = board_cache().lock() {
+        if g.len() >= 32 && !g.contains_key(dir) {
+            g.clear();
+        }
+        g.insert(
+            dir.to_path_buf(),
+            CachedBoard {
+                stamp,
+                meta_stamp,
+                titles,
+                limit,
+                value: val.clone(),
+            },
+        );
+    }
+    val
 }
 
 pub(super) fn read(extra: &mut Extra, home: &Path, cfg: &Value) {

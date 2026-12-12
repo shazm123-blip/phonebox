@@ -85,6 +85,23 @@ fn widget(w: &Value) -> Option<Value> {
     widget_inner(w, None)
 }
 
+const PUBLIC_CACHE_MAX_ENTRIES: usize = 16;
+const PUBLIC_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn dir_mtime(p: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(p).ok().and_then(|m| m.modified().ok())
+}
+
+fn asset_dir_mtimes(config_dir: &Path) -> [Option<std::time::SystemTime>; 5] {
+    [
+        dir_mtime(config_dir),
+        dir_mtime(&config_dir.join("icons")),
+        dir_mtime(&config_dir.join("shortcut-icons")),
+        dir_mtime(&config_dir.join("page-pictures")),
+        dir_mtime(&config_dir.join("sounds")),
+    ]
+}
+
 impl ConfigStore {
     pub fn get_public_config_json(&self, device: Option<&str>) -> String {
         self.get_public_config_json_for(device, false)
@@ -95,14 +112,27 @@ impl ConfigStore {
         device: Option<&str>,
         standby_allowed: bool,
     ) -> String {
-        let (cfg, version) = self.get_live();
-        let cfg = Value::Object(cfg);
-        let phone = rows(&cfg["phones"])
+        let (cfg, version) = self.get_cached();
+        let seq = self.change_seq();
+        let dir = self.config_dir();
+        let dir_mtimes = asset_dir_mtimes(&dir);
+        let cache_key = (device.map(str::to_string), standby_allowed);
+        if let Ok(pc) = self.public_cache.lock()
+            && let Some(entry) = pc.get(&cache_key)
+            && entry.cfg_ver == version
+            && entry.change_seq == seq
+            && entry.dir_mtimes == dir_mtimes
+            && entry.cached_at.elapsed() < PUBLIC_CACHE_TTL
+        {
+            return (*entry.json).clone();
+        }
+        let get = |k: &str| cfg.get(k).unwrap_or(&Value::Null);
+        let phone = rows(get("phones"))
             .iter()
             .find(|p| device.is_some() && p["id"].as_str() == device)
             .unwrap_or(&Value::Null);
         let selected = rows(&phone["pages"]);
-        let all = rows(&cfg["pages"]);
+        let all = rows(get("pages"));
         let filtered = all.iter().any(|p| selected.contains(&p["id"]));
         let pages: Vec<_> = all
             .iter()
@@ -137,7 +167,7 @@ impl ConfigStore {
                 page
             })
             .collect();
-        let mut display = cfg["display"].clone();
+        let mut display = get("display").clone();
         if display.is_object() {
             for k in ["pixelShift", "idleDimMin"] {
                 if let Some(v) = phone.get(k) {
@@ -148,8 +178,7 @@ impl ConfigStore {
                 display["standby"] = json!("off");
             }
         }
-        let dir = self.config_dir();
-        let shortcuts: Vec<_> = rows(&cfg["shortcuts"])
+        let shortcuts: Vec<_> = rows(get("shortcuts"))
             .iter()
             .map(|s| {
                 let mut key = pick(s, &["id", "label", "icon", "iconSize", "color"]);
@@ -177,13 +206,13 @@ impl ConfigStore {
                 key
             })
             .collect();
-        let rules: Vec<_> = rows(&cfg["rules"])
+        let rules: Vec<_> = rows(get("rules"))
             .iter()
             .map(|r| pick(r, &["id", "name", "enabled", "when", "then"]))
             .collect();
-        let mut bridge = pick(&cfg["bridge"], &["clipboard", "notifications", "copyCodes"]);
+        let mut bridge = pick(get("bridge"), &["clipboard", "notifications", "copyCodes"]);
         bridge["supported"] = json!(cfg!(target_os = "macos"));
-        let cameras: Vec<_> = rows(&cfg["cameras"]["sources"])
+        let cameras: Vec<_> = rows(&get("cameras")["sources"])
             .iter()
             .map(|c| {
                 let mut item = pick(c, &["id", "fps"]);
@@ -253,7 +282,7 @@ impl ConfigStore {
                 }
             }
         }
-        let mqtt_actions: Vec<Value> = rows(&cfg["mqtt"]["actions"])
+        let mqtt_actions: Vec<Value> = rows(&get("mqtt")["actions"])
             .iter()
             .filter(|a| {
                 a.get("id")
@@ -305,17 +334,17 @@ impl ConfigStore {
             None
         };
         let mut panel = json!({
-            "codexBar":pick(&cfg["codexBar"], &["providers","rotate","pageSize","rotateInterval","codexLiveQuota"]),
+            "codexBar":pick(get("codexBar"), &["providers","rotate","pageSize","rotateInterval","codexLiveQuota"]),
             "bridge":bridge, "cameras":cameras,
-            "weather": pick(&cfg["weather"], &["city","lat","lon","unit","model"]),
-            "night": pick(&cfg["night"], &["enabled","start","end","brightness","torch","torchMin"]),
+            "weather": pick(get("weather"), &["city","lat","lon","unit","model"]),
+            "night": pick(get("night"), &["enabled","start","end","brightness","torch","torchMin"]),
             "display":display,"pages":pages,"shortcuts":shortcuts,"rules":rules,
             "wallpaperRev": wallpaper_rev,
             "customFont": custom_font,
             "soundRevs": sound_revs,
-            "charge":pick(&cfg["charge"], &["enabled","min","max","reminders","reminderAutoDismiss"]),
-            "opencode":pick(&cfg["opencode"], &["alwaysCountdownSec"]),
-            "workBuddy":pick(&cfg["workBuddy"], &["phoneApprovals","sessions","onlyWhenAway","showProgress","shareSessionTitles","alwaysCountdownSec","progressDetail"])
+            "charge":pick(get("charge"), &["enabled","min","max","reminders","reminderAutoDismiss"]),
+            "opencode":pick(get("opencode"), &["alwaysCountdownSec"]),
+            "workBuddy":pick(get("workBuddy"), &["phoneApprovals","sessions","onlyWhenAway","showProgress","shareSessionTitles","alwaysCountdownSec","progressDetail"])
         });
         if !mqtt_actions.is_empty() {
             panel["mqttActions"] = Value::Array(mqtt_actions);
@@ -329,11 +358,29 @@ impl ConfigStore {
         {
             panel["homePage"] = phone["homePage"].clone();
         }
-        jsonc::to_dotnet_json(
+        let encoded = jsonc::to_dotnet_json(
             &json!({"version":version.to_string(),"config":panel}),
             false,
             true,
-        )
+        );
+        if self.change_seq() == seq
+            && let Ok(mut pc) = self.public_cache.lock()
+        {
+            if pc.len() >= PUBLIC_CACHE_MAX_ENTRIES && !pc.contains_key(&cache_key) {
+                pc.clear();
+            }
+            pc.insert(
+                cache_key,
+                PublicCacheEntry {
+                    cfg_ver: version,
+                    change_seq: seq,
+                    dir_mtimes,
+                    cached_at: std::time::Instant::now(),
+                    json: Arc::new(encoded.clone()),
+                },
+            );
+        }
+        encoded
     }
 }
 
@@ -416,6 +463,34 @@ mod tests {
             assert_eq!(saved[section][list][0][secret], "");
             assert!(saved[section][list][1][secret].is_null());
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn public_config_cache_hits_and_invalidates_on_save() {
+        let dir = std::env::temp_dir().join(format!("phonebox-pcache-{}", new_token()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = ConfigStore::new(dir.join("config.json"));
+        fs::write(
+            store.path(),
+            json!({"weather":{"city":"Tokyo"},"pages":[{"id":"p1","widgets":[]}]}).to_string(),
+        )
+        .unwrap();
+        let first = store.get_public_config_json(None);
+        let second = store.get_public_config_json(None);
+        assert_eq!(first, second);
+        assert!(first.contains("Tokyo"));
+
+        let (body, ver) = store.get_settings_json(true);
+        let mut settings: Value = serde_json::from_str(&body).unwrap();
+        settings["weather"]["city"] = json!("Kyoto");
+        store
+            .save_settings(&settings.to_string(), Some(ver), &[8765])
+            .unwrap();
+
+        let third = store.get_public_config_json(None);
+        assert!(third.contains("Kyoto"));
+        assert!(!third.contains("Tokyo"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

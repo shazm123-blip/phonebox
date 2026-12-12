@@ -48,8 +48,7 @@ pub fn local_router(router: axum::Router) -> axum::Router {
 }
 
 async fn rewrite_local(mut req: Request) -> Request {
-    let orig_path = req.uri().path().to_string();
-    if let Some(rewritten) = pb_gate::rewrite_agent_api_path(&orig_path) {
+    if let Some(rewritten) = pb_gate::rewrite_agent_api_path(req.uri().path()) {
         let new_pq = match req.uri().query() {
             Some(q) => format!("{rewritten}?{q}"),
             None => rewritten,
@@ -117,14 +116,25 @@ impl PhoneSession {
         let Some(s) = session else {
             return std::future::pending().await;
         };
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let w = Arc::clone(&wake);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || w.notify_one());
+        s.gate.config.add_change_hook(Arc::downgrade(&hook));
+        s.gate.usb.add_revoke_hook(Arc::downgrade(&hook));
+        let _keep_hook = hook;
         loop {
             let changed = s.gate.changed.notified();
+            let hooked = wake.notified();
+            tokio::pin!(changed);
+            tokio::pin!(hooked);
+            changed.as_mut().enable();
+            hooked.as_mut().enable();
             if !s.allowed() {
                 return;
             }
             tokio::select! {
                 _ = changed => {},
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                _ = hooked => {},
             }
         }
     }
@@ -139,26 +149,65 @@ impl GateState {
         auth: Option<&str>,
     ) -> bool {
         let _lock = self.phones.access.lock().unwrap();
+        if kind == ListenerKind::UsbTls {
+            let is_blocked = blocked(&self.config.get_cached().0, id);
+            if self.usb.authorize_and_remember(
+                req.method().as_str(),
+                req.uri().path(),
+                "",
+                auth,
+                id,
+                is_blocked,
+            ) != pb_tls::usb::UsbAccess::Allowed
+            {
+                return false;
+            }
+            let session = PhoneSession {
+                gate: self.clone(),
+                kind,
+                id: id.to_owned(),
+                auth: auth.map(str::to_owned),
+                method: req.method().as_str().to_owned(),
+                path: req.uri().path().to_owned(),
+            };
+            self.phones.touch(id, kind, req.headers());
+            req.extensions_mut().insert(session);
+            return true;
+        }
         let session = PhoneSession {
             gate: self.clone(),
             kind,
             id: id.to_owned(),
             auth: auth.map(str::to_owned),
-            method: req.method().to_string(),
-            path: req.uri().path().to_string(),
+            method: req.method().as_str().to_owned(),
+            path: req.uri().path().to_owned(),
         };
         if !session.allowed() {
-            if kind == ListenerKind::UsbTls && blocked(&self.config.get_cached().0, id) {
-                self.usb.forget_authorization(auth, id);
-            }
             return false;
-        }
-        if kind == ListenerKind::UsbTls {
-            self.usb.remember_device(auth, id);
         }
         self.phones.touch(id, kind, req.headers());
         req.extensions_mut().insert(session);
         true
+    }
+}
+
+fn record_phone_presence(gate: &GateState, headers: &axum::http::HeaderMap) {
+    let Some(ver) = headers.get("x-phonebox-app").and_then(|v| v.to_str().ok()) else {
+        return;
+    };
+    if let Some(appr) = gate.approvals.as_ref() {
+        appr.mark_phone_seen();
+    }
+    if let Some(upd) = gate.update.as_ref() {
+        let platform_hdr = headers
+            .get("x-phonebox-platform")
+            .and_then(|v| v.to_str().ok());
+        let model_hdr = headers
+            .get("x-phonebox-model")
+            .and_then(|v| v.to_str().ok());
+        if !pb_widgets::update::is_ios_app(platform_hdr, model_hdr) {
+            upd.record_android_app_version(ver);
+        }
     }
 }
 
@@ -168,99 +217,132 @@ pub async fn gate_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path().to_string();
-    let method = req.method().as_str().to_string();
-    let track = pb_gate::RequestTimings::should_track(&path);
-    let route_label = if track {
-        pb_gate::canonical_api_route(&method, &path)
-    } else {
-        None
+    let (route_label, frame_opts) = {
+        let path = req.uri().path();
+        let track = pb_gate::RequestTimings::should_track(path);
+        let label = if track {
+            pb_gate::canonical_api_route(req.method().as_str(), path)
+        } else {
+            None
+        };
+        (label, pb_gate::x_frame_options(path))
     };
     let started = Instant::now();
-
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let auth = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let device_id = req
-        .headers()
-        .get("x-phonebox-device")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
-    let app_ver = req
-        .headers()
-        .get("x-phonebox-app")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let platform_hdr = req
-        .headers()
-        .get("x-phonebox-platform")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let model_hdr = req
-        .headers()
-        .get("x-phonebox-model")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let record_phone_presence = || {
-        if let Some(ver) = app_ver.as_deref() {
-            if let Some(appr) = gate.approvals.as_ref() {
-                appr.mark_phone_seen();
-            }
-            if let Some(upd) = gate.update.as_ref()
-                && !pb_widgets::update::is_ios_app(platform_hdr.as_deref(), model_hdr.as_deref())
-            {
-                upd.record_android_app_version(ver);
-            }
-        }
-    };
 
     let resp = match listener.kind {
         ListenerKind::UsbTls => {
             if !listener.is_https {
                 StatusCode::FORBIDDEN.into_response()
             } else {
-                match gate.usb.authorize(&method, &path, &origin, auth.as_deref()) {
-                    pb_tls::usb::UsbAccess::Unauthorized => {
-                        StatusCode::UNAUTHORIZED.into_response()
-                    }
-                    pb_tls::usb::UsbAccess::Forbidden => StatusCode::FORBIDDEN.into_response(),
-                    pb_tls::usb::UsbAccess::Allowed => {
-                        let allowed = if let Some(id) = device_id
-                            .as_deref()
-                            .filter(|v| pb_tls::usb::is_valid_device_id(Some(v)))
-                        {
-                            gate.attach_phone(&mut req, listener.kind, id, auth.as_deref())
-                        } else if device_id.as_deref().unwrap_or("").is_empty()
-                            && method == "GET"
-                            && path == "/api/pair"
-                        {
+                let origin = req
+                    .headers()
+                    .get(header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if !origin.is_empty() {
+                    StatusCode::FORBIDDEN.into_response()
+                } else {
+                    let valid_id = req
+                        .headers()
+                        .get("x-phonebox-device")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|v| pb_tls::usb::is_valid_device_id(Some(v)))
+                        .map(str::to_owned);
+                    if let Some(id) = valid_id {
+                        let outcome = {
                             let _lock = gate.phones.access.lock().unwrap();
-                            let ids = gate.usb.devices_of(auth.as_deref());
-                            let (cfg, _) = gate.config.get_cached();
-                            if let Some(bad) = ids.iter().find(|id| blocked(&cfg, id)) {
-                                gate.usb.forget_authorization(auth.as_deref(), bad);
-                                false
-                            } else {
-                                !ids.is_empty()
+                            let auth = req
+                                .headers()
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok());
+                            let is_blocked = blocked(&gate.config.get_cached().0, &id);
+                            let res = gate.usb.authorize_and_remember(
+                                req.method().as_str(),
+                                req.uri().path(),
+                                origin,
+                                auth,
+                                &id,
+                                is_blocked,
+                            );
+                            if res == pb_tls::usb::UsbAccess::Allowed {
+                                let session = PhoneSession {
+                                    gate: gate.clone(),
+                                    kind: listener.kind,
+                                    id: id.clone(),
+                                    auth: auth.map(str::to_owned),
+                                    method: req.method().as_str().to_owned(),
+                                    path: req.uri().path().to_owned(),
+                                };
+                                gate.phones.touch(&id, listener.kind, req.headers());
+                                req.extensions_mut().insert(session);
                             }
-                        } else {
-                            false
+                            res
                         };
-                        if !allowed {
-                            StatusCode::FORBIDDEN.into_response()
-                        } else {
-                            record_phone_presence();
-                            let mut r = next.run(req).await;
-                            apply_std_headers(&mut r, &path);
-                            r
+                        match outcome {
+                            pb_tls::usb::UsbAccess::Unauthorized => {
+                                StatusCode::UNAUTHORIZED.into_response()
+                            }
+                            pb_tls::usb::UsbAccess::Forbidden => {
+                                StatusCode::FORBIDDEN.into_response()
+                            }
+                            pb_tls::usb::UsbAccess::Allowed => {
+                                record_phone_presence(&gate, req.headers());
+                                let mut r = next.run(req).await;
+                                apply_std_headers(&mut r, frame_opts);
+                                r
+                            }
+                        }
+                    } else {
+                        let auth = req
+                            .headers()
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok());
+                        let device_empty = req
+                            .headers()
+                            .get("x-phonebox-device")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty();
+                        match gate.usb.authorize(
+                            req.method().as_str(),
+                            req.uri().path(),
+                            origin,
+                            auth,
+                        ) {
+                            pb_tls::usb::UsbAccess::Unauthorized => {
+                                StatusCode::UNAUTHORIZED.into_response()
+                            }
+                            pb_tls::usb::UsbAccess::Forbidden => {
+                                StatusCode::FORBIDDEN.into_response()
+                            }
+                            pb_tls::usb::UsbAccess::Allowed => {
+                                let allowed = if device_empty
+                                    && req.method().as_str() == "GET"
+                                    && req.uri().path() == "/api/pair"
+                                {
+                                    let _lock = gate.phones.access.lock().unwrap();
+                                    let ids = gate.usb.devices_of(auth);
+                                    let (cfg, _) = gate.config.get_cached();
+                                    if let Some(bad) = ids.iter().find(|id| blocked(&cfg, id)) {
+                                        gate.usb.forget_authorization(auth, bad);
+                                        false
+                                    } else {
+                                        !ids.is_empty()
+                                    }
+                                } else {
+                                    false
+                                };
+                                if !allowed {
+                                    StatusCode::FORBIDDEN.into_response()
+                                } else {
+                                    record_phone_presence(&gate, req.headers());
+                                    let mut r = next.run(req).await;
+                                    apply_std_headers(&mut r, frame_opts);
+                                    r
+                                }
+                            }
                         }
                     }
                 }
@@ -289,14 +371,26 @@ pub async fn gate_middleware(
                         .to_string(),
                 };
                 let q_token = query_param(req.uri().query(), "token");
-                match pb_tls::lan::authorize_request(
-                    &lan_auth,
-                    &method,
-                    &path,
-                    &origin,
-                    auth.as_deref(),
-                    q_token.as_deref(),
-                ) {
+                let access = {
+                    let origin = req
+                        .headers()
+                        .get(header::ORIGIN)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let auth = req
+                        .headers()
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    pb_tls::lan::authorize_request(
+                        &lan_auth,
+                        req.method().as_str(),
+                        req.uri().path(),
+                        origin,
+                        auth,
+                        q_token.as_deref(),
+                    )
+                };
+                match access {
                     pb_tls::lan::LanAccess::Denied => StatusCode::FORBIDDEN.into_response(),
                     pb_tls::lan::LanAccess::PairingClaim | pb_tls::lan::LanAccess::Webhook => {
                         let mut r = next.run(req).await;
@@ -305,6 +399,16 @@ pub async fn gate_middleware(
                         r
                     }
                     pb_tls::lan::LanAccess::Phone => {
+                        let device_id = req
+                            .headers()
+                            .get("x-phonebox-device")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.trim().to_string());
+                        let auth = req
+                            .headers()
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
                         if !pb_tls::usb::is_valid_device_id(device_id.as_deref())
                             || !gate.attach_phone(
                                 &mut req,
@@ -315,9 +419,9 @@ pub async fn gate_middleware(
                         {
                             StatusCode::FORBIDDEN.into_response()
                         } else {
-                            record_phone_presence();
+                            record_phone_presence(&gate, req.headers());
                             let mut r = next.run(req).await;
-                            apply_std_headers(&mut r, &path);
+                            apply_std_headers(&mut r, frame_opts);
                             r
                         }
                     }
@@ -325,89 +429,96 @@ pub async fn gate_middleware(
             }
         }
         ListenerKind::LocalHttp => {
-            let host = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok());
-            let sec_site = req
-                .headers()
-                .get("sec-fetch-site")
-                .and_then(|v| v.to_str().ok());
-            let sec_mode = req
-                .headers()
-                .get("sec-fetch-mode")
-                .and_then(|v| v.to_str().ok());
+            let local_allowed = {
+                let path = req.uri().path();
+                let method = req.method().as_str();
+                let headers = req.headers();
+                let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+                let origin = headers
+                    .get(header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let sec_site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+                let sec_mode = headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok());
 
-            let is_tab_path = path.eq_ignore_ascii_case("/api/camera/tab")
-                || path.eq_ignore_ascii_case("/api/camera/tabs");
-            let host_bare = host.map(pb_gate::host_without_port).unwrap_or("");
-            let host_local = host_bare == "127.0.0.1" || host_bare == "localhost";
-            if host_local && is_tab_path && origin.starts_with("chrome-extension://") {
-                let (live, _) = gate.config.get_cached();
-                if pb_widgets::camera::is_allowed_extension_origin(&live, &origin) {
-                    let mut r = next.run(req).await;
-                    apply_std_headers(&mut r, &path);
-                    if let Some(label) = route_label {
-                        gate.timings
-                            .add(&label, started.elapsed().as_millis() as i64);
-                    }
-                    return r;
-                }
-            }
+                let is_tab_path = path.eq_ignore_ascii_case("/api/camera/tab")
+                    || path.eq_ignore_ascii_case("/api/camera/tabs");
+                let host_bare = host.map(pb_gate::host_without_port).unwrap_or("");
+                let host_local = host_bare == "127.0.0.1" || host_bare == "localhost";
+                let ext_ok =
+                    if host_local && is_tab_path && origin.starts_with("chrome-extension://") {
+                        let (live, _) = gate.config.get_cached();
+                        pb_widgets::camera::is_allowed_extension_origin(&live, origin)
+                    } else {
+                        false
+                    };
 
-            let spotify_cb_ok = method.eq_ignore_ascii_case("GET")
-                && path.eq_ignore_ascii_case("/api/controls/spotify/callback")
-                && gate.spotify.as_ref().is_some_and(|s| {
-                    s.has_pending_state(query_param(req.uri().query(), "state").as_deref())
-                });
-
-            let decision = pb_gate::check_local_request(
-                gate.local_port,
-                host,
-                if origin.is_empty() {
-                    None
+                if ext_ok {
+                    Some(true)
                 } else {
-                    Some(&origin)
-                },
-                if spotify_cb_ok { None } else { sec_site },
-                if spotify_cb_ok { None } else { sec_mode },
-                &method,
-                &path,
-            );
-            if decision == pb_gate::LocalGateDecision::Forbidden {
-                StatusCode::FORBIDDEN.into_response()
-            } else {
-                if let Some(id) = device_id
-                    .as_deref()
-                    .filter(|v| pb_tls::usb::is_valid_device_id(Some(v)))
-                {
-                    gate.phones
-                        .touch(id, ListenerKind::LocalHttp, req.headers());
+                    let spotify_cb_ok = method.eq_ignore_ascii_case("GET")
+                        && path.eq_ignore_ascii_case("/api/controls/spotify/callback")
+                        && gate.spotify.as_ref().is_some_and(|s| {
+                            s.has_pending_state(query_param(req.uri().query(), "state").as_deref())
+                        });
+
+                    let decision = pb_gate::check_local_request(
+                        gate.local_port,
+                        host,
+                        (!origin.is_empty()).then_some(origin),
+                        if spotify_cb_ok { None } else { sec_site },
+                        if spotify_cb_ok { None } else { sec_mode },
+                        method,
+                        path,
+                    );
+                    if decision == pb_gate::LocalGateDecision::Forbidden {
+                        None
+                    } else {
+                        Some(false)
+                    }
                 }
-                record_phone_presence();
-                let mut r = next.run(req).await;
-                apply_std_headers(&mut r, &path);
-                r
+            };
+
+            match local_allowed {
+                None => StatusCode::FORBIDDEN.into_response(),
+                Some(is_ext) => {
+                    if !is_ext {
+                        if let Some(id) = req
+                            .headers()
+                            .get("x-phonebox-device")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim)
+                            .filter(|v| pb_tls::usb::is_valid_device_id(Some(v)))
+                        {
+                            gate.phones
+                                .touch(id, ListenerKind::LocalHttp, req.headers());
+                        }
+                        record_phone_presence(&gate, req.headers());
+                    }
+                    let mut r = next.run(req).await;
+                    apply_std_headers(&mut r, frame_opts);
+                    r
+                }
             }
         }
     };
 
     if let Some(label) = route_label {
         let ms = started.elapsed().as_millis() as i64;
-        gate.timings.add(&label, ms);
+        gate.timings.add(label, ms);
     }
 
     resp
 }
 
-fn apply_std_headers(r: &mut Response, path: &str) {
+fn apply_std_headers(r: &mut Response, frame_opts: &'static str) {
     if !r.headers().contains_key(header::CACHE_CONTROL) {
         r.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     r.headers_mut().insert(
         header::X_FRAME_OPTIONS,
-        HeaderValue::from_static(pb_gate::x_frame_options(path)),
+        HeaderValue::from_static(frame_opts),
     );
 }
 

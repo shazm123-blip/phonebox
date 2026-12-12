@@ -17,6 +17,7 @@ use serde_json::Value;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_STREAM_BYTES: usize = 65_536;
 const MAX_OUTPUT_UTF16: usize = 4_000;
+const MAX_COMMAND_CACHE: usize = 128;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,6 +119,16 @@ impl CommandRunner {
             if let Some(r) = res
                 && self.still_current(&page_id, &widget_id, &command)
             {
+                if g.cache.len() >= MAX_COMMAND_CACHE
+                    && !g.cache.contains_key(&key)
+                    && let Some(oldest) = g
+                        .cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.at)
+                        .map(|(k, _)| k.clone())
+                {
+                    g.cache.remove(&oldest);
+                }
                 g.cache.insert(key.clone(), r);
             }
             g.running.remove(&key);

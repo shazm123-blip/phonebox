@@ -91,3 +91,32 @@ fn merges_bambu_reports_h2_packed_temps_and_splits_jpegs() {
     assert_eq!(frames[0], vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]);
     assert_eq!(frames[1], vec![0xFF, 0xD8, 0x33, 0xFF, 0xD9]);
 }
+
+#[test]
+fn jpeg_splitter_handles_split_markers_across_small_chunks_in_linear_time() {
+    let mut sp = JpegSplitter::new(64);
+    let mut frames = Vec::new();
+    // Split SOI across chunks (0xFF | 0xD8) and split EOI across chunks (0xFF | 0xD9)
+    for chunk in [
+        &[0x12u8, 0xFF][..],
+        &[0xD8, 0x01, 0x02, 0xFF][..],
+        &[0x00, 0x03, 0xFF][..],
+        &[0xD9, 0x99, 0xFF][..],
+        &[0xD8, 0xAA, 0xFF, 0xD9][..],
+    ] {
+        sp.push(chunk, |f| frames.push(f));
+    }
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        frames[0],
+        vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0x00, 0x03, 0xFF, 0xD9]
+    );
+    assert_eq!(frames[1], vec![0xFF, 0xD8, 0xAA, 0xFF, 0xD9]);
+
+    // Oversized frame without EOI resets cleanly and recovers next valid frame
+    sp.push(&[0xFF, 0xD8], |f| frames.push(f));
+    sp.push(&[0x11; 80], |f| frames.push(f));
+    sp.push(&[0xFF, 0xD8, 0x42, 0xFF, 0xD9], |f| frames.push(f));
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[2], vec![0xFF, 0xD8, 0x42, 0xFF, 0xD9]);
+}

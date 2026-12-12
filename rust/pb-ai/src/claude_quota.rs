@@ -812,6 +812,25 @@ pub struct ExtraClaudeTracker {
 }
 
 impl ExtraClaudeTracker {
+    pub fn is_any_due(&self, cfg: &serde_json::Map<String, Value>, now_ms: i64) -> bool {
+        let entries = parse_extra_dirs(cfg);
+        if entries.is_empty() {
+            return !self.accounts.is_empty() || !self.view.is_empty();
+        }
+        if entries.len() != self.accounts.len() {
+            return true;
+        }
+        for (_, dir_str) in entries {
+            let expanded = expand_tilde(&dir_str);
+            let canonical_key = expanded.to_string_lossy().trim_end_matches('/').to_string();
+            match self.accounts.get(&canonical_key) {
+                Some(acc) if !acc.is_due(now_ms) => {}
+                _ => return true,
+            }
+        }
+        false
+    }
+
     pub fn tick_live(
         &mut self,
         cfg: &serde_json::Map<String, Value>,

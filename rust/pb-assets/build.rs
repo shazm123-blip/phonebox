@@ -19,7 +19,7 @@ fn main() {
     let gz_dir = out_dir.join("gz");
     fs::create_dir_all(&gz_dir).expect("create gz out dir");
 
-    let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut entries: Vec<(String, String, PathBuf, usize)> = Vec::new();
 
     // Top-level agent embedded resources matching PhoneBox.Agent.csproj
     let agent_files: &[(&str, &str)] = &[
@@ -39,7 +39,12 @@ fn main() {
         println!("cargo:rerun-if-changed={}", src.display());
         let bytes = fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
         let gz_path = write_gz(&gz_dir, entries.len(), &bytes);
-        entries.push(((*name).to_string(), (*mime).to_string(), gz_path));
+        entries.push((
+            (*name).to_string(),
+            (*mime).to_string(),
+            gz_path,
+            bytes.len(),
+        ));
     }
 
     // Pre-build exact /api/catalog response payload:
@@ -56,6 +61,7 @@ fn main() {
         "__catalog__.json".to_string(),
         "application/json; charset=utf-8".to_string(),
         catalog_gz,
+        catalog_json.len(),
     ));
 
     // Panel web assets matching PhoneBox.Agent.csproj + PanelFiles.cs allowlist:
@@ -85,11 +91,12 @@ fn main() {
     code.push_str("    pub name: &'static str,\n");
     code.push_str("    pub content_type: &'static str,\n");
     code.push_str("    pub gzipped: &'static [u8],\n");
+    code.push_str("    pub uncompressed_len: usize,\n");
     code.push_str("}\n\n");
     code.push_str("pub static ASSETS: &[EmbeddedAsset] = &[\n");
-    for (name, mime, gz_path) in &entries {
+    for (name, mime, gz_path, raw_len) in &entries {
         code.push_str(&format!(
-            "    EmbeddedAsset {{ name: {name:?}, content_type: {mime:?}, gzipped: include_bytes!({:?}) }},\n",
+            "    EmbeddedAsset {{ name: {name:?}, content_type: {mime:?}, gzipped: include_bytes!({:?}), uncompressed_len: {raw_len} }},\n",
             gz_path.to_string_lossy()
         ));
     }
@@ -105,7 +112,7 @@ fn collect_dir(
     prefix: &str,
     fonts_only: bool,
     gz_dir: &Path,
-    entries: &mut Vec<(String, String, PathBuf)>,
+    entries: &mut Vec<(String, String, PathBuf, usize)>,
 ) {
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
@@ -131,7 +138,7 @@ fn collect_dir(
         let logical = format!("{prefix}/{fname}");
         let mime = panel_mime(fname);
         let gz_path = write_gz(gz_dir, entries.len(), &raw);
-        entries.push((logical, mime.to_string(), gz_path));
+        entries.push((logical, mime.to_string(), gz_path, raw.len()));
     }
 }
 

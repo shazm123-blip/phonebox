@@ -2,6 +2,7 @@
 //! (`agent/PhoneBox.Agent/CalendarMonitor.cs` + `WindowsZones.cs`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,15 +124,17 @@ impl CalendarMonitor {
         matching.into_iter().filter(|e| e.start == first).collect()
     }
 
-    /// Spawns background refresh loop (sleeps cleanly when no calendars are configured).
+    /// Spawns background refresh loop (sleeps cleanly with 0 Hz wakeups when no calendars are configured).
     pub fn spawn(self: &Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             let mut forced = true;
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                cfg_wake.mark();
                 let sources = me.read_sources();
                 let key = sources
                     .iter()
@@ -169,14 +172,31 @@ impl CalendarMonitor {
                     }
                 }
 
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() { break; }
+                if sources.is_empty() {
+                    let (cont, extra) = cfg_wake.wait_or_notify(&me.wake, &mut shutdown).await;
+                    if !cont {
+                        break;
                     }
-                    _ = me.wake.notified() => {
+                    if extra {
                         forced = true;
                     }
-                    _ = tokio::time::sleep(POLL_STEP) => {}
+                } else {
+                    let wait = {
+                        let g = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.last_refresh
+                            .map(|t| REFRESH_INTERVAL.saturating_sub(t.elapsed()))
+                            .unwrap_or(POLL_STEP)
+                            .max(POLL_STEP)
+                    };
+                    let (cont, extra) = cfg_wake
+                        .sleep_or_notify(wait, &me.wake, &mut shutdown)
+                        .await;
+                    if !cont {
+                        break;
+                    }
+                    if extra {
+                        forced = true;
+                    }
                 }
             }
         });
@@ -240,42 +260,70 @@ impl CalendarMonitor {
         let mut fetched_good: HashMap<String, Vec<CalendarEvent>> = HashMap::new();
         let live_urls: HashSet<&str> = sources.iter().map(|s| s.url.as_str()).collect();
 
-        for src in sources {
-            let fetch_url = rewrite_webcal(&src.url);
-            let mut opts = CurlOptions::get(&fetch_url);
-            opts.user_agent = "PhoneBox";
-            opts.timeout = FETCH_TIMEOUT;
-            opts.connect_timeout = Duration::from_secs(10);
-            opts.max_body_bytes = MAX_ICS_BYTES;
-            opts.allow_redirects = Some(5);
+        type CalFetchOutcome = Result<Vec<CalendarEvent>, String>;
+        const MAX_WORKERS: usize = 4;
+        let workers = sources.len().min(MAX_WORKERS);
+        let outcomes: Mutex<Vec<Option<CalFetchOutcome>>> = Mutex::new(vec![None; sources.len()]);
+        let next_idx = AtomicUsize::new(0);
+        let run_worker = || {
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(src) = sources.get(idx) else {
+                    break;
+                };
+                let fetch_url = rewrite_webcal(&src.url);
+                let mut opts = CurlOptions::get(&fetch_url);
+                opts.user_agent = "PhoneBox";
+                opts.timeout = FETCH_TIMEOUT;
+                opts.connect_timeout = Duration::from_secs(10);
+                opts.max_body_bytes = MAX_ICS_BYTES;
+                opts.allow_redirects = Some(5);
 
-            match curl_fetch(&opts) {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    let text = String::from_utf8_lossy(&resp.body);
-                    let src_id = hex::encode(Sha256::digest(src.url.as_bytes()))[..16].to_string();
-                    let evs = parse_ics(&text, &src.name, &src.color, &src_id, from_utc, to_utc);
+                let res = match curl_fetch(&opts) {
+                    Ok(resp) if (200..300).contains(&resp.status) => {
+                        let text = String::from_utf8_lossy(&resp.body);
+                        let src_id =
+                            hex::encode(Sha256::digest(src.url.as_bytes()))[..16].to_string();
+                        Ok(parse_ics(
+                            &text, &src.name, &src.color, &src_id, from_utc, to_utc,
+                        ))
+                    }
+                    Ok(resp) => Err(format!("{}: HTTP {}", src.name, resp.status)),
+                    Err(err) => Err(format!("{}: {err}", src.name)),
+                };
+                outcomes.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(res);
+            }
+        };
+        if workers <= 1 {
+            run_worker();
+        } else {
+            std::thread::scope(|s| {
+                for _ in 1..workers {
+                    s.spawn(run_worker);
+                }
+                run_worker();
+            });
+        }
+
+        let ordered = outcomes.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (src, outcome) in sources.iter().zip(ordered) {
+            match outcome {
+                Some(Ok(evs)) => {
                     all_events.extend(evs.clone());
                     fetched_good.insert(src.url.clone(), evs);
                 }
-                Ok(resp) => {
-                    errors.push(format!("{}: HTTP {}", src.name, resp.status));
-                    let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                Some(Err(err_msg)) => {
+                    errors.push(err_msg);
                     if let Some(prev) = g.last_good.get(&src.url) {
                         all_events.extend(prev.clone());
                     }
                 }
-                Err(err) => {
-                    errors.push(format!("{}: {err}", src.name));
-                    let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(prev) = g.last_good.get(&src.url) {
-                        all_events.extend(prev.clone());
-                    }
-                }
+                None => {}
             }
         }
 
         all_events.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.title.cmp(&b.title)));
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.last_good.retain(|u, _| live_urls.contains(u.as_str()));
         for (u, evs) in fetched_good {
             g.last_good.insert(u, evs);

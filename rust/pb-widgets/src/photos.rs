@@ -133,7 +133,7 @@ struct FrameState {
     scanning: bool,
     error: Option<String>,
     entries: Vec<PhotoEntry>,
-    by_id: HashMap<String, PhotoEntry>,
+    by_id: HashMap<String, usize>,
     failed_scales: HashSet<String>,
 }
 
@@ -189,7 +189,9 @@ impl PhotoFrame {
             g.by_id.clear();
             g.failed_scales.clear();
             drop(g);
-            let _ = fs::remove_dir_all(&self.cache_dir);
+            if self.cache_dir.exists() {
+                let _ = fs::remove_dir_all(&self.cache_dir);
+            }
             return;
         }
         if !shown || new_key != g.key {
@@ -209,7 +211,9 @@ impl PhotoFrame {
         let (live, _) = self.cfg.get_cached();
         let spec = read_source_spec(&live);
         if matches!(spec, SourceSpec::Unconfigured) {
-            let _ = fs::remove_dir_all(&self.cache_dir);
+            if self.cache_dir.exists() {
+                let _ = fs::remove_dir_all(&self.cache_dir);
+            }
             return PhotosListResponse {
                 ids: Vec::new(),
                 error: None,
@@ -277,7 +281,7 @@ impl PhotoFrame {
         let spec = read_source_spec(&live);
         let entry = {
             let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.by_id.get(id).cloned()
+            g.by_id.get(id).and_then(|&idx| g.entries.get(idx)).cloned()
         };
         let Some(entry) = entry else {
             return Err("Unknown photo".to_string());
@@ -291,6 +295,18 @@ impl PhotoFrame {
                 len,
                 ..
             } => {
+                // Fast lock-free path for direct small images and disk-cache hits; only serialize `sips` misses.
+                let me_fast = Arc::clone(self);
+                let root_fast = root.clone();
+                let path_fast = path.clone();
+                let fast = tokio::task::spawn_blocking(move || {
+                    me_fast.try_serve_folder_photo_cached(&root_fast, &path_fast, mtime_ticks, len)
+                })
+                .await
+                .unwrap_or_else(|_| Err("That photo can't be shown".to_string()))?;
+                if let Some(payload) = fast {
+                    return Ok(payload);
+                }
                 let _guard = self.scale_lock.lock().await;
                 let me = Arc::clone(self);
                 tokio::task::spawn_blocking(move || {
@@ -323,7 +339,11 @@ impl PhotoFrame {
             return None;
         }
         let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let cap = g.by_id.get(id)?.caption();
+        let cap = g
+            .by_id
+            .get(id)
+            .and_then(|&idx| g.entries.get(idx))?
+            .caption();
         if cap.is_empty() {
             None
         } else {
@@ -414,7 +434,8 @@ impl PhotoFrame {
                     }
                     g.by_id = entries
                         .iter()
-                        .map(|e| (e.id().to_string(), e.clone()))
+                        .enumerate()
+                        .map(|(i, e)| (e.id().to_string(), i))
                         .collect();
                     g.entries = entries;
                     g.error = None;
@@ -609,6 +630,68 @@ impl PhotoFrame {
             }
         }
         Ok(entries)
+    }
+
+    /// Serves a folder photo without taking `scale_lock` if it is a direct phone-safe image or a disk-cache hit.
+    /// Returns `Ok(None)` when `sips` downscaling is needed under `scale_lock`.
+    fn try_serve_folder_photo_cached(
+        &self,
+        root: &Path,
+        path: &Path,
+        expected_mtime: i64,
+        expected_len: u64,
+    ) -> Result<Option<PhotoPayload>, String> {
+        verify_no_symlink_ancestors(root, path)?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|_| "That photo is no longer available".to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("That photo is no longer available".to_string());
+        }
+        let len = meta.len();
+        if len == 0 || len > MAX_SOURCE_BYTES {
+            return Err("That photo is too large to show".to_string());
+        }
+        let actual_mtime = mtime_to_ticks(meta.modified().ok());
+        let cache_name = cache_filename(
+            path,
+            if actual_mtime != 0 {
+                actual_mtime
+            } else {
+                expected_mtime
+            },
+            if len != 0 { len } else { expected_len },
+        );
+        let cache_path = self.cache_dir.join(&cache_name);
+        if let Ok(cached) = fs::read(&cache_path)
+            && !cached.is_empty()
+        {
+            return Ok(Some(PhotoPayload {
+                bytes: cached,
+                content_type: "image/jpeg",
+            }));
+        }
+        if len <= DIRECT_MAX_BYTES {
+            let bytes =
+                fs::read(path).map_err(|_| "That photo is no longer available".to_string())?;
+            let Some((mime, dims)) = sniff_image_and_dims(&bytes) else {
+                return Err("That photo can't be shown".to_string());
+            };
+            let phone_safe = dims.is_some_and(|(w, h)| {
+                w >= 1
+                    && h >= 1
+                    && w <= PHONE_SAFE_MAX_SIDE
+                    && h <= PHONE_SAFE_MAX_SIDE
+                    && (w as u64) * (h as u64) <= PHONE_SAFE_MAX_PIXELS
+                    && len <= PHONE_SAFE_MAX_BYTES
+            });
+            if phone_safe {
+                return Ok(Some(PhotoPayload {
+                    bytes,
+                    content_type: mime,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn serve_folder_photo(

@@ -140,6 +140,7 @@ enum MinuteSlot {
 pub struct StockService {
     cfg: Arc<ConfigStore>,
     quote_gate: Mutex<QuoteCache>,
+    fetch_gate: Mutex<()>,
     minute_gate: Mutex<HashMap<String, MinuteSlot>>,
 }
 
@@ -154,6 +155,7 @@ impl StockService {
                 error: None,
                 quotes: HashMap::new(),
             }),
+            fetch_gate: Mutex::new(()),
             minute_gate: Mutex::new(HashMap::new()),
         }
     }
@@ -174,53 +176,75 @@ impl StockService {
             };
         }
         let key = list.join(",");
-        let mut g = self.quote_gate.lock().unwrap_or_else(|e| e.into_inner());
-        let now = now_epoch_ms();
         let live_set: HashSet<&str> = list.iter().map(String::as_str).collect();
-        g.quotes.retain(|k, _| live_set.contains(k.as_str()));
 
-        if key != g.symbols_key || now - g.last_attempt > QUOTE_TTL_MS {
-            g.symbols_key = key;
-            g.last_attempt = now;
-            let query = list
-                .iter()
-                .map(|s| sanitize_code(s))
-                .collect::<Vec<_>>()
-                .join(",");
-            let url = format!("https://qt.gtimg.cn/q={query}");
-            let mut opts = CurlOptions::get(&url);
-            opts.user_agent = "";
-            opts.timeout = TIMEOUT;
-            opts.connect_timeout = TIMEOUT;
-            opts.max_body_bytes = MAX_BYTES;
-            opts.allow_redirects = None;
-            opts.compressed = false;
+        // Fast path: serve cached quotes without contending with any network fetch.
+        let need_fetch = {
+            let mut g = self.quote_gate.lock().unwrap_or_else(|e| e.into_inner());
+            g.quotes.retain(|k, _| live_set.contains(k.as_str()));
+            let now = now_epoch_ms();
+            key != g.symbols_key || now - g.last_attempt > QUOTE_TTL_MS
+        };
 
-            match curl_fetch(&opts) {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    let (decoded, _, _) = GB18030.decode(&resp.body);
-                    let parsed = parse_tencent_quotes(&decoded, &live_set);
-                    if parsed.is_empty() {
-                        g.error = Some("no quotes".to_string());
-                    } else if parsed.len() < list.len() {
-                        for q in parsed {
-                            g.quotes.insert(q.code.clone(), q);
-                        }
-                        g.error = Some("incomplete quotes".to_string());
-                    } else {
-                        for q in parsed {
-                            g.quotes.insert(q.code.clone(), q);
-                        }
-                        g.updated_at = now_epoch_ms();
-                        g.error = None;
-                    }
+        if need_fetch {
+            // Serialize network fetches separately so `quote_gate` is NEVER held across network I/O.
+            let _fg = self.fetch_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let still_due = {
+                let mut g = self.quote_gate.lock().unwrap_or_else(|e| e.into_inner());
+                let now = now_epoch_ms();
+                if key != g.symbols_key || now - g.last_attempt > QUOTE_TTL_MS {
+                    g.symbols_key = key.clone();
+                    g.last_attempt = now;
+                    true
+                } else {
+                    false
                 }
-                _ => {
-                    g.error = Some("fetch failed".to_string());
+            };
+            if still_due {
+                let query = list
+                    .iter()
+                    .map(|s| sanitize_code(s))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let url = format!("https://qt.gtimg.cn/q={query}");
+                let mut opts = CurlOptions::get(&url);
+                opts.user_agent = "";
+                opts.timeout = TIMEOUT;
+                opts.connect_timeout = TIMEOUT;
+                opts.max_body_bytes = MAX_BYTES;
+                opts.allow_redirects = None;
+                opts.compressed = false;
+
+                let fetched = curl_fetch(&opts);
+                let mut g = self.quote_gate.lock().unwrap_or_else(|e| e.into_inner());
+                g.quotes.retain(|k, _| live_set.contains(k.as_str()));
+                match fetched {
+                    Ok(resp) if (200..300).contains(&resp.status) => {
+                        let (decoded, _, _) = GB18030.decode(&resp.body);
+                        let parsed = parse_tencent_quotes(&decoded, &live_set);
+                        if parsed.is_empty() {
+                            g.error = Some("no quotes".to_string());
+                        } else if parsed.len() < list.len() {
+                            for q in parsed {
+                                g.quotes.insert(q.code.clone(), q);
+                            }
+                            g.error = Some("incomplete quotes".to_string());
+                        } else {
+                            for q in parsed {
+                                g.quotes.insert(q.code.clone(), q);
+                            }
+                            g.updated_at = now_epoch_ms();
+                            g.error = None;
+                        }
+                    }
+                    _ => {
+                        g.error = Some("fetch failed".to_string());
+                    }
                 }
             }
         }
 
+        let g = self.quote_gate.lock().unwrap_or_else(|e| e.into_inner());
         let quotes = list
             .iter()
             .filter_map(|code| g.quotes.get(code).cloned())

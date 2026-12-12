@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
 use url::Url;
 
-use crate::net::{CurlOptions, PHONEBOX_UA, curl_fetch, system_tls_connector};
+use crate::net::{CurlOptions, PHONEBOX_UA, curl_fetch, system_tls_connector_async};
 
 const REST_TIMEOUT: Duration = Duration::from_secs(8);
 const REST_CALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -564,20 +564,19 @@ impl LlamaSwapMonitor {
     }
 
     pub fn spawn(self: &Arc<Self>, shutdown: watch::Receiver<bool>) {
-        // 1) Address & refreshSeconds watcher (1s check)
+        // 1) Address & refreshSeconds watcher (event-driven on config change, 0 Hz idle)
         {
             let me = Arc::clone(self);
             let mut sd = shutdown.clone();
             tokio::spawn(async move {
+                let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
+                cfg_wake.mark();
                 let (mut last_url, mut last_ref) = me.current_config();
                 loop {
-                    if *sd.borrow() {
+                    if !cfg_wake.wait(&mut sd).await {
                         break;
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                        _ = sd.changed() => { break; }
-                    }
+                    cfg_wake.mark();
                     let (url, refr) = me.current_config();
                     if url != last_url {
                         last_url = url;
@@ -713,9 +712,10 @@ impl LlamaSwapMonitor {
         else {
             return false;
         };
+        let _ = tcp.set_nodelay(true);
 
         if is_tls {
-            let Ok(connector) = system_tls_connector() else {
+            let Ok(connector) = system_tls_connector_async().await else {
                 return false;
             };
             let Ok(sni) = rustls::pki_types::ServerName::try_from(host.clone()) else {

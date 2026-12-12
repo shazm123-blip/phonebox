@@ -30,7 +30,6 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_EVERY: Duration = Duration::from_secs(2);
-const DISABLED_SLEEP: Duration = Duration::from_secs(2);
 const MAX_NOTIFICATIONS: usize = 20;
 const MAX_CHAT_MESSAGES: usize = 30;
 const MAX_WATCHED_GUILDS: usize = 10;
@@ -151,7 +150,7 @@ struct TextChannelMeta {
 
 #[derive(Debug, Clone)]
 pub struct DiscordImage {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub content_type: &'static str,
 }
 
@@ -1145,7 +1144,7 @@ impl DiscordMonitor {
             }
             let (mime, _) = sniff_image_and_dims(&resp.body)?;
             Some(DiscordImage {
-                data: resp.body,
+                data: Arc::from(resp.body),
                 content_type: mime,
             })
         })
@@ -1153,12 +1152,15 @@ impl DiscordMonitor {
         .ok()??;
 
         let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if g.img_bytes + fetched.data.len() > IMG_CACHE_LIMIT {
+        let existing_len = g.img_cache.get(&cache_key).map_or(0, |v| v.data.len());
+        if g.img_bytes.saturating_sub(existing_len) + fetched.data.len() > IMG_CACHE_LIMIT {
             g.img_cache.clear();
             g.img_bytes = 0;
         }
         g.img_bytes += fetched.data.len();
-        g.img_cache.insert(cache_key, fetched.clone());
+        if let Some(old) = g.img_cache.insert(cache_key, fetched.clone()) {
+            g.img_bytes = g.img_bytes.saturating_sub(old.data.len());
+        }
         Some(fetched)
     }
 
@@ -1320,11 +1322,13 @@ impl DiscordMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             let mut failures: u32 = 0;
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                cfg_wake.mark();
                 let dcfg = {
                     let (live, _) = me.cfg.get_cached();
                     read_discord_cfg(&live)
@@ -1339,9 +1343,8 @@ impl DiscordMonitor {
                         g.refused_creds = None;
                         g.chat_messages.clear();
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(DISABLED_SLEEP) => {}
-                        _ = shutdown.changed() => { break; }
+                    if !cfg_wake.wait(&mut shutdown).await {
+                        break;
                     }
                     continue;
                 }
@@ -1356,9 +1359,8 @@ impl DiscordMonitor {
                                 .to_string(),
                         );
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(DISABLED_SLEEP) => {}
-                        _ = shutdown.changed() => { break; }
+                    if !cfg_wake.wait(&mut shutdown).await {
+                        break;
                     }
                     continue;
                 };
@@ -1368,9 +1370,8 @@ impl DiscordMonitor {
                     g.refused_creds.as_ref() == Some(&(cid.clone(), csec.clone()))
                 };
                 if paused_refusal {
-                    tokio::select! {
-                        _ = tokio::time::sleep(DISABLED_SLEEP) => {}
-                        _ = shutdown.changed() => { break; }
+                    if !cfg_wake.wait(&mut shutdown).await {
+                        break;
                     }
                     continue;
                 }

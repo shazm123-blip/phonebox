@@ -47,7 +47,7 @@ fn full_path(p: &std::path::Path) -> String {
 /// `GET /api/info` (`Program.cs:677-697`).
 pub async fn get_info(State(bs): State<BridgeState>) -> Response {
     let snap = bs.adb.snapshot();
-    let wifi_adb = bs.wifi_adb.info_json();
+    let wifi_adb = bs.wifi_adb.info_json_with(&snap);
 
     let config_path = full_path(bs.config.path());
     let log_path = pb_config::paths::log_path().to_string_lossy().into_owned();

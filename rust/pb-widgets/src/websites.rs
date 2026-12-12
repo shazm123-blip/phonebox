@@ -18,7 +18,6 @@ const MAX_SITES: usize = 8;
 const MAX_BODY_BYTES: usize = 65_536;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const CHECK_LIMIT: Duration = Duration::from_secs(15);
-const RECONCILE_STEP: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -384,6 +383,7 @@ impl WebsiteMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     let mut g = me.workers.lock().unwrap_or_else(|e| e.into_inner());
@@ -392,10 +392,14 @@ impl WebsiteMonitor {
                     }
                     break;
                 }
+                cfg_wake.mark();
                 me.reconcile();
-                tokio::select! {
-                    _ = shutdown.changed() => {}
-                    _ = tokio::time::sleep(RECONCILE_STEP) => {}
+                if !cfg_wake.wait(&mut shutdown).await {
+                    let mut g = me.workers.lock().unwrap_or_else(|e| e.into_inner());
+                    for (_, slot) in g.drain() {
+                        let _ = slot.cancel.send(true);
+                    }
+                    break;
                 }
             }
         });

@@ -594,20 +594,26 @@ impl TrelloMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
-                me.tick().await;
-                tokio::select! {
-                    _ = tokio::time::sleep(LOOP_TICK) => {}
-                    _ = shutdown.changed() => { break; }
+                cfg_wake.mark();
+                let active = me.tick().await;
+                let cont = if active {
+                    cfg_wake.sleep_or_changed(LOOP_TICK, &mut shutdown).await
+                } else {
+                    cfg_wake.wait(&mut shutdown).await
+                };
+                if !cont {
+                    break;
                 }
             }
         });
     }
 
-    async fn tick(self: &Arc<Self>) {
+    async fn tick(self: &Arc<Self>) -> bool {
         let (live, _) = self.cfg.get_cached();
         let (enabled, key_opt, token_opt) = read_trello_cfg(&live);
         if !enabled || !trello_wanted(&live) {
@@ -615,7 +621,7 @@ impl TrelloMonitor {
             if g.account.is_some() || g.published.connected || g.published.error.is_some() {
                 g.reset(None, None);
             }
-            return;
+            return false;
         }
         let account = format!(
             "{}:{}",
@@ -631,7 +637,7 @@ impl TrelloMonitor {
                         .to_string(),
                 ),
             );
-            return;
+            return false;
         };
         if !valid_key(&key) || !valid_token(&token) {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -642,22 +648,23 @@ impl TrelloMonitor {
                         .to_string(),
                 ),
             );
-            return;
+            return false;
         }
 
-        let should_poll = {
+        let (should_poll, rejected) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if g.account.as_deref() != Some(account.as_str()) {
                 g.reset(Some(account.clone()), None);
             }
-            !g.rejected && Instant::now() >= g.next_poll
+            (!g.rejected && Instant::now() >= g.next_poll, g.rejected)
         };
         if !should_poll {
-            return;
+            return !rejected;
         }
 
         let me = Arc::clone(self);
         let _ = tokio::task::spawn_blocking(move || me.poll_sync(&key, &token, &account)).await;
+        true
     }
 
     fn poll_sync(&self, key: &str, token: &str, account: &str) {

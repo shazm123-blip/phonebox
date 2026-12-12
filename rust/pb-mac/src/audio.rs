@@ -3,9 +3,11 @@
 //! Direct port of `agent/PhoneBox.Agent/Unix/MacAudioProbe.cs` and `agent/PhoneBox.Agent/Unix/AudioControl.cs`
 //! (macOS path) with zero `osascript` polling.
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::Serialize;
 
@@ -29,6 +31,13 @@ struct AudioObjectPropertyAddress {
     scope: u32,
     element: u32,
 }
+
+type AudioObjectPropertyListenerProc = unsafe extern "C" fn(
+    in_object_id: u32,
+    in_number_addresses: u32,
+    in_addresses: *const AudioObjectPropertyAddress,
+    in_client_data: *mut libc::c_void,
+) -> i32;
 
 unsafe extern "C" {
     fn AudioObjectGetPropertyData(
@@ -59,6 +68,20 @@ unsafe extern "C" {
         in_object_id: u32,
         in_address: *const AudioObjectPropertyAddress,
     ) -> u8;
+
+    fn AudioObjectAddPropertyListener(
+        in_object_id: u32,
+        in_address: *const AudioObjectPropertyAddress,
+        in_listener: AudioObjectPropertyListenerProc,
+        in_client_data: *mut libc::c_void,
+    ) -> i32;
+
+    fn AudioObjectRemovePropertyListener(
+        in_object_id: u32,
+        in_address: *const AudioObjectPropertyAddress,
+        in_listener: AudioObjectPropertyListenerProc,
+        in_client_data: *mut libc::c_void,
+    ) -> i32;
 
     fn CFStringGetCString(
         the_string: *const libc::c_void,
@@ -373,8 +396,67 @@ pub fn read_master_native() -> Option<AudioSnapshot> {
 }
 
 const MAX_AGE_MS: i64 = 900;
+const EVENT_FALLBACK_MAX_AGE_MS: i64 = 30_000;
 const SLOW_READ_MAX_AGE_MS: i64 = 10_000;
 const FAILED_READ_CAP_MS: i64 = 300_000;
+
+const DEVICE_LISTENER_ADDRS: [AudioObjectPropertyAddress; 5] = [
+    AudioObjectPropertyAddress {
+        selector: VIRTUAL_MAIN,
+        scope: OUTPUT,
+        element: 0,
+    },
+    AudioObjectPropertyAddress {
+        selector: VOLUME,
+        scope: OUTPUT,
+        element: 0,
+    },
+    AudioObjectPropertyAddress {
+        selector: VOLUME,
+        scope: OUTPUT,
+        element: 1,
+    },
+    AudioObjectPropertyAddress {
+        selector: VOLUME,
+        scope: OUTPUT,
+        element: 2,
+    },
+    AudioObjectPropertyAddress {
+        selector: MUTE,
+        scope: OUTPUT,
+        element: 0,
+    },
+];
+
+const SYSTEM_DEFAULT_OUT_ADDR: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
+    selector: DEFAULT_OUTPUT,
+    scope: GLOBAL,
+    element: 0,
+};
+
+static AUDIO_LISTENERS: OnceLock<Mutex<HashMap<usize, Weak<AudioControl>>>> = OnceLock::new();
+static NEXT_AUDIO_TOKEN: AtomicUsize = AtomicUsize::new(1);
+
+fn listeners_registry() -> &'static Mutex<HashMap<usize, Weak<AudioControl>>> {
+    AUDIO_LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe extern "C" fn coreaudio_property_listener(
+    in_object_id: u32,
+    _in_number_addresses: u32,
+    _in_addresses: *const AudioObjectPropertyAddress,
+    in_client_data: *mut libc::c_void,
+) -> i32 {
+    let token = in_client_data as usize;
+    let target = listeners_registry()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&token).and_then(Weak::upgrade));
+    if let Some(ctrl) = target {
+        ctrl.on_hal_event(in_object_id == AUDIO_SYSTEM_OBJECT);
+    }
+    0
+}
 
 /// Exponential backoff for uncontrollable outputs (`AudioControl.FailedReadMaxAgeMs`).
 pub fn failed_read_max_age_ms(failures: i32) -> i64 {
@@ -392,6 +474,10 @@ struct AudioCache {
     seq: i64,
     written: i64,
     refreshing_gen: i64,
+    registered_weak: bool,
+    system_listener_ok: bool,
+    attached_device: Option<u32>,
+    device_listener_ok: bool,
 }
 
 impl Default for AudioCache {
@@ -406,18 +492,25 @@ impl Default for AudioCache {
             seq: 0,
             written: 0,
             refreshing_gen: -1,
+            registered_weak: false,
+            system_listener_ok: false,
+            attached_device: None,
+            device_listener_ok: false,
         }
     }
 }
 
-/// Demand-cached CoreAudio master volume controller (`Unix/AudioControl.cs`).
+/// Event-driven & demand-cached CoreAudio master volume controller (`Unix/AudioControl.cs`).
 ///
 /// Never runs background timers while idle; on cold boot `snapshot()` returns `None` while triggering
-/// a non-blocking CoreAudio refresh so subsequent `/api/state` frames carry the real reading.
+/// a non-blocking CoreAudio refresh and attaching native `AudioObjectAddPropertyListener` callbacks
+/// so volume/mute/output changes push immediately without per-second polling threads.
 pub struct AudioControl {
     cache: Mutex<AudioCache>,
     control_gate: Mutex<()>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    listener_token: usize,
+    tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
 }
 
 impl AudioControl {
@@ -426,6 +519,8 @@ impl AudioControl {
             cache: Mutex::new(AudioCache::default()),
             control_gate: Mutex::new(()),
             on_change: Mutex::new(None),
+            listener_token: NEXT_AUDIO_TOKEN.fetch_add(1, Ordering::Relaxed),
+            tokio_handle: Mutex::new(None),
         })
     }
 
@@ -433,6 +528,140 @@ impl AudioControl {
         if let Ok(mut slot) = self.on_change.lock() {
             *slot = Some(cb);
         }
+    }
+
+    fn capture_runtime_handle(&self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && let Ok(mut slot) = self.tokio_handle.lock()
+            && slot.is_none()
+        {
+            *slot = Some(handle);
+        }
+    }
+
+    fn spawn_bg(&self, job: impl FnOnce() + Send + 'static) {
+        let handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.tokio_handle.lock().ok().and_then(|g| g.clone()));
+        if let Some(h) = handle {
+            h.spawn_blocking(job);
+        } else {
+            std::thread::spawn(job);
+        }
+    }
+
+    fn sync_hal_listeners(self: &Arc<Self>, output: Option<u32>) {
+        let token_ptr = self.listener_token as *mut libc::c_void;
+        let (need_weak, need_sys, prev_dev) = {
+            let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let need_weak = !st.registered_weak;
+            if need_weak {
+                st.registered_weak = true;
+            }
+            let need_sys = !st.system_listener_ok;
+            let prev_dev = if st.attached_device != output {
+                st.attached_device.take()
+            } else {
+                None
+            };
+            (need_weak, need_sys, prev_dev)
+        };
+
+        if need_weak && let Ok(mut reg) = listeners_registry().lock() {
+            reg.insert(self.listener_token, Arc::downgrade(self));
+        }
+
+        if need_sys {
+            // SAFETY: Registers process-safe token callback for default output device changes.
+            let rc = unsafe {
+                AudioObjectAddPropertyListener(
+                    AUDIO_SYSTEM_OBJECT,
+                    &SYSTEM_DEFAULT_OUT_ADDR,
+                    coreaudio_property_listener,
+                    token_ptr,
+                )
+            };
+            if rc == 0 {
+                let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                st.system_listener_ok = true;
+            }
+        }
+
+        if let Some(old_dev) = prev_dev {
+            for addr in &DEVICE_LISTENER_ADDRS {
+                // SAFETY: Removes previously registered property listener from old output device.
+                unsafe {
+                    let _ = AudioObjectRemovePropertyListener(
+                        old_dev,
+                        addr,
+                        coreaudio_property_listener,
+                        token_ptr,
+                    );
+                }
+            }
+            let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            st.device_listener_ok = false;
+        }
+
+        if let Some(dev) = output {
+            let need_dev = {
+                let st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                st.attached_device != Some(dev)
+            };
+            if need_dev {
+                let mut any_ok = false;
+                for addr in &DEVICE_LISTENER_ADDRS {
+                    if has_property(dev, addr.selector, addr.element) {
+                        // SAFETY: Registers token callback on valid output device property.
+                        let rc = unsafe {
+                            AudioObjectAddPropertyListener(
+                                dev,
+                                addr,
+                                coreaudio_property_listener,
+                                token_ptr,
+                            )
+                        };
+                        if rc == 0 {
+                            any_ok = true;
+                        }
+                    }
+                }
+                let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                st.attached_device = Some(dev);
+                st.device_listener_ok = any_ok;
+            }
+        }
+    }
+
+    fn on_hal_event(self: &Arc<Self>, default_output_changed: bool) {
+        let now = monotonic_ms();
+        let (ticket, generation) = {
+            let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if st.refreshing_gen == st.generation && !default_output_changed {
+                return;
+            }
+            st.checked_at = Some(now);
+            st.refreshing_gen = st.generation;
+            st.seq += 1;
+            (st.seq, st.generation)
+        };
+        let this = Arc::clone(self);
+        self.spawn_bg(move || {
+            let output = selected_output_id();
+            {
+                let mut st = this.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if output != st.last_output {
+                    st.last_output = output;
+                    st.failures = 0;
+                }
+            }
+            this.sync_hal_listeners(output);
+            this.store(ticket, generation, read_master_native());
+            let mut st = this.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if st.refreshing_gen == generation {
+                st.refreshing_gen = -1;
+            }
+        });
     }
 
     fn notify_change(&self) {
@@ -445,11 +674,20 @@ impl AudioControl {
 
     /// Returns the last cached reading without blocking, triggering a background refresh when stale.
     pub fn snapshot(self: &Arc<Self>) -> Option<AudioSnapshot> {
+        self.capture_runtime_handle();
         let now = monotonic_ms();
         let (cached, ticket, generation) = {
             let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let max_age = if st.system_listener_ok
+                && st.device_listener_ok
+                && st.cached.is_some_and(|c| c.can_control)
+            {
+                EVENT_FALLBACK_MAX_AGE_MS
+            } else {
+                MAX_AGE_MS
+            };
             if st.refreshing_gen == st.generation
-                || st.checked_at.is_some_and(|at| now - at < MAX_AGE_MS)
+                || st.checked_at.is_some_and(|at| now - at < max_age)
             {
                 return st.cached;
             }
@@ -460,8 +698,9 @@ impl AudioControl {
         };
         // Even the first default-device lookup can block CoreAudio for tens of ms.
         let this = Arc::clone(self);
-        std::thread::spawn(move || {
+        self.spawn_bg(move || {
             let output = selected_output_id();
+            this.sync_hal_listeners(output);
             {
                 let mut st = this.cache.lock().unwrap_or_else(|e| e.into_inner());
                 if st.generation != generation {
@@ -512,10 +751,7 @@ impl AudioControl {
             if st.generation != generation || ticket <= st.written {
                 return;
             }
-            let changed = match (st.cached, s) {
-                (Some(prev), Some(next)) => prev.volume != next.volume || prev.muted != next.muted,
-                _ => false,
-            };
+            let changed = st.cached != s;
             st.written = ticket;
             st.cached = s;
             st.at = monotonic_ms();
@@ -595,6 +831,43 @@ impl AudioControl {
             return false;
         };
         self.set_volume((cur.volume + delta).clamp(0, 100))
+    }
+}
+
+impl Drop for AudioControl {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = listeners_registry().lock() {
+            reg.remove(&self.listener_token);
+        }
+        let token_ptr = self.listener_token as *mut libc::c_void;
+        let (sys_ok, dev) = {
+            let st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            (st.system_listener_ok, st.attached_device)
+        };
+        if sys_ok {
+            // SAFETY: Unregisters listener matching `AudioObjectAddPropertyListener`.
+            unsafe {
+                let _ = AudioObjectRemovePropertyListener(
+                    AUDIO_SYSTEM_OBJECT,
+                    &SYSTEM_DEFAULT_OUT_ADDR,
+                    coreaudio_property_listener,
+                    token_ptr,
+                );
+            }
+        }
+        if let Some(d) = dev {
+            for addr in &DEVICE_LISTENER_ADDRS {
+                // SAFETY: Unregisters listener from previously attached output device.
+                unsafe {
+                    let _ = AudioObjectRemovePropertyListener(
+                        d,
+                        addr,
+                        coreaudio_property_listener,
+                        token_ptr,
+                    );
+                }
+            }
+        }
     }
 }
 

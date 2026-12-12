@@ -21,6 +21,11 @@ pub fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Returns whether the macOS GUI console session is locked (0 subprocesses via CoreGraphics).
+pub fn is_session_locked() -> bool {
+    pb_sys::lock::is_session_locked().unwrap_or(false)
+}
+
 /// Iterates all widgets (including enabled Smart Stack children) on enabled pages of `cfg`.
 pub fn enabled_widgets(cfg: &Map<String, Value>) -> Vec<&Map<String, Value>> {
     let mut out = Vec::new();
@@ -156,8 +161,88 @@ pub fn is_process_running(name: &str) -> bool {
     false
 }
 
-/// Lists distinct lowercase process names currently running (for `RuleEngine` `process-running` checks).
+/// Lists process executable names currently running (for `RuleEngine` `process-running` checks).
+///
+/// Uses a single `sysctl(KERN_PROC_ALL)` call with a reusable buffer to read `p_comm` directly,
+/// falling back to `proc_pidpath` only for names >= 15 bytes that may be truncated at `MAXCOMLEN`.
 pub fn running_process_names() -> Vec<String> {
+    const KINFO_PROC_SIZE: usize = 648;
+    static PROC_BUF: OnceLock<std::sync::Mutex<Vec<u8>>> = OnceLock::new();
+
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+    let mut size: usize = 0;
+    // SAFETY: Queries byte length of macOS `KERN_PROC_ALL` table.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0
+        && size >= KINFO_PROC_SIZE
+    {
+        let cap = size + size / 8 + KINFO_PROC_SIZE * 8;
+        let mut buf = PROC_BUF
+            .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        if buf.len() < cap {
+            buf.resize(cap, 0);
+        }
+        let mut actual = buf.len();
+        // SAFETY: `buf` has `actual` writable bytes.
+        let ok = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut actual,
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+        };
+        if ok && actual >= KINFO_PROC_SIZE {
+            let count = actual / KINFO_PROC_SIZE;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let rec = &buf[i * KINFO_PROC_SIZE..(i + 1) * KINFO_PROC_SIZE];
+                // macOS arm64 kinfo_proc: p_pid=40..44, p_comm=243..260 (16B + NUL)
+                let pid = i32::from_le_bytes([rec[40], rec[41], rec[42], rec[43]]);
+                if pid <= 0 {
+                    continue;
+                }
+                let comm_slice = &rec[243..260];
+                let nul_pos = comm_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(comm_slice.len());
+                if nul_pos > 0
+                    && nul_pos < 15
+                    && let Ok(s) = std::str::from_utf8(&comm_slice[..nul_pos])
+                {
+                    out.push(s.to_string());
+                    continue;
+                }
+                if let Some(pname) = process_name_by_pid(pid) {
+                    out.push(pname);
+                }
+            }
+            if buf.capacity() <= 4 * 1024 * 1024
+                && let Some(pool) = PROC_BUF.get()
+                && let Ok(mut slot) = pool.try_lock()
+                && slot.capacity() < buf.capacity()
+            {
+                *slot = buf;
+            }
+            return out;
+        }
+    }
+
+    // Fallback to `proc_listallpids` if `sysctl` failed
     let mut pids = vec![0i32; 2048];
     let count = unsafe {
         unsafe extern "C" {

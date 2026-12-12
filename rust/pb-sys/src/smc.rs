@@ -1,6 +1,7 @@
 //! Rootless Apple Silicon SMC CPU & GPU die temperature reader (`agent/PhoneBox.Agent/Unix/AppleSmc.cs`).
 
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 
 use crate::cpu_mem::round1;
 
@@ -79,8 +80,20 @@ pub struct AppleSmc {
     gpu_keys: Vec<u32>,
 }
 
+static DISCOVERED_KEYS: OnceLock<(Vec<u32>, Vec<u32>)> = OnceLock::new();
+
+fn is_cpu_key_bytes(b: [u8; 4]) -> bool {
+    (b[0] == b'T' && (b[1] == b'p' || b[1] == b'e'))
+        || (b[0] == b'T' && b[1] == b's' && b[3] != b'P')
+}
+
+fn is_gpu_key_bytes(b: [u8; 4]) -> bool {
+    b[0] == b'T' && b[1] == b'g'
+}
+
 impl AppleSmc {
     /// Opens `AppleSMC` and discovers readable `"flt "` CPU/GPU temperature keys (`aarch64` macOS only).
+    /// Hardware key tables are discovered once per process and reused across idle close/reopen cycles.
     pub fn open() -> Option<Self> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return None;
@@ -100,6 +113,13 @@ impl AppleSmc {
         if rc != 0 || conn == 0 {
             return None;
         }
+        if let Some((cpu_keys, gpu_keys)) = DISCOVERED_KEYS.get() {
+            return Some(Self {
+                conn,
+                cpu_keys: cpu_keys.clone(),
+                gpu_keys: gpu_keys.clone(),
+            });
+        }
         let mut smc = Self {
             conn,
             cpu_keys: Vec::new(),
@@ -108,17 +128,41 @@ impl AppleSmc {
         if !smc.find_keys() {
             return None;
         }
+        let _ = DISCOVERED_KEYS.set((smc.cpu_keys.clone(), smc.gpu_keys.clone()));
         Some(smc)
     }
 
     /// Reads `(cpu_temp_c, gpu_temp_c)`. Returns `None` if all keys stopped answering (reconnect needed).
     pub fn read(&self) -> Option<(Option<f64>, Option<f64>)> {
-        let cpu: Vec<Option<f64>> = self.cpu_keys.iter().map(|&k| self.read_float(k)).collect();
-        let gpu: Vec<Option<f64>> = self.gpu_keys.iter().map(|&k| self.read_float(k)).collect();
-        if cpu.iter().chain(gpu.iter()).all(Option::is_none) {
+        let mut any_ok = false;
+        let mut cpu_sum = 0.0f64;
+        let mut cpu_cnt = 0usize;
+        for &k in &self.cpu_keys {
+            if let Some(v) = self.read_float_cached(k) {
+                any_ok = true;
+                if v.is_finite() && v > 10.0 && v <= 150.0 {
+                    cpu_sum += v;
+                    cpu_cnt += 1;
+                }
+            }
+        }
+        let mut gpu_sum = 0.0f64;
+        let mut gpu_cnt = 0usize;
+        for &k in &self.gpu_keys {
+            if let Some(v) = self.read_float_cached(k) {
+                any_ok = true;
+                if v.is_finite() && v > 10.0 && v <= 150.0 {
+                    gpu_sum += v;
+                    gpu_cnt += 1;
+                }
+            }
+        }
+        if !any_ok {
             return None;
         }
-        Some((average_temps(&cpu), average_temps(&gpu)))
+        let cpu_avg = (cpu_cnt > 0).then(|| round1(cpu_sum / (cpu_cnt as f64)));
+        let gpu_avg = (gpu_cnt > 0).then(|| round1(gpu_sum / (gpu_cnt as f64)));
+        Some((cpu_avg, gpu_avg))
     }
 
     pub fn key_counts(&self) -> (usize, usize) {
@@ -141,9 +185,9 @@ impl AppleSmc {
                 continue;
             };
             let key = u32::from_le_bytes([output[0], output[1], output[2], output[3]]);
-            let name = key_name(key);
-            let is_cpu = is_cpu_key(&name);
-            if !is_cpu && !is_gpu_key(&name) {
+            let bytes = key.to_be_bytes();
+            let is_cpu = is_cpu_key_bytes(bytes);
+            if !is_cpu && !is_gpu_key_bytes(bytes) {
                 continue;
             }
             if self.read_float(key).is_none() {
@@ -156,6 +200,21 @@ impl AppleSmc {
             }
         }
         !self.cpu_keys.is_empty() || !self.gpu_keys.is_empty()
+    }
+
+    /// Single-trap stack-only float read for keys already verified as 4-byte `"flt "` during discovery.
+    fn read_float_cached(&self, key: u32) -> Option<f64> {
+        let mut input = [0u8; STRUCT_SIZE];
+        input[0..4].copy_from_slice(&key.to_le_bytes());
+        input[28..32].copy_from_slice(&4u32.to_le_bytes());
+        input[42] = CMD_READ_KEY;
+        let output = self.call(&input)?;
+        if output[40] != 0 {
+            return None;
+        }
+        Some(f64::from(f32::from_le_bytes([
+            output[48], output[49], output[50], output[51],
+        ])))
     }
 
     fn read_float(&self, key: u32) -> Option<f64> {

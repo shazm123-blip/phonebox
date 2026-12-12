@@ -12,6 +12,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::{Notify, watch};
 
 pub const PHONE_PORT: u16 = 8765;
 /// `usbmuxd` expects `PortNumber` in network byte order (`htons(8765) == 0x3D22 == 15650`).
@@ -72,6 +73,45 @@ pub const LIST_DEVICES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <key>kLibUSBMuxVersion</key><integer>3</integer>
 </dict></plist>"#;
 
+pub const LISTEN_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>MessageType</key><string>Listen</string>
+<key>ClientVersionString</key><string>PhoneBox</string>
+<key>ProgName</key><string>PhoneBox</string>
+<key>kLibUSBMuxVersion</key><integer>3</integer>
+</dict></plist>"#;
+
+/// Applies a single `usbmuxd` `Listen` XML event (`Attached` / `Detached`) to the live USB device list.
+/// Returns `true` if `devices` changed.
+pub fn apply_listen_event(xml: &str, devices: &mut Vec<i32>) -> bool {
+    match extract_plist_string(xml, "MessageType").as_deref() {
+        Some("Attached") => {
+            let Some(id) = extract_plist_int(xml, "DeviceID").filter(|&id| id > 0) else {
+                return false;
+            };
+            let is_usb = match extract_plist_string(xml, "ConnectionType").as_deref() {
+                Some("USB") | None => true,
+                Some(_) => false,
+            };
+            if is_usb && !devices.contains(&id) {
+                devices.push(id);
+                return true;
+            }
+            false
+        }
+        Some("Detached") => {
+            let Some(id) = extract_plist_int(xml, "DeviceID").filter(|&id| id > 0) else {
+                return false;
+            };
+            let before = devices.len();
+            devices.retain(|&d| d != id);
+            devices.len() != before
+        }
+        _ => false,
+    }
+}
+
 pub fn connect_plist(device_id: i32) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -112,6 +152,10 @@ pub fn parse_usb_devices(xml: &str) -> Vec<i32> {
         let mut cursor = start;
         let mut end = None;
         while cursor < array_body.len() {
+            let Some(rel_lt) = array_body[cursor..].find('<') else {
+                break;
+            };
+            cursor += rel_lt;
             if array_body[cursor..].starts_with("<dict>") {
                 depth += 1;
                 cursor += "<dict>".len();
@@ -123,6 +167,7 @@ pub fn parse_usb_devices(xml: &str) -> Vec<i32> {
                     break;
                 }
             } else {
+                // `'<'` is single-byte ASCII, so advancing by 1 always lands on a UTF-8 boundary.
                 cursor += 1;
             }
         }
@@ -255,59 +300,190 @@ async fn write_all_flush<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> Resul
     w.flush().await.map_err(|e| format!("flush: {e}"))
 }
 
-/// Spawns the iOS USB bridge workers ONLY when `active_lan_port` is `Some(port)`.
-/// When Wi-Fi is off, spawns zero background tasks (zero idle wakeups).
+fn read_lan_cfg(cfg: &pb_config::ConfigStore) -> (bool, String) {
+    let (live, _) = cfg.get_cached();
+    let lan_obj = live.get("lan").and_then(|v| v.as_object());
+    let enabled = lan_obj
+        .and_then(|m| m.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let token = lan_obj
+        .and_then(|m| m.get("token"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    (enabled, token)
+}
+
+/// Spawns the event-driven `usbmuxd` `Listen` watcher and iOS USB bridge workers ONLY when
+/// `active_lan_port` is `Some(port)`. Produces 0 Hz wakeups when no iOS USB device is attached.
 pub fn spawn_if_enabled(config: Arc<pb_config::ConfigStore>, active_lan_port: Option<u16>) {
     let Some(target_port) = active_lan_port.filter(|&p| p > 0) else {
         return;
     };
     let preferred = Arc::new(AtomicI32::new(0));
+    let (devices_tx, devices_rx) = watch::channel::<Vec<i32>>(Vec::new());
+
+    // Single persistent `usbmuxd` `Listen` watcher: passively blocks on kqueue (0 Hz when idle)
+    // instead of 12 staggered 4s polling loops (3 Hz).
+    {
+        let cfg = Arc::clone(&config);
+        tokio::spawn(async move {
+            let wake = Arc::new(Notify::new());
+            let w = Arc::clone(&wake);
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || w.notify_one());
+            cfg.add_change_hook(Arc::downgrade(&hook));
+            let _keep_hook = hook;
+            let mut backoff_secs = 2u64;
+
+            loop {
+                let seq = cfg.change_seq();
+                let (enabled, token) = read_lan_cfg(&cfg);
+                if !enabled || token.is_empty() || !usbmuxd_present() {
+                    if !devices_tx.borrow().is_empty() {
+                        devices_tx.send_replace(Vec::new());
+                    }
+                    let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if cfg.change_seq() == seq {
+                        if !enabled || token.is_empty() {
+                            notified.await;
+                        } else {
+                            tokio::select! {
+                                _ = notified => {}
+                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                            }
+                            backoff_secs = (backoff_secs * 2).min(30);
+                        }
+                    }
+                    continue;
+                }
+
+                if let Ok(Ok(mut mux)) =
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_usbmuxd()).await
+                {
+                    let start_ok = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                        write_all_flush(&mut mux, &encode_plist_message(LISTEN_XML, 1)).await?;
+                        let (mtype, payload) = read_message(&mut mux).await?;
+                        if connect_succeeded(mtype, &payload) {
+                            Ok(())
+                        } else {
+                            Err("usbmuxd listen rejected".to_string())
+                        }
+                    })
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+
+                    if start_ok {
+                        backoff_secs = 2;
+                        let mut live_devices: Vec<i32> = Vec::new();
+                        devices_tx.send_replace(Vec::new());
+                        loop {
+                            let notified = wake.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            tokio::select! {
+                                msg = read_message(&mut mux) => match msg {
+                                    Ok((8, payload)) => {
+                                        let xml = String::from_utf8_lossy(&payload);
+                                        if apply_listen_event(&xml, &mut live_devices) {
+                                            devices_tx.send_replace(live_devices.clone());
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => break,
+                                },
+                                _ = notified => {
+                                    let (en, tok) = read_lan_cfg(&cfg);
+                                    if !en || tok.is_empty() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !devices_tx.borrow().is_empty() {
+                    devices_tx.send_replace(Vec::new());
+                }
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if cfg.change_seq() == seq {
+                    tokio::select! {
+                        _ = notified => { backoff_secs = 2; }
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    }
+                }
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
+        });
+    }
+
     for idx in 0..PIPE_COUNT {
         let cfg = Arc::clone(&config);
         let pref = Arc::clone(&preferred);
+        let mut dev_rx = devices_rx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis((idx as u64) * 150)).await;
-            loop {
-                let (live, _) = cfg.get_live();
-                let lan_obj = live.get("lan").and_then(|v| v.as_object());
-                let enabled = lan_obj
-                    .and_then(|m| m.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let token = lan_obj
-                    .and_then(|m| m.get("token"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+            let wake = Arc::new(Notify::new());
+            let w = Arc::clone(&wake);
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || w.notify_one());
+            cfg.add_change_hook(Arc::downgrade(&hook));
+            let _keep_hook = hook;
 
-                if enabled && !token.is_empty() && usbmuxd_present() {
-                    let _ = run_one_pipe(idx, target_port, &token, &pref, &cfg).await;
+            loop {
+                let seq = cfg.change_seq();
+                let (enabled, token) = read_lan_cfg(&cfg);
+                let candidates = dev_rx.borrow_and_update().clone();
+                if !enabled || token.is_empty() || candidates.is_empty() {
+                    let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if cfg.change_seq() == seq && dev_rx.borrow().is_empty() {
+                        tokio::select! {
+                            _ = notified => {}
+                            res = dev_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    continue;
                 }
-                tokio::time::sleep(RETRY_DELAY).await;
+
+                let _ =
+                    run_one_pipe_with_devices(idx, target_port, &token, &pref, &cfg, candidates)
+                        .await;
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if cfg.change_seq() == seq {
+                    tokio::select! {
+                        _ = tokio::time::sleep(RETRY_DELAY) => {}
+                        _ = notified => {}
+                        res = dev_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         });
     }
 }
 
-async fn run_one_pipe(
+async fn run_one_pipe_with_devices(
     index: usize,
     target_port: u16,
     token: &str,
     preferred: &AtomicI32,
     config: &pb_config::ConfigStore,
+    mut candidates: Vec<i32>,
 ) -> Result<(), String> {
-    let mut mux = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_usbmuxd())
-        .await
-        .map_err(|_| "usbmuxd connect timeout".to_string())??;
-    write_all_flush(&mut mux, &encode_plist_message(LIST_DEVICES_XML, 1)).await?;
-    let (mtype, payload) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut mux))
-        .await
-        .map_err(|_| "usbmuxd list timeout".to_string())??;
-    drop(mux);
-    if mtype != 8 {
-        return Ok(());
-    }
-    let mut candidates = parse_usb_devices(&String::from_utf8_lossy(&payload));
     if candidates.is_empty() {
         return Ok(());
     }
@@ -388,8 +564,74 @@ async fn run_one_pipe(
         .map_err(|_| "agent connect timeout".to_string())?
         .map_err(|e| format!("agent connect: {e}"))?;
         let _ = agent.set_nodelay(true);
-        let _ = tokio::io::copy_bidirectional(&mut phone, &mut agent).await;
+        let _ =
+            tokio::io::copy_bidirectional_with_sizes(&mut phone, &mut agent, 64 * 1024, 64 * 1024)
+                .await;
         return Ok(());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_usb_devices_handles_multibyte_utf8_plist_safely() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>DeviceList</key>
+  <array>
+    <dict>
+      <key>DeviceID</key><integer>42</integer>
+      <key>Properties</key>
+      <dict>
+        <key>ConnectionType</key><string>USB</string>
+        <key>SerialNumber</key><string>测试设备-😀-001</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>DeviceID</key><integer>99</integer>
+      <key>Properties</key>
+      <dict>
+        <key>ConnectionType</key><string>Network</string>
+        <key>SerialNumber</key><string>net-device</string>
+      </dict>
+    </dict>
+  </array>
+</dict></plist>"#;
+        let devs = parse_usb_devices(xml);
+        assert_eq!(devs, vec![42]);
+    }
+
+    #[test]
+    fn listen_events_track_usb_attach_detach_and_ignore_network() {
+        let mut live = Vec::new();
+        let usb_attach = r#"<plist><dict>
+            <key>MessageType</key><string>Attached</string>
+            <key>DeviceID</key><integer>7</integer>
+            <key>Properties</key><dict><key>ConnectionType</key><string>USB</string></dict>
+        </dict></plist>"#;
+        let net_attach = r#"<plist><dict>
+            <key>MessageType</key><string>Attached</string>
+            <key>DeviceID</key><integer>8</integer>
+            <key>Properties</key><dict><key>ConnectionType</key><string>Network</string></dict>
+        </dict></plist>"#;
+        let usb_detach = r#"<plist><dict>
+            <key>MessageType</key><string>Detached</string>
+            <key>DeviceID</key><integer>7</integer>
+        </dict></plist>"#;
+
+        assert!(apply_listen_event(usb_attach, &mut live));
+        assert_eq!(live, vec![7]);
+        // Duplicate attach is idempotent
+        assert!(!apply_listen_event(usb_attach, &mut live));
+        // Network attach is ignored
+        assert!(!apply_listen_event(net_attach, &mut live));
+        assert_eq!(live, vec![7]);
+        // Detach removes the device
+        assert!(apply_listen_event(usb_detach, &mut live));
+        assert!(live.is_empty());
+        assert!(!apply_listen_event(usb_detach, &mut live));
+    }
 }

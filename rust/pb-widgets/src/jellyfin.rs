@@ -84,9 +84,11 @@ pub struct JellyfinTestResult {
     pub users: Vec<JellyfinUser>,
 }
 
+const MAX_POSTER_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct PosterBytes {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub content_type: &'static str,
 }
 
@@ -128,6 +130,7 @@ struct JellyfinCache {
     last: Option<CachedSnap>,
     lists: Option<CachedLists>,
     posters: HashMap<(SettingsKey, String, String), PosterBytes>,
+    poster_bytes: usize,
 }
 
 pub struct JellyfinMonitor {
@@ -698,6 +701,7 @@ impl JellyfinMonitor {
                 last: None,
                 lists: None,
                 posters: HashMap::new(),
+                poster_bytes: 0,
             }),
         }
     }
@@ -738,6 +742,7 @@ impl JellyfinMonitor {
         g.last = None;
         g.lists = None;
         g.posters.clear();
+        g.poster_bytes = 0;
     }
 
     /// `GET /api/jellyfin` (`Program.cs:1018`).
@@ -922,16 +927,24 @@ impl JellyfinMonitor {
             return None;
         }
         let out = PosterBytes {
-            data: fetched.0,
+            data: Arc::from(fetched.0),
             content_type,
         };
         {
             let mut g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if g.posters.len() >= MAX_CACHED_POSTERS {
+            let ck = (job.settings, poster_id, tag);
+            let existing_len = g.posters.get(&ck).map_or(0, |v| v.data.len());
+            if g.posters.len() >= MAX_CACHED_POSTERS
+                || g.poster_bytes.saturating_sub(existing_len) + out.data.len()
+                    > MAX_POSTER_CACHE_BYTES
+            {
                 g.posters.clear();
+                g.poster_bytes = 0;
             }
-            g.posters
-                .insert((job.settings, poster_id, tag), out.clone());
+            g.poster_bytes += out.data.len();
+            if let Some(old) = g.posters.insert(ck, out.clone()) {
+                g.poster_bytes = g.poster_bytes.saturating_sub(old.data.len());
+            }
         }
         Some(out)
     }

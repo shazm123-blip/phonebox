@@ -95,6 +95,26 @@ fn is_excluded_keyword_prefix(chars: &[char], kw_start: usize) -> bool {
         .any(|w| ends_with_word(chars, prev_end, w))
 }
 
+fn chars_eq(slice: &[char], target: &str) -> bool {
+    let mut it = target.chars();
+    for &c in slice {
+        if it.next() != Some(c) {
+            return false;
+        }
+    }
+    it.next().is_none()
+}
+
+fn chars_starts_with(slice: &[char], prefix: &str) -> bool {
+    let mut s = slice.iter();
+    for pc in prefix.chars() {
+        if s.next() != Some(&pc) {
+            return false;
+        }
+    }
+    true
+}
+
 fn find_keywords(chars: &[char]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let n = chars.len();
@@ -113,19 +133,26 @@ fn find_keywords(chars: &[char]) -> Vec<(usize, usize)> {
         while end < n && is_word_letter(chars[end]) {
             end += 1;
         }
-        let word: String = chars[i..end].iter().collect();
-        let matched = match word.as_str() {
-            "code" | "codes" => {
-                // reject "code postal"
-                !(word == "code"
-                    && end + 7 <= n
-                    && slice_eq(chars, end, " postal")
-                    && (end + 7 == n || !is_word_letter(chars[end + 7])))
-            }
-            "otp" | "otps" | "pin" | "pins" | "verification" | "verifications" | "verify"
-            | "verifys" | "password" | "passwords" => true,
-            w if w.starts_with("κωδικ") || w.starts_with("επαληθευσ") => true,
-            _ => false,
+        let word = &chars[i..end];
+        let matched = if chars_eq(word, "code") {
+            // reject "code postal"
+            !(end + 7 <= n
+                && slice_eq(chars, end, " postal")
+                && (end + 7 == n || !is_word_letter(chars[end + 7])))
+        } else {
+            chars_eq(word, "codes")
+                || chars_eq(word, "otp")
+                || chars_eq(word, "otps")
+                || chars_eq(word, "pin")
+                || chars_eq(word, "pins")
+                || chars_eq(word, "verification")
+                || chars_eq(word, "verifications")
+                || chars_eq(word, "verify")
+                || chars_eq(word, "verifys")
+                || chars_eq(word, "password")
+                || chars_eq(word, "passwords")
+                || chars_starts_with(word, "κωδικ")
+                || chars_starts_with(word, "επαληθευσ")
         };
         if matched && !is_excluded_keyword_prefix(chars, i) {
             out.push((i, end));
@@ -280,11 +307,13 @@ fn has_bad_lookbehind(chars: &[char], start: usize) -> bool {
         if start >= 4 && chars[start - 2] == ',' {
             let mut dp = start - 2;
             // optional st/nd/rd/th
-            if dp >= 2 {
-                let tail: String = chars[dp - 2..dp].iter().collect();
-                if matches!(tail.as_str(), "st" | "nd" | "rd" | "th") {
-                    dp -= 2;
-                }
+            if dp >= 2
+                && matches!(
+                    (chars[dp - 2], chars[dp - 1]),
+                    ('s', 't') | ('n', 'd') | ('r', 'd') | ('t', 'h')
+                )
+            {
+                dp -= 2;
             }
             let d_end = dp;
             while dp > 0 && chars[dp - 1].is_ascii_digit() {
@@ -359,7 +388,8 @@ fn near(chars: &[char], a_start: usize, a_end: usize, b_start: usize, b_end: usi
 
 /// Extracts a one-time login code with ambiguity reporting (`OneTimeCode.Search`).
 pub fn search(text: &str) -> CodeSearch {
-    if text.is_empty() {
+    // Fast-path: a valid code always contains at least 4 ASCII digits.
+    if text.len() < 4 || text.bytes().filter(u8::is_ascii_digit).take(4).count() < 4 {
         return CodeSearch {
             code: None,
             ambiguous: false,
@@ -488,5 +518,20 @@ mod tests {
         let amb = search("Your code is 123456 or 654321");
         assert!(amb.code.is_none());
         assert!(amb.ambiguous);
+        // Fast-path skips messages with < 4 digits cleanly
+        assert_eq!(
+            search("Just saying hello, no code here!"),
+            CodeSearch {
+                code: None,
+                ambiguous: false
+            }
+        );
+        assert_eq!(
+            search("Code 123"),
+            CodeSearch {
+                code: None,
+                ambiguous: false
+            }
+        );
     }
 }

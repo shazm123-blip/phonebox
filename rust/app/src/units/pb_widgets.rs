@@ -732,7 +732,7 @@ pub async fn get_jellyfin_poster(State(w): State<WidgetsState>, req: Request) ->
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             )
-            .body(Body::from(p.data))
+            .body(Body::from(axum::body::Bytes::from_owner(p.data)))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -787,7 +787,7 @@ pub async fn get_steam_avatar(State(w): State<WidgetsState>, req: Request) -> Re
                     header::X_CONTENT_TYPE_OPTIONS,
                     HeaderValue::from_static("nosniff"),
                 )
-                .body(Body::from(av.data))
+                .body(Body::from(axum::body::Bytes::from_owner(av.data)))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         None => StatusCode::NOT_FOUND.into_response(),
@@ -973,7 +973,7 @@ pub async fn get_discord_img(State(w): State<WidgetsState>, req: Request) -> Res
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             )
-            .body(Body::from(img.data))
+            .body(Body::from(axum::body::Bytes::from_owner(img.data)))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -1004,7 +1004,7 @@ pub async fn post_widget_discord_favorite(
                 .map(str::to_string)
         })
         .and_then(|s| s.parse::<i64>().ok());
-    let (live, _) = w.config.get_live();
+    let (live, _) = w.config.get_cached();
     let saved_port = live
         .get("port")
         .and_then(|v| v.as_u64())
@@ -1133,7 +1133,7 @@ pub async fn get_bambu_camera(State(w): State<WidgetsState>, req: Request) -> Re
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             )
-            .body(Body::from(bytes))
+            .body(Body::from(axum::body::Bytes::from_owner(bytes)))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         pb_widgets::bambu::BambuCameraReply::NoContent => Response::builder()
             .status(StatusCode::NO_CONTENT)
@@ -1242,7 +1242,7 @@ pub async fn get_controls_radio_logo(State(w): State<WidgetsState>, req: Request
                     "content-security-policy",
                     HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
                 )
-                .body(Body::from(logo.data))
+                .body(Body::from(axum::body::Bytes::from_owner(logo.data)))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         None => StatusCode::NOT_FOUND.into_response(),
@@ -1472,7 +1472,7 @@ pub async fn get_camera(
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             )
-            .body(Body::from(bytes))
+            .body(Body::from(axum::body::Bytes::from_owner(bytes)))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         pb_widgets::camera::CameraReply::NoContent => Response::builder()
             .status(StatusCode::NO_CONTENT)

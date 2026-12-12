@@ -385,18 +385,41 @@ impl ChargeGuard {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(STARTUP_DELAY) => {}
-                _ = shutdown.changed() => { return; }
-            }
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
+            let mut started = false;
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                cfg_wake.mark();
+                let active = {
+                    let (live, _) = me.cfg.get_cached();
+                    let c = read_charge_config(&live);
+                    if c.enabled {
+                        true
+                    } else {
+                        let g = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.off_ha.is_some() || g.last_action.as_deref() == Some("off")
+                    }
+                };
+                if !active {
+                    if !cfg_wake.wait(&mut shutdown).await {
+                        break;
+                    }
+                    continue;
+                }
+                if !started {
+                    started = true;
+                    if !cfg_wake
+                        .sleep_or_changed(STARTUP_DELAY, &mut shutdown)
+                        .await
+                    {
+                        break;
+                    }
+                }
                 me.check_once().await;
-                tokio::select! {
-                    _ = tokio::time::sleep(CHECK_EVERY) => {}
-                    _ = shutdown.changed() => { break; }
+                if !cfg_wake.sleep_or_changed(CHECK_EVERY, &mut shutdown).await {
+                    break;
                 }
             }
         });

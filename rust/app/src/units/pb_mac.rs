@@ -100,28 +100,83 @@ fn media_volume_allowed(cfg: &serde_json::Map<String, Value>) -> bool {
     })
 }
 
-/// Builds the complete native `/api/state` JSON payload matching `Program.cs:802-831`.
-pub fn build_state_payload(
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FallbackPc {
+    ram_used_gb: f64,
+    ram_total_gb: f64,
+    uptime_sec: i64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum StatePc<'a> {
+    Full(&'a pb_sys::monitor::PcSnapshot),
+    Fallback(FallbackPc),
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatePayload<'a> {
+    update: Value,
+    ts: i64,
+    host: &'a str,
+    os: &'static str,
+    cfg_version: String,
+    push_version: i64,
+    ev_seq: i64,
+    events: Vec<&'a pb_push::PanelEvent>,
+    pc: StatePc<'a>,
+    media: Option<pb_mac::media::MediaSnapshot>,
+    audio: Option<pb_mac::audio::AudioSnapshot>,
+    media_audio: Value,
+    ping: Option<pb_mac::ping::PingSnapshot>,
+    rules: Vec<String>,
+    rules_paused: Option<i64>,
+    privacy: Option<pb_mac::privacy::PrivacySnapshot>,
+    obs: Value,
+    toggles: Option<std::collections::HashMap<String, bool>>,
+    cycles: Option<std::collections::HashMap<String, String>>,
+    phone_mic: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ev_gap: Option<bool>,
+}
+
+/// Builds and encodes the native `/api/state` payload directly to `.NET`-compatible JSON in one pass
+/// (zero intermediate `serde_json::Value` DOM construction). Returns `(json, cpu_is_null)`.
+fn build_state_json(
     ms: &MacState,
     ev_since: Option<i64>,
     device: Option<&str>,
     include_android: bool,
-) -> Value {
+    override_seq: Option<i64>,
+    force_gap: bool,
+) -> (String, bool) {
     let (cfg, cfg_ver) = ms.config.get_cached();
     let replay = ev_since.map(|since| ms.push.replay(since, device));
-    let seq = replay.as_ref().map_or_else(|| ms.push.seq(), |r| r.cursor);
-    let events: Vec<_> = replay
+    let seq =
+        override_seq.unwrap_or_else(|| replay.as_ref().map_or_else(|| ms.push.seq(), |r| r.cursor));
+    let events: Vec<&pb_push::PanelEvent> = replay
         .iter()
         .flat_map(|r| r.events.iter().map(Arc::as_ref))
         .collect();
-    let pc = match ms.sys.read() {
-        Some(snap) => serde_json::to_value(&snap).unwrap_or(Value::Null),
+    let pc_arc = ms.sys.read_arc();
+    let (pc, waiting_cpu) = match pc_arc.as_deref() {
+        Some(snap) => {
+            let w = snap.cpu.is_none();
+            (StatePc::Full(snap), w)
+        }
         None => {
             // Absolute counters are meaningful immediately. Never invent a CPU delta.
             let (used, total) = pb_sys::cpu_mem::memory_bytes();
-            json!({"ramUsedGb":pb_sys::cpu_mem::bytes_to_gb_round1(used),
-                "ramTotalGb":pb_sys::cpu_mem::bytes_to_gb_round1(total),
-                "uptimeSec":pb_sys::cpu_mem::uptime_seconds()})
+            (
+                StatePc::Fallback(FallbackPc {
+                    ram_used_gb: pb_sys::cpu_mem::bytes_to_gb_round1(used),
+                    ram_total_gb: pb_sys::cpu_mem::bytes_to_gb_round1(total),
+                    uptime_sec: pb_sys::cpu_mem::uptime_seconds(),
+                }),
+                true,
+            )
         }
     };
     let audio_snap = ms.audio.snapshot();
@@ -139,33 +194,40 @@ pub fn build_state_payload(
         .as_ref()
         .map(|u| u.state_summary(include_android))
         .unwrap_or(Value::Null);
+    let ev_gap = if force_gap || replay.as_ref().is_some_and(|r| r.gap) {
+        Some(true)
+    } else {
+        None
+    };
 
-    let mut state = json!({
-        "update": update_val,
-        "ts": pb_push::now_epoch_ms(),
-        "host": ms.machine_name,
-        "os": pb_config::paths::os_name(),
-        "cfgVersion": cfg_ver.to_string(),
-        "pushVersion": ms.push.version(),
-        "evSeq": seq,
-        "events": events,
-        "pc": pc,
-        "media": media_snap,
-        "audio": audio_snap,
-        "mediaAudio": Value::Null,
-        "ping": ping_snap,
-        "rules": ms.rules.active(),
-        "rulesPaused": ms.rules.paused_until(),
-        "privacy": privacy_snap,
-        "obs": ms.obs.as_ref().and_then(|o| o.state_summary()).unwrap_or(Value::Null),
-        "toggles": toggles,
-        "cycles": cycles,
-        "phoneMic": Value::Null,
-    });
-    if replay.is_some_and(|r| r.gap) {
-        state["evGap"] = json!(true);
-    }
-    state
+    let payload = StatePayload {
+        update: update_val,
+        ts: pb_push::now_epoch_ms(),
+        host: &ms.machine_name,
+        os: pb_config::paths::os_name(),
+        cfg_version: cfg_ver.to_string(),
+        push_version: ms.push.version(),
+        ev_seq: seq,
+        events,
+        pc,
+        media: media_snap,
+        audio: audio_snap,
+        media_audio: Value::Null,
+        ping: ping_snap,
+        rules: ms.rules.active(),
+        rules_paused: ms.rules.paused_until(),
+        privacy: privacy_snap,
+        obs: ms
+            .obs
+            .as_ref()
+            .and_then(|o| o.state_summary())
+            .unwrap_or(Value::Null),
+        toggles,
+        cycles,
+        phone_mic: Value::Null,
+        ev_gap,
+    };
+    (pb_push::to_api_json(&payload), waiting_cpu)
 }
 
 /// `GET /api/state` — 100% native Rust state endpoint.
@@ -188,8 +250,15 @@ pub async fn get_state(State(ms): State<MacState>, req: Request) -> Response {
             .get("x-phonebox-model")
             .and_then(|v| v.to_str().ok()),
     );
-    let payload = build_state_payload(&ms, ev, device.as_deref(), include_android);
-    json_resp(StatusCode::OK, &payload)
+    let (body, _) = build_state_json(&ms, ev, device.as_deref(), include_android, None, false);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        )
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 type Frame = Result<Event, Infallible>;
@@ -256,6 +325,7 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
         let mut tick = tokio::time::interval(Duration::from_millis(1000));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut first = ms.sys.first_sample();
+        let mut sys_tick = ms.sys.subscribe_ticks();
         let mut waiting = false;
         let next_frame = |cursor, sample| {
             let key = stream::Key {
@@ -264,30 +334,32 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                 config: ms.config.get_cached().1,
                 push: ms.push.version(),
             };
-            ms.state_poke.get(include_android, key, || {
-                let mut frame = build_state_payload(&ms, None, None, include_android);
+            ms.state_poke.get_json(include_android, key, || {
                 // Never advertise commands the connection has not consumed yet.
-                frame["evSeq"] = json!(cursor);
-                let waiting = frame["pc"]["cpu"].is_null();
-                (
-                    Event::default()
-                        .event("state")
-                        .data(pb_config::jsonc::to_dotnet_json(&frame, false, true)),
-                    waiting,
-                )
+                build_state_json(&ms, None, None, include_android, Some(cursor), false)
             })
         };
-        let mut work_task: Option<tokio::task::JoinHandle<String>> = None;
+        let mut work_task: Option<tokio::task::JoinHandle<Option<Arc<String>>>> = None;
         let mut tick_count: u64 = 0;
-        let mut last_work = String::new();
+        let mut last_work: Option<Arc<String>> = None;
         let mut last_state_at: Option<tokio::time::Instant> = None;
 
         loop {
             tokio::select! {
                 _ = async {
-                    tokio::select! {
-                        _ = tick.tick() => {}
-                        _ = first.changed(), if waiting => tick.reset(),
+                    if tick_count == 0 {
+                        tick.tick().await;
+                    } else {
+                        tokio::select! {
+                            _ = sys_tick.changed() => {
+                                // Align all concurrent panels onto SystemMonitor's shared 1 Hz sample beat.
+                                tick.reset_after(Duration::from_millis(1200));
+                            }
+                            _ = first.changed(), if waiting => {
+                                tick.reset_after(Duration::from_millis(1200));
+                            }
+                            _ = tick.tick() => {}
+                        }
                     }
                 } => {
                     if let Some(session) = &phone {
@@ -299,35 +371,39 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                     // The first frame of a resume is private and must not be coalesced.
                     // Keep the old cursor until the ordered backlog is in the queue.
                     if tick_count == 0 && let Some(previous) = after {
-                        let mut frame = build_state_payload(&ms, None, None, include_android);
-                        frame["evSeq"] = json!(previous.min(cursor));
-                        if replay.gap {
-                            frame["evGap"] = json!(true);
-                        }
-                        waiting = frame["pc"]["cpu"].is_null();
+                        let (body, needs_cpu) = build_state_json(
+                            &ms,
+                            None,
+                            None,
+                            include_android,
+                            Some(previous.min(cursor)),
+                            replay.gap,
+                        );
+                        waiting = needs_cpu;
                         tx.state(false);
-                        let ev = Event::default().event("state").data(pb_config::jsonc::to_dotnet_json(&frame, false, true));
+                        let ev = Event::default().event("state").data(body);
                         if tx.send(Ok(ev)).await.is_err() { return; }
                         for event in replay.events.drain(..) {
                             if tx.command(Arc::new(pb_push::to_api_json(event.as_ref()))).await.is_err() { return; }
                         }
                     } else {
-                        let (ev, needs_cpu, shared) = next_frame(cursor, *first.borrow());
+                        let (json, needs_cpu, shared) = next_frame(cursor, *first.borrow());
                         tx.state(shared);
                         waiting = needs_cpu;
-                        if tx.latest(Kind::State, ev).await.is_err() { break; }
+                        if tx.latest_json(Kind::State, "state", json).await.is_err() { break; }
                     }
-                    if waiting && tick_count == 0 {
-                        // Leave room for the real one-second delta, with a heartbeat fallback.
+                    if tick_count == 0 {
+                        // Leave room for the shared 1 Hz sample beat, with a 1.2s heartbeat fallback.
                         tick.reset_after(Duration::from_millis(1200));
                     }
                     last_state_at = Some(tokio::time::Instant::now());
 
                     if tick_count.is_multiple_of(2) && work_task.is_none() {
+                        let (_, cfg_ver) = ms.config.get_cached();
                         let sessions = Arc::clone(&ms.sessions);
-                        work_task = Some(tokio::task::spawn_blocking(move || {
-                            let work = sessions.build_work_feed(pb_ai::hooks::workbuddy_installed_cached());
-                            pb_config::jsonc::to_dotnet_json(&work, false, true)
+                        let cache = Arc::clone(&ms.state_poke);
+                        work_task = Some(tokio::spawn(async move {
+                            cache.work_frame(cfg_ver, &sessions).await
                         }));
                     }
                     tick_count = tick_count.wrapping_add(1);
@@ -335,10 +411,16 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                 // Filesystem scans must never delay the sample, revocation or event stream.
                 result = async { work_task.as_mut().expect("guarded work task").await }, if work_task.is_some() => {
                     work_task = None;
-                    if let Ok(work_json) = result && work_json != last_work {
-                        let work_ev = Event::default().event("work").data(work_json.clone());
-                        last_work = work_json;
-                        if tx.latest(Kind::Work, work_ev).await.is_err() {break;}
+                    if let Ok(Some(work_json)) = result {
+                        let changed = last_work
+                            .as_ref()
+                            .is_none_or(|prev| !Arc::ptr_eq(prev, &work_json) && **prev != *work_json);
+                        if changed {
+                            last_work = Some(Arc::clone(&work_json));
+                            if tx.latest_json(Kind::Work, "work", work_json).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 _ = async {
@@ -349,10 +431,12 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                     }
                 } => {
                     if let Some(bands) = ms.spectrum.frame() {
-                        let spec_ev = Event::default()
-                            .event("spectrum")
-                            .data(pb_push::to_api_json(&json!({ "b": bands })));
-                        if tx.latest(Kind::Spectrum, spec_ev).await.is_err() {
+                        #[derive(serde::Serialize)]
+                        struct SpecFrame<'a> {
+                            b: &'a [i32],
+                        }
+                        let data = Arc::new(pb_push::to_api_json(&SpecFrame { b: &bands }));
+                        if tx.latest_json(Kind::Spectrum, "spectrum", data).await.is_err() {
                             break;
                         }
                     }
@@ -366,10 +450,10 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                     if is_phone {
                         ms.approvals.mark_phone_seen();
                     }
-                    let (ev, needs_cpu, shared) = next_frame(cursor, *first.borrow());
+                    let (json, needs_cpu, shared) = next_frame(cursor, *first.borrow());
                     tx.state(shared);
                     waiting = needs_cpu;
-                    if tx.latest(Kind::State, ev).await.is_err() {
+                    if tx.latest_json(Kind::State, "state", json).await.is_err() {
                         break;
                     }
                     last_state_at = Some(tokio::time::Instant::now());
@@ -435,14 +519,42 @@ pub async fn get_media(State(ms): State<MacState>) -> Response {
     json_resp(StatusCode::OK, &json!({ "media": snap }))
 }
 
-/// `GET /api/art` (`Program.cs:1705`).
-pub async fn get_art(State(ms): State<MacState>) -> Response {
-    match ms.media.art() {
-        Some(art) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, HeaderValue::from_static(art.mime))
-            .body(Body::from(art.bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+/// `GET /api/art` (`Program.cs:1705`). Zero-copy `Bytes::from_owner` + `ETag` / `304 Not Modified`.
+pub async fn get_art(State(ms): State<MacState>, req: Request) -> Response {
+    match ms.media.art_with_id() {
+        Some((art_id, art)) => {
+            let etag = format!("\"art-{art_id}\"");
+            if let Some(inm) = req
+                .headers()
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                && inm
+                    .split(',')
+                    .any(|tag| tag.trim() == etag || tag.trim() == "*")
+            {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag)
+                    .header(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("private, no-cache"),
+                    )
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, HeaderValue::from_static(art.mime))
+                .header(header::ETAG, etag)
+                .header(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-cache"),
+                )
+                .body(Body::from(axum::body::Bytes::from_owner(Arc::clone(
+                    &art.bytes,
+                ))))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -678,6 +790,9 @@ async fn run_trackpad_ws(
     let mut left_down = false;
     let revoked = PhoneSession::revoked(session.as_ref());
     tokio::pin!(revoked);
+    let mut allowed = true;
+    let mut last_seq = config.change_seq();
+    let mut last_check = std::time::Instant::now();
     loop {
         let frame = tokio::select! {
             biased;
@@ -691,21 +806,25 @@ async fn run_trackpad_ws(
         }
         match frame {
             Message::Text(text) => {
-                let (cfg, _) = config.get_cached();
-                if !pb_mac::input::trackpad_allowed(&cfg) {
+                let seq = config.change_seq();
+                if seq != last_seq || last_check.elapsed() >= Duration::from_millis(250) {
+                    let (cfg, _) = config.get_cached();
+                    allowed = pb_mac::input::trackpad_allowed(&cfg);
+                    last_seq = config.change_seq();
+                    last_check = std::time::Instant::now();
+                }
+                if !allowed {
                     break;
                 }
                 if let Ok(msg) = serde_json::from_str::<pb_mac::input::TrackpadPayload>(&text) {
-                    let act = msg
-                        .kind
-                        .as_deref()
-                        .or(msg.action.as_deref())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    match act.as_str() {
-                        "mousedown" | "down" => left_down = true,
-                        "mouseup" | "up" | "click" => left_down = false,
-                        _ => {}
+                    let act = msg.kind.as_deref().or(msg.action.as_deref()).unwrap_or("");
+                    if act.eq_ignore_ascii_case("mousedown") || act.eq_ignore_ascii_case("down") {
+                        left_down = true;
+                    } else if act.eq_ignore_ascii_case("mouseup")
+                        || act.eq_ignore_ascii_case("up")
+                        || act.eq_ignore_ascii_case("click")
+                    {
+                        left_down = false;
                     }
                     let _ = pb_mac::input::execute_trackpad(&msg);
                 }
@@ -972,6 +1091,8 @@ pub async fn get_bridge_stream(State(ms): State<MacState>, req: Request) -> Resp
     let stream = Arc::clone(&ms.bridge_stream);
 
     guarded_stream(&req, ms.shutdown.clone(), move |mut tx| async move {
+        let _subscriber = stream.subscribe_guard();
+        clip.wake_poll();
         let (mut seq, replay) = stream.resume(last_id, device.as_deref());
         // Initial SSE comment lets phone confirm stream is open
         if tx.send(Ok(Event::default().comment("ping"))).await.is_err() {
@@ -1014,14 +1135,17 @@ pub async fn get_bridge_stream(State(ms): State<MacState>, req: Request) -> Resp
                 }
                 seq = e.seq;
             }
+            let notified = stream.notified();
+            if !clip.is_enabled() {
+                return;
+            }
             tokio::select! {
-                _ = stream.notified() => {}
+                _ = notified => {}
                 _ = ping_interval.tick() => {
                     if tx.send(Ok(Event::default().comment("ping"))).await.is_err() {
                         return;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
     })

@@ -494,20 +494,26 @@ impl GiteaMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
-                me.tick().await;
-                tokio::select! {
-                    _ = tokio::time::sleep(LOOP_TICK) => {}
-                    _ = shutdown.changed() => { break; }
+                cfg_wake.mark();
+                let active = me.tick().await;
+                let cont = if active {
+                    cfg_wake.sleep_or_changed(LOOP_TICK, &mut shutdown).await
+                } else {
+                    cfg_wake.wait(&mut shutdown).await
+                };
+                if !cont {
+                    break;
                 }
             }
         });
     }
 
-    async fn tick(self: &Arc<Self>) {
+    async fn tick(self: &Arc<Self>) -> bool {
         let (live, _) = self.cfg.get_cached();
         let (enabled, host_opt, token_opt, had_raw_host) = read_gitea_cfg(&live);
         let (wanted, notes_wanted) = gitea_widget_flags(&live);
@@ -516,7 +522,7 @@ impl GiteaMonitor {
             if g.account.is_some() || g.published.error.is_some() || g.published.updated_at > 0 {
                 g.reset(None, None);
             }
-            return;
+            return false;
         }
         let account = format!(
             "{}:{}",
@@ -533,7 +539,7 @@ impl GiteaMonitor {
                         .to_string(),
                 ),
             );
-            return;
+            return false;
         }
         let (Some(host), Some(token)) = (host_opt, token_opt) else {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -544,7 +550,7 @@ impl GiteaMonitor {
                         .to_string(),
                 ),
             );
-            return;
+            return false;
         };
         if !valid_token(&token) {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -555,10 +561,10 @@ impl GiteaMonitor {
                         .to_string(),
                 ),
             );
-            return;
+            return false;
         }
 
-        let should_poll = {
+        let (should_poll, rejected) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if g.account.as_deref() != Some(account.as_str()) {
                 g.reset(Some(account.clone()), None);
@@ -567,13 +573,13 @@ impl GiteaMonitor {
                 if g.published.error.is_none() {
                     g.published.error = Some(REFUSED_MESSAGE.to_string());
                 }
-                false
+                (false, true)
             } else {
-                Instant::now() >= g.next_poll
+                (Instant::now() >= g.next_poll, false)
             }
         };
         if !should_poll {
-            return;
+            return !rejected;
         }
 
         let me = Arc::clone(self);
@@ -581,6 +587,7 @@ impl GiteaMonitor {
             me.poll_sync(&host, &token, &account, notes_wanted)
         })
         .await;
+        true
     }
 
     fn poll_sync(&self, host: &str, token: &str, account: &str, notes_wanted: bool) {

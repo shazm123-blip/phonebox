@@ -138,23 +138,28 @@ fn read_tail_lines(path: &Path) -> Option<(String, bool)> {
     Some((text, sliced))
 }
 
-fn last_line_with(path: &Path, needle: &str) -> Option<String> {
-    let (text, sliced) = read_tail_lines(path)?;
-    let lines: Vec<&str> = text.split('\n').collect();
+fn last_line_in_tail<'a>(text: &'a str, sliced: bool, needle: &str) -> Option<&'a str> {
     let min_idx = usize::from(sliced);
-    for &line in lines[min_idx..].iter().rev() {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.len() <= min_idx {
+        return None;
+    }
+    for line in lines.drain(min_idx..).rev() {
         if !line.contains(needle) || !line.contains("\"primary\"") {
             continue;
         }
         if serde_json::from_str::<Value>(line).is_ok() {
-            return Some(line.to_string());
+            return Some(line);
         }
     }
     None
 }
 
-fn read_codex_usage(path: &Path, fallback_updated_at: i64) -> Option<CodexUsage> {
-    let (text, sliced) = read_tail_lines(path)?;
+fn parse_codex_usage_from_tail(
+    text: &str,
+    sliced: bool,
+    fallback_updated_at: i64,
+) -> Option<CodexUsage> {
     let lines: Vec<&str> = text.split('\n').collect();
     let min_idx = usize::from(sliced);
     let mut model: Option<String> = None;
@@ -211,17 +216,31 @@ fn read_codex_usage(path: &Path, fallback_updated_at: i64) -> Option<CodexUsage>
     })
 }
 
-fn collect_all_rollouts(dir: &Path, out: &mut Vec<(PathBuf, i64)>) {
+fn is_numeric_date_dir(name: &str) -> bool {
+    (name.len() == 4 || name.len() == 2) && name.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Walks `~/.codex/sessions/YYYY/MM/DD` newest-first so old year/month/day trees are pruned
+/// as soon as enough recent rollout files are collected (`MAX_COLLECT = 16`).
+fn collect_recent_rollouts(dir: &Path, out: &mut Vec<(PathBuf, i64)>, dated_count: &mut usize) {
+    const MAX_DATED_COLLECT: usize = 16;
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let mut subdirs: Vec<(String, PathBuf, bool)> = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
         };
         if meta.is_dir() {
-            collect_all_rollouts(&p, out);
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let numeric = is_numeric_date_dir(&name);
+            subdirs.push((name, p, numeric));
         } else if meta.is_file()
             && let Some(name) = p.file_name().and_then(|s| s.to_str())
             && name.starts_with("rollout-")
@@ -229,24 +248,38 @@ fn collect_all_rollouts(dir: &Path, out: &mut Vec<(PathBuf, i64)>) {
             && let Ok(mtime) = meta.modified()
         {
             out.push((p, system_time_to_epoch_ms(mtime)));
+            *dated_count += 1;
         }
+    }
+    // Sort subdirectories descending so newest YYYY/MM/DD directories are visited first.
+    subdirs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, sub, numeric) in subdirs {
+        if numeric && *dated_count >= MAX_DATED_COLLECT {
+            continue;
+        }
+        collect_recent_rollouts(&sub, out, dated_count);
     }
 }
 
 /// Exact port of `QuotaMonitor.ReadCodex` (`QuotaMonitor.cs:1185-1229`).
+/// Reads each rollout tail at most ONCE for both `rate_limits` and `CodexUsage`.
 pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
     if !root.is_dir() {
         return None;
     }
     let mut files = Vec::new();
-    collect_all_rollouts(root, &mut files);
+    let mut dated_count = 0usize;
+    collect_recent_rollouts(root, &mut files, &mut dated_count);
     files.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     for (path, mtime_ms) in files.into_iter().take(5) {
-        let Some(line) = last_line_with(&path, "\"rate_limits\"") else {
+        let Some((text, sliced)) = read_tail_lines(&path) else {
             continue;
         };
-        let Ok(doc) = serde_json::from_str::<Value>(&line) else {
+        let Some(line) = last_line_in_tail(&text, sliced, "\"rate_limits\"") else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let Some(rl) = doc
@@ -339,7 +372,7 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
             extra,
             updated_at: Some(mtime_ms),
             error: None,
-            codex: read_codex_usage(&path, mtime_ms),
+            codex: parse_codex_usage_from_tail(&text, sliced, mtime_ms),
             source: "local".to_string(),
         });
     }
@@ -415,6 +448,49 @@ struct QuotaWorker {
     grok: GrokQuotaState,
     vibe: VibeQuotaState,
     codexbar: CodexBarState,
+}
+
+impl QuotaWorker {
+    fn any_due(&self, cfg: &Map<String, Value>, now_ms: i64) -> bool {
+        let agy_enabled = crate::antigravity::show_antigravity_quota(cfg);
+        let grok_enabled = show_provider_quota(cfg, "grok");
+        let vibe_enabled = show_provider_quota(cfg, "vibe");
+        let codex_live_enabled = is_codex_live_enabled(cfg);
+        let overview_enabled = show_quota_overview(cfg);
+
+        self.codexbar.is_usage_due(now_ms)
+            || (overview_enabled && self.codexbar.is_overview_due(true, now_ms))
+            || (!overview_enabled && self.codexbar.overview.is_some())
+            || (agy_enabled && self.antigravity.is_due())
+            || self.claude.is_due(now_ms)
+            || self.extra_claude.is_any_due(cfg, now_ms)
+            || (codex_live_enabled && self.codex_live.is_due(now_ms))
+            || (!codex_live_enabled
+                && (self.codex_live.live.is_some() || self.codex_live.error.is_some()))
+            || (grok_enabled && self.grok.is_due(now_ms))
+            || (!grok_enabled && self.grok.reading.is_some())
+            || (vibe_enabled && self.vibe.is_due(now_ms))
+            || (!vibe_enabled && self.vibe.reading.is_some())
+    }
+}
+
+fn any_quota_wanted(cfg: &Map<String, Value>) -> bool {
+    let has_widget = crate::http_client::enabled_widgets(cfg)
+        .iter()
+        .any(|w| matches!(w.wtype.as_str(), "codexbar" | "quotas" | "quotaring"));
+    if has_widget {
+        return true;
+    }
+    cfg.get("rules")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|r| {
+                r.get("enabled").and_then(Value::as_bool) != Some(false)
+                    && r.get("when")
+                        .and_then(Value::as_str)
+                        .is_some_and(|w| w.contains("quota"))
+            })
+        })
 }
 
 /// Demand-cached `QuotaMonitor` (0 idle wakeups/s).
@@ -519,9 +595,16 @@ impl QuotaMonitor {
         }
     }
 
-    /// Kicks off an initial non-blocking refresh at startup so quotas are warm before first poll.
+    /// Kicks off an initial non-blocking refresh at startup only when a quota widget or rule is enabled.
     pub fn warm_if_enabled(self: &Arc<Self>) {
-        if self.active_refresh {
+        if !self.active_refresh {
+            return;
+        }
+        let wanted = self.config.as_ref().is_some_and(|cs| {
+            let (cfg, _) = cs.get_cached();
+            any_quota_wanted(&cfg)
+        });
+        if wanted {
             self.maybe_spawn_bg(true);
         }
     }
@@ -548,6 +631,17 @@ impl QuotaMonitor {
             });
             if too_soon {
                 return;
+            }
+            if let Some(ref cfg_store) = self.config
+                && let Ok(w) = self.worker.try_lock()
+            {
+                let (cfg, _) = cfg_store.get_cached();
+                if !w.any_due(&cfg, now_epoch_ms()) {
+                    if let Ok(mut g) = self.published.lock() {
+                        g.last_bg_check = Some(Instant::now());
+                    }
+                    return;
+                }
             }
         }
         if self
@@ -586,6 +680,7 @@ impl QuotaMonitor {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
 
+        let mut did_work = manual;
         let (
             claude_r,
             extra_claude_r,
@@ -609,11 +704,16 @@ impl QuotaMonitor {
             // 1. CodexBar CLI (only does work if `codexbar` is installed and due)
             if w.codexbar.is_usage_due(now_ms) {
                 w.codexbar.tick_usage(now_ms);
+                did_work = true;
             }
             if !overview_enabled {
-                w.codexbar.tick_overview(false, now_ms);
+                if w.codexbar.overview.is_some() {
+                    w.codexbar.tick_overview(false, now_ms);
+                    did_work = true;
+                }
             } else if w.codexbar.is_overview_due(true, now_ms) {
                 w.codexbar.tick_overview(true, now_ms);
+                did_work = true;
             }
 
             // 2. Antigravity (local RPC + CLI fallback)
@@ -621,14 +721,21 @@ impl QuotaMonitor {
                 w.antigravity.reset();
                 None
             } else {
+                if w.antigravity.is_due() {
+                    did_work = true;
+                }
                 w.antigravity.get_or_refresh(true)
             };
 
             // 3. Claude active OAuth usage + extra credential dirs
             if w.claude.is_due(now_ms) {
                 w.claude.tick_live(now_ms);
+                did_work = true;
             }
-            w.extra_claude.tick_live(&cfg, &cache_dir, now_ms);
+            if w.extra_claude.is_any_due(&cfg, now_ms) {
+                w.extra_claude.tick_live(&cfg, &cache_dir, now_ms);
+                did_work = true;
+            }
 
             // 4. Opt-in Codex live CLI RPC
             let has_fresh_codex_ext = w.codexbar.external.iter().any(|p| {
@@ -639,23 +746,35 @@ impl QuotaMonitor {
                         .is_some_and(|u| now_ms - u <= FRESH_EXTERNAL_MS)
             });
             if !codex_live_enabled {
-                w.codex_live.reset();
+                if w.codex_live.live.is_some() || w.codex_live.error.is_some() {
+                    w.codex_live.reset();
+                    did_work = true;
+                }
             } else if w.codex_live.is_due(now_ms) {
                 w.codex_live.tick_live(now_ms, has_fresh_codex_ext);
+                did_work = true;
             }
 
             // 5. Grok CLI quota (gated by enabled widgets)
             if !grok_enabled {
-                w.grok.reset();
+                if w.grok.reading.is_some() {
+                    w.grok.reset();
+                    did_work = true;
+                }
             } else if w.grok.is_due(now_ms) {
                 w.grok.tick_live(true, now_ms);
+                did_work = true;
             }
 
             // 6. Mistral Vibe quota (gated by enabled widgets)
             if !vibe_enabled {
-                w.vibe.reset();
+                if w.vibe.reading.is_some() {
+                    w.vibe.reset();
+                    did_work = true;
+                }
             } else if w.vibe.is_due(now_ms) {
                 w.vibe.tick_live(true, now_ms);
+                did_work = true;
             }
 
             (
@@ -671,7 +790,7 @@ impl QuotaMonitor {
             )
         };
 
-        {
+        if did_work {
             let mut pub_g = self.published.lock().unwrap_or_else(|e| e.into_inner());
             pub_g.claude = claude_r;
             pub_g.extra_claude = extra_claude_r;
@@ -683,10 +802,13 @@ impl QuotaMonitor {
             pub_g.external = external_r;
             pub_g.overview = overview_r;
             pub_g.last_bg_check = Some(Instant::now());
+        } else if let Ok(mut pub_g) = self.published.lock() {
+            pub_g.last_bg_check = Some(Instant::now());
         }
 
         self.in_flight.store(false, Ordering::SeqCst);
-        if let Ok(cb_g) = self.on_update.lock()
+        if did_work
+            && let Ok(cb_g) = self.on_update.lock()
             && let Some(ref cb) = *cb_g
         {
             cb();
@@ -704,7 +826,27 @@ impl QuotaMonitor {
             None => (None, false),
         };
 
-        // Fast local readers (microseconds): Codex rollout + initial Claude cache load.
+        // Check what needs local disk reading OUTSIDE `self.published` mutex lock.
+        let (need_codex, need_claude_cache) = {
+            let pub_g = self.published.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                pub_g
+                    .codex_local_at
+                    .is_none_or(|t| t.elapsed() >= REFRESH_TTL),
+                !pub_g.claude_cache_loaded && pub_g.claude.is_none(),
+            )
+        };
+        let fresh_codex = if need_codex {
+            Some(read_codex_local(&self.codex_root))
+        } else {
+            None
+        };
+        let fresh_claude = if need_claude_cache {
+            Some(read_claude_cache(&self.claude_cache_path, now_ms))
+        } else {
+            None
+        };
+
         let (
             codex_local,
             codex_live,
@@ -717,17 +859,16 @@ impl QuotaMonitor {
             external,
         ) = {
             let mut pub_g = self.published.lock().unwrap_or_else(|e| e.into_inner());
-            if pub_g
-                .codex_local_at
-                .is_none_or(|t| t.elapsed() >= REFRESH_TTL)
-            {
-                pub_g.codex_local = read_codex_local(&self.codex_root);
+            if let Some(c) = fresh_codex {
+                pub_g.codex_local = c;
                 pub_g.codex_local_at = Some(Instant::now());
             }
             if !pub_g.claude_cache_loaded {
                 pub_g.claude_cache_loaded = true;
-                if pub_g.claude.is_none() {
-                    pub_g.claude = read_claude_cache(&self.claude_cache_path, now_ms);
+                if pub_g.claude.is_none()
+                    && let Some(cl) = fresh_claude
+                {
+                    pub_g.claude = cl;
                 }
             }
             (
@@ -886,5 +1027,98 @@ fn select_codex_snapshot(
             codex: None,
             source: "local".to_string(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn quota_warm_gate_skips_default_empty_config_and_enables_for_widgets() {
+        let empty = Map::new();
+        assert!(!any_quota_wanted(&empty));
+
+        let mut with_widget = Map::new();
+        with_widget.insert(
+            "pages".to_string(),
+            json!([
+                {
+                    "id": "p1",
+                    "widgets": [
+                        { "id": "w1", "type": "quotas", "enabled": true }
+                    ]
+                }
+            ]),
+        );
+        assert!(any_quota_wanted(&with_widget));
+
+        let mut with_rule = Map::new();
+        with_rule.insert(
+            "rules".to_string(),
+            json!([{ "id": "r1", "enabled": true, "when": "quota.claude" }]),
+        );
+        assert!(any_quota_wanted(&with_rule));
+    }
+
+    #[test]
+    fn read_codex_local_parses_rate_limits_and_usage_in_single_pass_newest_first() {
+        let root = std::env::temp_dir().join(format!("pb-codex-q-{}", pb_config::new_token()));
+        let old_dir = root.join("2025/01/01");
+        let new_dir = root.join("2026/12/12");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+
+        let old_line = json!({
+            "timestamp": "2025-01-01T00:00:00Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "plan_type": "plus",
+                    "primary": { "used_percent": 10.0, "window_minutes": 300 }
+                }
+            }
+        });
+        fs::write(old_dir.join("rollout-old.jsonl"), format!("{old_line}\n")).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+
+        let turn_line = json!({
+            "timestamp": "2026-12-12T10:00:00Z",
+            "type": "turn_context",
+            "payload": { "model": "gpt-5.4", "effort": "high" }
+        });
+        let tok_line = json!({
+            "timestamp": "2026-12-12T10:05:00Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": { "input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500 },
+                    "model_context_window": 200000
+                },
+                "rate_limits": {
+                    "plan_type": "pro",
+                    "primary": { "used_percent": 42.0, "window_minutes": 300 }
+                }
+            }
+        });
+        fs::write(
+            new_dir.join("rollout-new.jsonl"),
+            format!("{turn_line}\n{tok_line}\n"),
+        )
+        .unwrap();
+
+        let prov = read_codex_local(&root).expect("codex local parsed");
+        assert_eq!(prov.plan, "Pro");
+        assert_eq!(prov.limits.len(), 1);
+        assert_eq!(prov.limits[0].label, "5-hour");
+        assert!((prov.limits[0].percent - 42.0).abs() < 1e-6);
+        let usage = prov.codex.expect("codex usage parsed from same tail");
+        assert_eq!(usage.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(usage.effort.as_deref(), Some("high"));
+        assert_eq!(usage.total_tokens, Some(1500));
+        let _ = fs::remove_dir_all(&root);
     }
 }

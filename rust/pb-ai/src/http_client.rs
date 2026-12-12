@@ -81,6 +81,7 @@ pub struct CmdOutput {
 }
 
 /// Runs a subprocess with a wall-clock timeout and bounded stdout/stderr buffers, killing it on timeout.
+/// Blocks event-driven on pipe EOF (zero polling wakeups while the child executes).
 pub fn run_command_bounded(
     exe: &Path,
     args: &[&str],
@@ -101,37 +102,79 @@ pub fn run_command_bounded(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_handle = thread::spawn(move || read_pipe_bounded(stdout_pipe, max_stdout));
-    let err_handle = thread::spawn(move || read_pipe_bounded(stderr_pipe, max_stderr));
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
+    let out_handle = thread::spawn(move || {
+        let _ = out_tx.send(read_pipe_bounded(stdout_pipe, max_stdout));
+    });
+    let err_handle = thread::spawn(move || {
+        let _ = err_tx.send(read_pipe_bounded(stderr_pipe, max_stderr));
+    });
 
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err("command timed out".to_string());
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(format!("wait failed: {e}"));
-            }
+    let out_bytes = match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err("command timed out".to_string());
         }
     };
+    let err_bytes = match err_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err("command timed out".to_string());
+        }
+    };
+    let _ = out_handle.join();
+    let _ = err_handle.join();
 
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
-    let st = status?;
+    let st = wait_child_after_eof(&mut child, deadline).map_err(|timed_out| {
+        if timed_out {
+            "command timed out".to_string()
+        } else {
+            "wait failed".to_string()
+        }
+    })?;
     Ok(CmdOutput {
         exit_code: st.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
     })
+}
+
+/// Reaps `child` after stdout & stderr pipes reached EOF (typically immediate on the first `try_wait`).
+fn wait_child_after_eof(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> Result<std::process::ExitStatus, bool> {
+    let mut backoff_ms = 1u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Ok(st),
+            Ok(None) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(true);
+                }
+                thread::sleep(rem.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = (backoff_ms * 2).min(20);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(false);
+            }
+        }
+    }
 }
 
 fn read_pipe_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> Vec<u8> {
@@ -228,16 +271,52 @@ impl std::fmt::Display for HttpError {
     }
 }
 
-/// Performs an outbound HTTP/HTTPS GET using `/usr/bin/curl -K -`.
-///
-/// Secrets (`Authorization`, API keys) are passed strictly through curl's stdin config pipe and
-/// never appear in process arguments. Uses macOS system trust roots and proxy environment variables.
+/// Performs an outbound HTTP/HTTPS GET using the native Keep-Alive + `rustls` session pool
+/// (0 subprocess forks, 0 disk temp files), falling back transparently to `/usr/bin/curl -K -`
+/// only when a system proxy environment variable or forced compressed response applies.
 pub fn http_get(
     url: &str,
     headers: &[(&str, &str)],
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<HttpResponse, HttpError> {
+    let connect_timeout = Duration::from_secs(timeout.as_secs().clamp(1, 10));
+    let native_req = crate::http_pool::NativeRequest {
+        method: "GET",
+        url,
+        headers,
+        body: None,
+        user_agent: USER_AGENT,
+        timeout,
+        connect_timeout,
+        max_body_bytes,
+        allow_redirects: None,
+        no_proxy: false,
+        resolve_ip: None,
+        insecure_tls: false,
+        allow_body_truncation: false,
+    };
+    match crate::http_pool::native_fetch(&native_req) {
+        Ok(resp) => {
+            return Ok(HttpResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: String::from_utf8_lossy(&resp.body).into_owned(),
+            });
+        }
+        Err(crate::http_pool::NativeError::FallbackToCurl) => {}
+        Err(crate::http_pool::NativeError::TooLarge) => return Err(HttpError::TooLarge),
+        Err(crate::http_pool::NativeError::Timeout) => {
+            return Err(HttpError::Offline("request timed out".to_string()));
+        }
+        Err(
+            crate::http_pool::NativeError::Dns(msg) | crate::http_pool::NativeError::Refused(msg),
+        ) => return Err(HttpError::Offline(msg)),
+        Err(
+            crate::http_pool::NativeError::Tls(msg) | crate::http_pool::NativeError::Other(msg),
+        ) => return Err(HttpError::Other(msg)),
+    }
+
     let connect_secs = timeout.as_secs().clamp(1, 10);
     let max_secs = timeout.as_secs().max(1);
 
@@ -283,32 +362,47 @@ pub fn http_get(
     let stderr_pipe = child.stderr.take();
     // Allow up to 32 KiB for response headers plus max_body_bytes + 1 sentinel byte.
     let read_cap = max_body_bytes.saturating_add(32 * 1024 + 1);
-    let out_handle = thread::spawn(move || read_pipe_bounded(stdout_pipe, read_cap));
-    let err_handle = thread::spawn(move || read_pipe_bounded(stderr_pipe, 16 * 1024));
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
+    let out_handle = thread::spawn(move || {
+        let _ = out_tx.send(read_pipe_bounded(stdout_pipe, read_cap));
+    });
+    let err_handle = thread::spawn(move || {
+        let _ = err_tx.send(read_pipe_bounded(stderr_pipe, 16 * 1024));
+    });
 
     let hard_deadline = Instant::now() + timeout + Duration::from_secs(3);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
-            Ok(None) => {
-                if Instant::now() >= hard_deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(HttpError::Offline("request timed out".to_string()));
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(HttpError::Other(format!("curl wait error: {e}")));
-            }
+    let raw = match out_rx.recv_timeout(hard_deadline.saturating_duration_since(Instant::now())) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(HttpError::Offline("request timed out".to_string()));
         }
     };
+    let err_bytes =
+        match err_rx.recv_timeout(hard_deadline.saturating_duration_since(Instant::now())) {
+            Ok(b) => b,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(HttpError::Offline("request timed out".to_string()));
+            }
+        };
+    let _ = out_handle.join();
+    let _ = err_handle.join();
 
-    let raw = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
-    let st = status?;
+    let st = wait_child_after_eof(&mut child, hard_deadline).map_err(|timed_out| {
+        if timed_out {
+            HttpError::Offline("request timed out".to_string())
+        } else {
+            HttpError::Other("curl wait error".to_string())
+        }
+    })?;
     let code = st.code().unwrap_or(-1);
     if code != 0 {
         let msg = String::from_utf8_lossy(&err_bytes)

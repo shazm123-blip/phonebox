@@ -477,15 +477,48 @@ impl FontStore {
     }
 
     pub fn read(&self, expected_rev: Option<&str>) -> Option<StoredBlob> {
-        let _g = self.info_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.info_cache.lock().unwrap_or_else(|e| e.into_inner());
         let (path, content_type) = self.current()?;
-        let bytes = fs::read(&path).ok()?;
         if let Some(rev) = expected_rev {
-            let actual = content_revision(&bytes).to_string();
-            if rev != actual {
+            let meta = fs::metadata(&path).ok()?;
+            let len = meta.len();
+            let mtime = meta.modified().ok();
+            let cached_rev = g
+                .as_ref()
+                .filter(|c| c.path == path && c.len == len && c.mtime == mtime)
+                .map(|c| c.info.revision);
+            if let Some(actual_rev) = cached_rev {
+                if rev != actual_rev.to_string() {
+                    return None;
+                }
+                let bytes = fs::read(&path).ok()?;
+                return Some(StoredBlob {
+                    bytes,
+                    content_type,
+                });
+            }
+            let bytes = fs::read(&path).ok()?;
+            let actual_rev = content_revision(&bytes);
+            let info = FontInfo {
+                revision: actual_rev,
+                variable: font_is_variable(&bytes),
+                weight: font_weight_axis(&bytes),
+            };
+            *g = Some(CachedFontInfo {
+                path,
+                len,
+                mtime,
+                info,
+            });
+            if rev != actual_rev.to_string() {
                 return None;
             }
+            return Some(StoredBlob {
+                bytes,
+                content_type,
+            });
         }
+        let bytes = fs::read(&path).ok()?;
         Some(StoredBlob {
             bytes,
             content_type,

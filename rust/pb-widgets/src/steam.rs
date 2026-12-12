@@ -243,7 +243,7 @@ struct PresencePrev {
 
 #[derive(Debug, Clone)]
 pub struct AvatarPayload {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub content_type: String,
 }
 
@@ -583,7 +583,7 @@ impl SteamMonitor {
                 return None;
             }
             Some(AvatarPayload {
-                data: resp.body,
+                data: Arc::from(resp.body),
                 content_type: mime,
             })
         })
@@ -592,12 +592,16 @@ impl SteamMonitor {
 
         if self.avatar_gen.load(Ordering::SeqCst) == generation {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if g.avatar_bytes + fetched.data.len() > AVATAR_CACHE_LIMIT {
+            let existing_len = g.avatars.get(&url).map_or(0, |v| v.data.len());
+            if g.avatar_bytes.saturating_sub(existing_len) + fetched.data.len() > AVATAR_CACHE_LIMIT
+            {
                 g.avatars.clear();
                 g.avatar_bytes = 0;
             }
             g.avatar_bytes += fetched.data.len();
-            g.avatars.insert(url, fetched.clone());
+            if let Some(old) = g.avatars.insert(url, fetched.clone()) {
+                g.avatar_bytes = g.avatar_bytes.saturating_sub(old.data.len());
+            }
         }
         Some(fetched)
     }
@@ -605,20 +609,26 @@ impl SteamMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
-                me.tick().await;
-                tokio::select! {
-                    _ = tokio::time::sleep(LOOP_TICK) => {}
-                    _ = shutdown.changed() => { break; }
+                cfg_wake.mark();
+                let active = me.tick().await;
+                let cont = if active {
+                    cfg_wake.sleep_or_changed(LOOP_TICK, &mut shutdown).await
+                } else {
+                    cfg_wake.wait(&mut shutdown).await
+                };
+                if !cont {
+                    break;
                 }
             }
         });
     }
 
-    async fn tick(self: &Arc<Self>) {
+    async fn tick(self: &Arc<Self>) -> bool {
         let (live, _) = self.cfg.get_cached();
         let (enabled, sid_opt, key_opt) = read_steam_cfg(&live);
         let wanted = steam_widget_wanted(&live);
@@ -629,7 +639,7 @@ impl SteamMonitor {
                 g.reset(None, None);
                 self.avatar_gen.fetch_add(1, Ordering::SeqCst);
             }
-            return;
+            return false;
         }
 
         let creds = (
@@ -644,7 +654,7 @@ impl SteamMonitor {
                     "Add your SteamID64 and Web API key in Settings › General › Steam".to_string(),
                 ),
             );
-            return;
+            return false;
         };
         if !is_steam_id64(&sid) {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -655,7 +665,7 @@ impl SteamMonitor {
                         .to_string(),
                 ),
             );
-            return;
+            return false;
         }
 
         let should_poll = {
@@ -667,11 +677,12 @@ impl SteamMonitor {
             Instant::now() >= g.next_poll
         };
         if !should_poll {
-            return;
+            return true;
         }
 
         let me = Arc::clone(self);
         let _ = tokio::task::spawn_blocking(move || me.poll_sync(&sid, &api_key)).await;
+        true
     }
 
     fn poll_sync(&self, sid: &str, api_key: &str) {

@@ -1193,7 +1193,7 @@ pub async fn handle_claude_permission(
     session_prefix: Option<&str>,
 ) -> Option<Value> {
     let allow_questions = source == "Claude Code";
-    let (live, _) = config.get_live();
+    let (live, _) = config.get_cached();
     let claude = live.get("claude");
     let phone_approvals = claude
         .and_then(|c| c.get("phoneApprovals"))
@@ -1238,7 +1238,7 @@ pub async fn handle_claude_permission(
         if answer.is_empty() {
             return None;
         }
-        let (live_after, _) = config.get_live();
+        let (live_after, _) = config.get_cached();
         let still_on = live_after
             .get("claude")
             .and_then(|c| c.get("phoneApprovals"))
@@ -1289,7 +1289,7 @@ pub async fn handle_workbuddy_permission(
     if !input.is_object() {
         return None;
     }
-    let (live, _) = config.get_live();
+    let (live, _) = config.get_cached();
     let wb = live.get("workBuddy");
     if !workbuddy_allowed(&live) {
         return None;
@@ -1346,7 +1346,7 @@ pub async fn handle_workbuddy_permission(
         return None;
     }
 
-    let (live_after, _) = config.get_live();
+    let (live_after, _) = config.get_cached();
     if !workbuddy_allowed(&live_after) {
         return None;
     }
@@ -1400,7 +1400,7 @@ pub async fn handle_claude_stop(
     if !input.is_object() {
         return None;
     }
-    let (live, _) = config.get_live();
+    let (live, _) = config.get_cached();
     let claude = live.get("claude");
     let reply_on_stop = claude
         .and_then(|c| c.get("replyOnStop"))
@@ -1573,7 +1573,7 @@ pub async fn handle_workbuddy_elicitation(
     if !input.is_object() {
         return None;
     }
-    let (live, _) = config.get_live();
+    let (live, _) = config.get_cached();
     let wb = live.get("workBuddy");
     let phone_approvals = wb
         .and_then(|w| w.get("phoneApprovals"))
@@ -1695,7 +1695,7 @@ pub async fn handle_workbuddy_elicitation(
     }
 
     // Re-check live switches after waiting so turning off mid-flight drops the answer.
-    let (live_after, _) = config.get_live();
+    let (live_after, _) = config.get_cached();
     let wb_after = live_after.get("workBuddy");
     let still_on = wb_after
         .and_then(|w| w.get("phoneApprovals"))
@@ -1726,7 +1726,7 @@ pub async fn handle_cursor_permission(
     approvals: &ApprovalStore,
     sessions: &SessionMonitor,
 ) -> Option<Value> {
-    let (live, _) = config.get_live();
+    let (live, _) = config.get_cached();
     let enabled = live
         .get("cursor")
         .and_then(|c| c.get("phoneApprovals"))
@@ -1812,7 +1812,7 @@ pub async fn handle_pi_permission(
     } else {
         "Pi"
     };
-    let (live, _) = config.get_live();
+    let (live, _) = config.get_cached();
     let cfg_key = if source == "Gentle Shell" {
         "gentleShell"
     } else {

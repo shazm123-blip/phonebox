@@ -6,8 +6,8 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CString, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -15,13 +15,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use crate::util::now_epoch_ms;
+use crate::util::{monotonic_ms, now_epoch_ms};
 
 pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 const PLAIN_TEXT_UTI: &str = "public.utf8-plain-text";
 const UTF8_ENCODING: usize = 4; // NSUTF8StringEncoding
 const ALWAYS_DENY: isize = 3; // NSPasteboardAccessBehaviorAlwaysDeny
 const POLL_MS: u64 = 400;
+const SUBSCRIBER_GRACE_MS: i64 = 120_000;
 
 /// Password-manager & transient pasteboard UTIs that must NEVER be shared (`MacPasteboard.Withheld`).
 const WITHHELD_UTIS: &[&str] = &[
@@ -80,16 +81,116 @@ impl Drop for AutoreleasePool {
     }
 }
 
+struct ObjcSyms {
+    cls_ns_string: usize,
+    cls_ns_pasteboard: usize,
+    sel_alloc: usize,
+    sel_init_with_bytes: usize,
+    sel_autorelease: usize,
+    sel_length_of_bytes: usize,
+    sel_utf8_string: usize,
+    sel_general_pasteboard: usize,
+    sel_pasteboard_with_name: usize,
+    sel_retain: usize,
+    sel_change_count: usize,
+    sel_types: usize,
+    sel_count: usize,
+    sel_object_at_index: usize,
+    sel_access_behavior: usize,
+    sel_responds_to_selector: usize,
+    sel_string_for_type: usize,
+    sel_length: usize,
+    sel_clear_contents: usize,
+    sel_set_string_for_type: usize,
+    sel_release_globally: usize,
+    sel_release: usize,
+}
+
+impl ObjcSyms {
+    fn get() -> &'static Self {
+        static SYMS: OnceLock<ObjcSyms> = OnceLock::new();
+        SYMS.get_or_init(|| {
+            // SAFETY: Static NUL-terminated ASCII Obj-C class and selector names.
+            unsafe {
+                Self {
+                    cls_ns_string: objc_getClass(c"NSString".as_ptr()) as usize,
+                    cls_ns_pasteboard: objc_getClass(c"NSPasteboard".as_ptr()) as usize,
+                    sel_alloc: sel_registerName(c"alloc".as_ptr()) as usize,
+                    sel_init_with_bytes: sel_registerName(
+                        c"initWithBytes:length:encoding:".as_ptr(),
+                    ) as usize,
+                    sel_autorelease: sel_registerName(c"autorelease".as_ptr()) as usize,
+                    sel_length_of_bytes: sel_registerName(c"lengthOfBytesUsingEncoding:".as_ptr())
+                        as usize,
+                    sel_utf8_string: sel_registerName(c"UTF8String".as_ptr()) as usize,
+                    sel_general_pasteboard: sel_registerName(c"generalPasteboard".as_ptr())
+                        as usize,
+                    sel_pasteboard_with_name: sel_registerName(c"pasteboardWithName:".as_ptr())
+                        as usize,
+                    sel_retain: sel_registerName(c"retain".as_ptr()) as usize,
+                    sel_change_count: sel_registerName(c"changeCount".as_ptr()) as usize,
+                    sel_types: sel_registerName(c"types".as_ptr()) as usize,
+                    sel_count: sel_registerName(c"count".as_ptr()) as usize,
+                    sel_object_at_index: sel_registerName(c"objectAtIndex:".as_ptr()) as usize,
+                    sel_access_behavior: sel_registerName(c"accessBehavior".as_ptr()) as usize,
+                    sel_responds_to_selector: sel_registerName(c"respondsToSelector:".as_ptr())
+                        as usize,
+                    sel_string_for_type: sel_registerName(c"stringForType:".as_ptr()) as usize,
+                    sel_length: sel_registerName(c"length".as_ptr()) as usize,
+                    sel_clear_contents: sel_registerName(c"clearContents".as_ptr()) as usize,
+                    sel_set_string_for_type: sel_registerName(c"setString:forType:".as_ptr())
+                        as usize,
+                    sel_release_globally: sel_registerName(c"releaseGlobally".as_ptr()) as usize,
+                    sel_release: sel_registerName(c"release".as_ptr()) as usize,
+                }
+            }
+        })
+    }
+}
+
 fn cls(name: &str) -> *mut c_void {
-    let c = CString::new(name).unwrap();
-    // SAFETY: Static ASCII class name.
-    unsafe { objc_getClass(c.as_ptr()) }
+    let syms = ObjcSyms::get();
+    match name {
+        "NSString" => syms.cls_ns_string as *mut c_void,
+        "NSPasteboard" => syms.cls_ns_pasteboard as *mut c_void,
+        _ => {
+            let c = CString::new(name).unwrap();
+            // SAFETY: Static ASCII class name.
+            unsafe { objc_getClass(c.as_ptr()) }
+        }
+    }
 }
 
 fn sel(name: &str) -> *mut c_void {
-    let c = CString::new(name).unwrap();
-    // SAFETY: Static ASCII selector name.
-    unsafe { sel_registerName(c.as_ptr()) }
+    let syms = ObjcSyms::get();
+    let ptr = match name {
+        "alloc" => syms.sel_alloc,
+        "initWithBytes:length:encoding:" => syms.sel_init_with_bytes,
+        "autorelease" => syms.sel_autorelease,
+        "lengthOfBytesUsingEncoding:" => syms.sel_length_of_bytes,
+        "UTF8String" => syms.sel_utf8_string,
+        "generalPasteboard" => syms.sel_general_pasteboard,
+        "pasteboardWithName:" => syms.sel_pasteboard_with_name,
+        "retain" => syms.sel_retain,
+        "changeCount" => syms.sel_change_count,
+        "types" => syms.sel_types,
+        "count" => syms.sel_count,
+        "objectAtIndex:" => syms.sel_object_at_index,
+        "accessBehavior" => syms.sel_access_behavior,
+        "respondsToSelector:" => syms.sel_responds_to_selector,
+        "stringForType:" => syms.sel_string_for_type,
+        "length" => syms.sel_length,
+        "clearContents" => syms.sel_clear_contents,
+        "setString:forType:" => syms.sel_set_string_for_type,
+        "releaseGlobally" => syms.sel_release_globally,
+        "release" => syms.sel_release,
+        _ => {
+            let c = CString::new(name).unwrap();
+            // SAFETY: Static ASCII selector name.
+            return unsafe { sel_registerName(c.as_ptr()) };
+        }
+    };
+    ptr as *mut c_void
 }
 
 fn invoke(
@@ -362,10 +463,27 @@ struct StreamInner {
     events: VecDeque<(BridgeEvent, Instant)>,
 }
 
+/// RAII guard tracking an active `/api/bridge/stream` subscriber on `BridgeStream`.
+pub struct BridgeSubscriberGuard {
+    stream: Arc<BridgeStream>,
+}
+
+impl Drop for BridgeSubscriberGuard {
+    fn drop(&mut self) {
+        self.stream
+            .last_sub_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+        self.stream.subscribers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// In-memory-only bridge event stream (`BridgeStream.cs`). Never written to disk or logged.
 pub struct BridgeStream {
     inner: Mutex<StreamInner>,
     notify: Notify,
+    subscribers: AtomicUsize,
+    last_sub_ms: AtomicI64,
+    sub_wake: Notify,
 }
 
 impl BridgeStream {
@@ -376,11 +494,43 @@ impl BridgeStream {
                 events: VecDeque::with_capacity(MAX_BRIDGE_EVENTS + 1),
             }),
             notify: Notify::new(),
+            subscribers: AtomicUsize::new(0),
+            last_sub_ms: AtomicI64::new(-1),
+            sub_wake: Notify::new(),
         })
+    }
+
+    pub fn subscribe_guard(self: &Arc<Self>) -> BridgeSubscriberGuard {
+        self.subscribers.fetch_add(1, Ordering::AcqRel);
+        self.last_sub_ms.store(monotonic_ms(), Ordering::Relaxed);
+        self.sub_wake.notify_waiters();
+        BridgeSubscriberGuard {
+            stream: Arc::clone(self),
+        }
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.load(Ordering::Acquire)
+    }
+
+    pub fn has_active_or_recent_subscriber(&self, grace_ms: i64) -> bool {
+        if self.subscribers.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let last = self.last_sub_ms.load(Ordering::Relaxed);
+        last >= 0 && monotonic_ms().saturating_sub(last) < grace_ms
+    }
+
+    pub fn subscriber_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.sub_wake.notified()
     }
 
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
+    }
+
+    pub fn wake_waiters(&self) {
+        self.notify.notify_waiters();
     }
 
     fn remove_expired(events: &mut VecDeque<(BridgeEvent, Instant)>) {
@@ -649,23 +799,62 @@ impl ClipboardBridge {
         }
     }
 
-    /// Background watcher: 0 pasteboard work when disabled (sleeps 30 s unless woken by settings change),
-    /// 400 ms settle tick while `bridge.clipboard == true`.
+    /// Background watcher: 0 Hz wakeups when disabled OR when no phone has subscribed to
+    /// `/api/bridge/stream` within the last 120 s (woken immediately by config hook, `wake_poll`,
+    /// or subscriber connect); 400 ms settle tick while enabled and subscribed.
     pub fn spawn(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            let wake_ref = Arc::clone(&this);
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                wake_ref.wake_poll();
+                wake_ref.stream.wake_waiters();
+            });
+            this.config.add_change_hook(Arc::downgrade(&hook));
+            let _keep_hook = hook;
             loop {
-                if this.is_enabled() {
+                let seen = this.config.change_seq();
+                let enabled = this.is_enabled();
+                let wanted = enabled
+                    && this
+                        .stream
+                        .has_active_or_recent_subscriber(SUBSCRIBER_GRACE_MS);
+                if wanted {
                     this.poll_once();
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(POLL_MS)) => {}
-                        _ = this.wake.notified() => {}
+                    let notified = this.wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if this.config.change_seq() == seen {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(POLL_MS)) => {}
+                            _ = notified => {}
+                        }
                     }
                 } else {
-                    this.poll_once();
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                        _ = this.wake.notified() => {}
+                    if !enabled {
+                        this.poll_once();
+                    } else {
+                        let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.primed = false;
+                        st.settling = false;
+                        this.stream.prune_expired();
+                    }
+                    let notified = this.wake.notified();
+                    let sub_notified = this.stream.subscriber_notified();
+                    tokio::pin!(notified);
+                    tokio::pin!(sub_notified);
+                    notified.as_mut().enable();
+                    sub_notified.as_mut().enable();
+                    if this.config.change_seq() == seen
+                        && !(this.is_enabled()
+                            && this
+                                .stream
+                                .has_active_or_recent_subscriber(SUBSCRIBER_GRACE_MS))
+                    {
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = sub_notified => {}
+                        }
                     }
                 }
             }
@@ -719,5 +908,26 @@ mod tests {
         assert_eq!(stream.since(0, Some("dev2")).len(), 1);
 
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn bridge_stream_subscriber_guard_tracks_active_and_grace_window() {
+        let stream = BridgeStream::new();
+        assert_eq!(stream.subscriber_count(), 0);
+        assert!(!stream.has_active_or_recent_subscriber(SUBSCRIBER_GRACE_MS));
+
+        let g1 = stream.subscribe_guard();
+        assert_eq!(stream.subscriber_count(), 1);
+        assert!(stream.has_active_or_recent_subscriber(SUBSCRIBER_GRACE_MS));
+
+        let g2 = stream.subscribe_guard();
+        assert_eq!(stream.subscriber_count(), 2);
+        drop(g1);
+        assert_eq!(stream.subscriber_count(), 1);
+        drop(g2);
+        assert_eq!(stream.subscriber_count(), 0);
+        // Grace window stays active right after disconnect
+        assert!(stream.has_active_or_recent_subscriber(SUBSCRIBER_GRACE_MS));
+        assert!(!stream.has_active_or_recent_subscriber(0));
     }
 }

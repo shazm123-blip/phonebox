@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-use crate::net::system_tls_connector;
+use crate::net::system_tls_connector_async;
 
 pub const DEFAULT_EVERY_SEC: i64 = 120;
 pub const MIN_EVERY_SEC: i64 = 60;
@@ -33,7 +33,6 @@ pub const STARTTLS_PORT: u16 = 143;
 
 const COUNT_LIMIT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
-const CONFIG_CHECK: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -954,8 +953,11 @@ async fn count_account_inner(acc: &MailAccount, pass: &str) -> Result<ImapOutcom
         }
     }
     let tcp = tcp_opt.ok_or(last_err)?;
+    let _ = tcp.set_nodelay(true);
 
-    let connector = system_tls_connector().map_err(|_| ImapErr::Tls)?;
+    let connector = system_tls_connector_async()
+        .await
+        .map_err(|_| ImapErr::Tls)?;
     let sni =
         rustls::pki_types::ServerName::try_from(acc.host.clone()).map_err(|_| ImapErr::Tls)?;
 
@@ -1135,15 +1137,17 @@ impl MailMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     me.stop_all_workers();
                     break;
                 }
+                cfg_wake.mark();
                 me.reconcile(&shutdown);
-                tokio::select! {
-                    _ = tokio::time::sleep(CONFIG_CHECK) => {}
-                    _ = shutdown.changed() => {}
+                if !cfg_wake.wait(&mut shutdown).await {
+                    me.stop_all_workers();
+                    break;
                 }
             }
         });

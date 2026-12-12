@@ -23,13 +23,12 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue as WsHeaderValue;
 use url::Url;
 
-use crate::net::system_tls_connector;
+use crate::net::system_tls_connector_async;
 
 pub const DEFAULT_OBS_URL: &str = "ws://127.0.0.1:4455";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQ_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_EVERY: Duration = Duration::from_secs(2);
-const DISABLED_SLEEP: Duration = Duration::from_secs(2);
 const RECONNECT_SLEEP: Duration = Duration::from_secs(5);
 const DECK_TTL: Duration = Duration::from_millis(1500);
 const DECK_WAIT: Duration = Duration::from_millis(1000);
@@ -228,7 +227,7 @@ async fn open_obs_ws(raw_url: &str) -> Result<ObsWs, String> {
     let _ = tcp.set_nodelay(true);
 
     let stream: Box<dyn AsyncIo> = if is_tls {
-        let connector = system_tls_connector()?;
+        let connector = system_tls_connector_async().await?;
         let sni = rustls::pki_types::ServerName::try_from(host)
             .map_err(|_| "Invalid OBS WebSocket URL".to_string())?;
         let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(sni, tcp))
@@ -877,10 +876,12 @@ impl ObsMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                cfg_wake.mark();
                 let (enabled, url, password) = {
                     let (live, _) = me.cfg.get_cached();
                     read_obs_config(&live)
@@ -893,9 +894,8 @@ impl ObsMonitor {
                         g.session = None;
                         g.deck = None;
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(DISABLED_SLEEP) => {}
-                        _ = shutdown.changed() => { break; }
+                    if !cfg_wake.wait(&mut shutdown).await {
+                        break;
                     }
                     continue;
                 }

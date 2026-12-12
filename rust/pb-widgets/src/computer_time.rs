@@ -197,11 +197,13 @@ impl ComputerTime {
     pub fn spawn(self: &Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     me.flush_on_stop();
                     break;
                 }
+                cfg_wake.mark();
                 let (live, _) = me.cfg.get_cached();
                 let (enabled, idle_min, ignore) = read_ct_config(&live);
                 if enabled {
@@ -210,19 +212,19 @@ impl ComputerTime {
                         me_bg.tick_blocking(idle_min, &ignore);
                     })
                     .await;
-                } else {
-                    let mut g = me.state.lock().unwrap_or_else(|e| e.into_inner());
-                    g.last_tick = None;
-                }
-
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            me.flush_on_stop();
-                            break;
-                        }
+                    if !cfg_wake.sleep_or_changed(STEP, &mut shutdown).await {
+                        me.flush_on_stop();
+                        break;
                     }
-                    _ = tokio::time::sleep(STEP) => {}
+                } else {
+                    {
+                        let mut g = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.last_tick = None;
+                    }
+                    if !cfg_wake.wait(&mut shutdown).await {
+                        me.flush_on_stop();
+                        break;
+                    }
                 }
             }
         });
@@ -520,8 +522,12 @@ fn summarize_range(
 
 // ------------------------------------------------------------------ macOS probes
 
-/// Queries macOS frontmost application via `/usr/bin/lsappinfo` (no Accessibility permission needed).
+type AsnCacheEntry = (String, Option<(String, String)>);
+
+/// Queries macOS frontmost application via `/usr/bin/lsappinfo` (no Accessibility permission needed),
+/// caching ASN -> `(bundle_id, name)` so staying in the same app skips `lsappinfo info` (1 subprocess vs 2).
 pub fn macos_front_app() -> Option<(String, String)> {
+    static ASN_CACHE: std::sync::OnceLock<Mutex<AsnCacheEntry>> = std::sync::OnceLock::new();
     let front = run_command_bounded(
         Path::new("/usr/bin/lsappinfo"),
         &["front"],
@@ -537,6 +543,13 @@ pub fn macos_front_app() -> Option<(String, String)> {
     if asn.is_empty() {
         return None;
     }
+    let cache = ASN_CACHE.get_or_init(|| Mutex::new((String::new(), None)));
+    {
+        let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 == asn {
+            return g.1.clone();
+        }
+    }
     let info = run_command_bounded(
         Path::new("/usr/bin/lsappinfo"),
         &["info", "-only", "name", "-only", "bundleid", asn],
@@ -548,7 +561,10 @@ pub fn macos_front_app() -> Option<(String, String)> {
     if info.exit_code != 0 {
         return None;
     }
-    parse_lsappinfo(&info.stdout)
+    let parsed = parse_lsappinfo(&info.stdout);
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *g = (asn.to_string(), parsed.clone());
+    parsed
 }
 
 pub fn parse_lsappinfo(out: &str) -> Option<(String, String)> {
@@ -576,57 +592,14 @@ pub fn parse_lsappinfo(out: &str) -> Option<(String, String)> {
 }
 
 fn macos_idle_seconds() -> Option<f64> {
-    let out = run_command_bounded(
-        Path::new("/usr/sbin/ioreg"),
-        &["-c", "IOHIDSystem", "-d", "4"],
-        Duration::from_secs(2),
-        128 * 1024,
-        4096,
-    )
-    .ok()?;
-    if out.exit_code != 0 {
-        return None;
-    }
-    for line in out.stdout.lines() {
-        if let Some(pos) = line.find("\"HIDIdleTime\"")
-            && let Some(eq) = line[pos..].find('=')
-        {
-            let num: String = line[pos + eq + 1..]
-                .chars()
-                .skip_while(|c| !c.is_ascii_digit())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(ns) = num.parse::<u64>() {
-                return Some(ns as f64 / 1_000_000_000.0);
-            }
-        }
-    }
-    None
+    // In-process CoreGraphics HID idle query (0 subprocesses vs `/usr/sbin/ioreg`).
+    let secs = pb_ai::approvals::macos_idle_seconds();
+    (secs.is_finite() && secs >= 0.0).then_some(secs)
 }
 
 fn macos_session_locked() -> bool {
-    let Ok(out) = run_command_bounded(
-        Path::new("/usr/bin/lsappinfo"),
-        &["front"],
-        Duration::from_secs(1),
-        512,
-        512,
-    ) else {
-        return false;
-    };
-    let asn = out.stdout.trim();
-    if asn.is_empty() {
-        return true;
-    }
-    run_command_bounded(
-        Path::new("/usr/bin/lsappinfo"),
-        &["info", "-only", "bundleid", asn],
-        Duration::from_secs(1),
-        1024,
-        512,
-    )
-    .ok()
-    .is_some_and(|o| o.stdout.contains("com.apple.loginwindow"))
+    // In-process CoreGraphics `CGSessionCopyCurrentDictionary` check (0 subprocesses vs 2x `lsappinfo`).
+    pb_mac::util::is_session_locked()
 }
 
 #[cfg(test)]

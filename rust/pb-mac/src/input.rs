@@ -3,11 +3,11 @@
 //! Direct port of `Unix/MacKeyboard.cs`, `Unix/MacMouse.cs`, `Unix/MacGestures.cs`, `KeySender.cs`,
 //! and `TrackpadHandler.cs` — all in-process via CoreGraphics / ApplicationServices / CoreDock.
 
-use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -46,6 +46,11 @@ const FLAG_CTRL: u64 = 0x40000;
 const FLAG_ALT: u64 = 0x80000;
 const FLAG_CMD: u64 = 0x100000;
 const CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
+const CF_NUMBER_SINT32_TYPE: isize = 3;
+const CF_NUMBER_SINT64_TYPE: isize = 4;
+const CG_EVENT_SOURCE_HID_SYSTEM_STATE: i32 = 1;
+const ACCESSIBILITY_CACHE_MS: i64 = 2_000;
+const DISPLAYS_CACHE_MS: i64 = 2_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +70,7 @@ struct CGRect {
 
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn CGEventSourceCreate(state_id: i32) -> *const libc::c_void;
     fn CGEventCreate(source: *const libc::c_void) -> *mut libc::c_void;
     fn CGEventGetLocation(ev: *const libc::c_void) -> CGPoint;
     fn CGEventCreateMouseEvent(
@@ -105,13 +111,40 @@ unsafe extern "C" {
         c_str: *const libc::c_char,
         encoding: u32,
     ) -> *const libc::c_void;
+    fn CFPreferencesAppSynchronize(application_id: *const libc::c_void) -> u8;
+    fn CFPreferencesCopyAppValue(
+        key: *const libc::c_void,
+        application_id: *const libc::c_void,
+    ) -> *const libc::c_void;
+    fn CFGetTypeID(cf: *const libc::c_void) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const libc::c_void) -> u8;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(
+        number: *const libc::c_void,
+        the_type: isize,
+        value_ptr: *mut libc::c_void,
+    ) -> u8;
     fn CFRelease(cf: *const libc::c_void);
     fn CoreDockSendNotification(notification: *const libc::c_void, unused: isize);
 }
 
+static ACCESSIBILITY_TRUSTED_AT: AtomicI64 = AtomicI64::new(0);
+
 pub fn is_accessibility_trusted() -> bool {
+    let now = monotonic_ms();
+    let cached = ACCESSIBILITY_TRUSTED_AT.load(Ordering::Relaxed);
+    if cached != 0 && now.saturating_sub(cached) < ACCESSIBILITY_CACHE_MS {
+        return true;
+    }
     // SAFETY: Read-only TCC Accessibility check.
-    unsafe { AXIsProcessTrusted() != 0 }
+    let trusted = unsafe { AXIsProcessTrusted() != 0 };
+    if trusted {
+        ACCESSIBILITY_TRUSTED_AT.store(now.max(1), Ordering::Relaxed);
+    } else {
+        ACCESSIBILITY_TRUSTED_AT.store(0, Ordering::Relaxed);
+    }
+    trusted
 }
 
 fn require_accessibility() -> Result<(), String> {
@@ -443,6 +476,10 @@ pub fn send_keys(spec: &str) -> Result<(), String> {
 
 // --------------------------------------------------------------------------- Mouse
 
+struct EventSourcePtr(*const libc::c_void);
+// SAFETY: Used exclusively while holding `mouse_state()` mutex; never freed during process lifetime.
+unsafe impl Send for EventSourcePtr {}
+
 struct MouseState {
     left_down: bool,
     clicks: i32,
@@ -451,6 +488,47 @@ struct MouseState {
     last_click_y: f64,
     scroll_v: i32,
     scroll_h: i32,
+    event_source: Option<EventSourcePtr>,
+    displays_at: i64,
+    display_count: usize,
+    displays: [(f64, f64, f64, f64); 16],
+}
+
+impl MouseState {
+    fn source(&mut self) -> *const libc::c_void {
+        if let Some(ref s) = self.event_source {
+            return s.0;
+        }
+        // SAFETY: Creates a persistent HID-system-state event source reused under mutex protection.
+        let src = unsafe { CGEventSourceCreate(CG_EVENT_SOURCE_HID_SYSTEM_STATE) };
+        if !src.is_null() {
+            self.event_source = Some(EventSourcePtr(src));
+        }
+        src
+    }
+
+    fn active_displays(&mut self) -> &[(f64, f64, f64, f64)] {
+        let now = monotonic_ms();
+        if self.displays_at == 0 || now.saturating_sub(self.displays_at) >= DISPLAYS_CACHE_MS {
+            let mut ids = [0u32; 16];
+            let mut count = 0u32;
+            // SAFETY: CoreGraphics writes up to 16 display IDs.
+            if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) }
+                == 0
+            {
+                let n = (count as usize).min(ids.len());
+                for (i, &id) in ids[..n].iter().enumerate() {
+                    let r = unsafe { CGDisplayBounds(id) };
+                    self.displays[i] = (r.x, r.y, r.width, r.height);
+                }
+                self.display_count = n;
+                self.displays_at = now.max(1);
+            } else {
+                self.display_count = 0;
+            }
+        }
+        &self.displays[..self.display_count]
+    }
 }
 
 fn mouse_state() -> &'static Mutex<MouseState> {
@@ -464,6 +542,10 @@ fn mouse_state() -> &'static Mutex<MouseState> {
             last_click_y: 0.0,
             scroll_v: 0,
             scroll_h: 0,
+            event_source: None,
+            displays_at: 0,
+            display_count: 0,
+            displays: [(0.0, 0.0, 0.0, 0.0); 16],
         })
     })
 }
@@ -508,26 +590,9 @@ pub fn clamp_to_displays(x: f64, y: f64, displays: &[(f64, f64, f64, f64)]) -> (
     best
 }
 
-fn active_displays() -> Vec<(f64, f64, f64, f64)> {
-    let mut ids = [0u32; 16];
-    let mut count = 0u32;
-    // SAFETY: CoreGraphics writes up to 16 display IDs.
-    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != 0 {
-        return Vec::new();
-    }
-    let n = (count as usize).min(ids.len());
-    ids[..n]
-        .iter()
-        .map(|&id| {
-            let r = unsafe { CGDisplayBounds(id) };
-            (r.x, r.y, r.width, r.height)
-        })
-        .collect()
-}
-
-fn cursor_location() -> (f64, f64) {
-    // SAFETY: Creates a null-source event to read current global cursor location.
-    let ev = unsafe { CGEventCreate(ptr::null()) };
+fn cursor_location(source: *const libc::c_void) -> (f64, f64) {
+    // SAFETY: Creates a Quartz event to read current global cursor location, then releases it.
+    let ev = unsafe { CGEventCreate(source) };
     if ev.is_null() {
         return (0.0, 0.0);
     }
@@ -554,8 +619,7 @@ fn post_event(
     Ok(())
 }
 
-fn press_left_locked(st: &mut MouseState, down: bool) -> Result<(), String> {
-    let (x, y) = cursor_location();
+fn press_left_at(st: &mut MouseState, x: f64, y: f64, down: bool) -> Result<(), String> {
     if down {
         let now = monotonic_ms();
         let dist = ((x - st.last_click_x).powi(2) + (y - st.last_click_y).powi(2)).sqrt();
@@ -567,20 +631,27 @@ fn press_left_locked(st: &mut MouseState, down: bool) -> Result<(), String> {
     st.left_down = down;
     let clicks = st.clicks as i64;
     let ty = if down { LEFT_DOWN } else { LEFT_UP };
-    let ev = unsafe { CGEventCreateMouseEvent(ptr::null(), ty, CGPoint { x, y }, BUTTON_LEFT) };
+    let src = st.source();
+    let ev = unsafe { CGEventCreateMouseEvent(src, ty, CGPoint { x, y }, BUTTON_LEFT) };
     post_event(ev, |e| unsafe {
         CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, clicks);
     })
 }
 
+fn press_left_locked(st: &mut MouseState, down: bool) -> Result<(), String> {
+    let src = st.source();
+    let (x, y) = cursor_location(src);
+    press_left_at(st, x, y, down)
+}
+
 pub fn mouse_move(dx: i32, dy: i32) -> Result<(), String> {
-    let st = mouse_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = mouse_state().lock().unwrap_or_else(|e| e.into_inner());
     require_accessibility()?;
-    let (x, y) = cursor_location();
-    let (nx, ny) = clamp_to_displays(x + dx as f64, y + dy as f64, &active_displays());
+    let src = st.source();
+    let (x, y) = cursor_location(src);
+    let (nx, ny) = clamp_to_displays(x + dx as f64, y + dy as f64, st.active_displays());
     let ty = if st.left_down { LEFT_DRAGGED } else { MOVED };
-    let ev =
-        unsafe { CGEventCreateMouseEvent(ptr::null(), ty, CGPoint { x: nx, y: ny }, BUTTON_LEFT) };
+    let ev = unsafe { CGEventCreateMouseEvent(src, ty, CGPoint { x: nx, y: ny }, BUTTON_LEFT) };
     post_event(ev, |e| unsafe {
         CGEventSetIntegerValueField(e, FIELD_DELTA_X, (nx - x).round() as i64);
         CGEventSetIntegerValueField(e, FIELD_DELTA_Y, (ny - y).round() as i64);
@@ -590,8 +661,10 @@ pub fn mouse_move(dx: i32, dy: i32) -> Result<(), String> {
 pub fn mouse_click() -> Result<(), String> {
     let mut st = mouse_state().lock().unwrap_or_else(|e| e.into_inner());
     require_accessibility()?;
-    press_left_locked(&mut st, true)?;
-    press_left_locked(&mut st, false)
+    let src = st.source();
+    let (x, y) = cursor_location(src);
+    press_left_at(&mut st, x, y, true)?;
+    press_left_at(&mut st, x, y, false)
 }
 
 pub fn mouse_down() -> Result<(), String> {
@@ -613,12 +686,12 @@ pub fn mouse_up() -> Result<(), String> {
 }
 
 pub fn mouse_right_click() -> Result<(), String> {
-    let _st = mouse_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = mouse_state().lock().unwrap_or_else(|e| e.into_inner());
     require_accessibility()?;
-    let (x, y) = cursor_location();
+    let src = st.source();
+    let (x, y) = cursor_location(src);
     for ty in [RIGHT_DOWN, RIGHT_UP] {
-        let ev =
-            unsafe { CGEventCreateMouseEvent(ptr::null(), ty, CGPoint { x, y }, BUTTON_RIGHT) };
+        let ev = unsafe { CGEventCreateMouseEvent(src, ty, CGPoint { x, y }, BUTTON_RIGHT) };
         post_event(ev, |e| unsafe {
             CGEventSetIntegerValueField(e, FIELD_CLICK_STATE, 1);
         })?;
@@ -627,22 +700,29 @@ pub fn mouse_right_click() -> Result<(), String> {
 }
 
 pub fn mouse_scroll(delta: i32) -> Result<(), String> {
-    let mut st = mouse_state().lock().unwrap_or_else(|e| e.into_inner());
-    require_accessibility()?;
-    let n = take_scroll_pixels(&mut st.scroll_v, delta);
-    if n != 0 {
-        let ev = unsafe { CGEventCreateScrollWheelEvent2(ptr::null(), UNIT_PIXEL, 2, n, 0, 0) };
-        post_event(ev, |_| {})?;
-    }
-    Ok(())
+    mouse_scroll_xy(delta, 0)
 }
 
 pub fn mouse_hscroll(delta: i32) -> Result<(), String> {
+    mouse_scroll_xy(0, delta)
+}
+
+pub fn mouse_scroll_xy(v_delta: i32, h_delta: i32) -> Result<(), String> {
     let mut st = mouse_state().lock().unwrap_or_else(|e| e.into_inner());
     require_accessibility()?;
-    let n = take_scroll_pixels(&mut st.scroll_h, delta);
-    if n != 0 {
-        let ev = unsafe { CGEventCreateScrollWheelEvent2(ptr::null(), UNIT_PIXEL, 2, 0, -n, 0) };
+    let nv = if v_delta != 0 {
+        take_scroll_pixels(&mut st.scroll_v, v_delta)
+    } else {
+        0
+    };
+    let nh = if h_delta != 0 {
+        take_scroll_pixels(&mut st.scroll_h, h_delta)
+    } else {
+        0
+    };
+    if nv != 0 || nh != 0 {
+        let src = st.source();
+        let ev = unsafe { CGEventCreateScrollWheelEvent2(src, UNIT_PIXEL, 2, nv, -nh, 0) };
         post_event(ev, |_| {})?;
     }
     Ok(())
@@ -782,39 +862,137 @@ fn send_dock_notification(name: &str) -> bool {
     true
 }
 
-fn read_defaults_map(domain: &str) -> HashMap<String, i32> {
-    let mut map = HashMap::new();
-    let Ok(out) = Command::new("/usr/bin/defaults")
-        .args(["read", domain])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return map;
-    };
-    if !out.status.success() {
-        return map;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let Some((lhs, rhs)) = trimmed.split_once('=') else {
-            continue;
+const TRACKPAD_PREF_KEYS: [&str; 6] = [
+    "TrackpadFourFingerPinchGesture",
+    "TrackpadFiveFingerPinchGesture",
+    "TrackpadThreeFingerVertSwipeGesture",
+    "TrackpadFourFingerVertSwipeGesture",
+    "TrackpadThreeFingerHorizSwipeGesture",
+    "TrackpadFourFingerHorizSwipeGesture",
+];
+
+const DOCK_PREF_KEYS: [&str; 4] = [
+    "showDesktopGestureEnabled",
+    "showLaunchpadGestureEnabled",
+    "showMissionControlGestureEnabled",
+    "showAppExposeGestureEnabled",
+];
+
+/// Reads integer/boolean macOS defaults directly via CoreFoundation `CFPreferences` (zero subprocess spawns).
+fn read_cf_pref_i32(domain: &str, key: &str) -> Option<i32> {
+    let c_domain = CString::new(domain).ok()?;
+    let c_key = CString::new(key).ok()?;
+    // SAFETY: CoreFoundation string creation, preference copy, type inspection, and balanced CFRelease.
+    unsafe {
+        let cf_domain =
+            CFStringCreateWithCString(ptr::null(), c_domain.as_ptr(), CF_STRING_ENCODING_UTF8);
+        if cf_domain.is_null() {
+            return None;
+        }
+        let cf_key =
+            CFStringCreateWithCString(ptr::null(), c_key.as_ptr(), CF_STRING_ENCODING_UTF8);
+        if cf_key.is_null() {
+            CFRelease(cf_domain);
+            return None;
+        }
+        let val = CFPreferencesCopyAppValue(cf_key, cf_domain);
+        CFRelease(cf_key);
+        CFRelease(cf_domain);
+        if val.is_null() {
+            return None;
+        }
+        let tid = CFGetTypeID(val);
+        let parsed = if tid == CFBooleanGetTypeID() {
+            Some(if CFBooleanGetValue(val) != 0 { 1 } else { 0 })
+        } else if tid == CFNumberGetTypeID() {
+            let mut out32: i32 = 0;
+            if CFNumberGetValue(
+                val,
+                CF_NUMBER_SINT32_TYPE,
+                (&mut out32 as *mut i32).cast::<libc::c_void>(),
+            ) != 0
+            {
+                Some(out32)
+            } else {
+                let mut out64: i64 = 0;
+                if CFNumberGetValue(
+                    val,
+                    CF_NUMBER_SINT64_TYPE,
+                    (&mut out64 as *mut i64).cast::<libc::c_void>(),
+                ) != 0
+                {
+                    i32::try_from(out64).ok()
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
         };
-        let key = lhs.trim().trim_matches('"');
-        let val_str = rhs.trim().trim_end_matches(';').trim();
-        if let Ok(v) = val_str.parse::<i32>() {
-            map.insert(key.to_string(), v);
+        CFRelease(val);
+        parsed
+    }
+}
+
+fn sync_cf_domain(domain: &str) {
+    let Ok(c_domain) = CString::new(domain) else {
+        return;
+    };
+    // SAFETY: Synchronizes cached preference domain with `cfprefsd`.
+    unsafe {
+        let cf_domain =
+            CFStringCreateWithCString(ptr::null(), c_domain.as_ptr(), CF_STRING_ENCODING_UTF8);
+        if !cf_domain.is_null() {
+            CFPreferencesAppSynchronize(cf_domain);
+            CFRelease(cf_domain);
         }
     }
-    map
+}
+
+#[derive(Clone, Copy, Default)]
+struct CachedGesturePrefs {
+    trackpad: [Option<i32>; 6],
+    dock: [Option<i32>; 4],
+}
+
+impl CachedGesturePrefs {
+    fn refresh() -> Self {
+        const TP_BUILTIN: &str = "com.apple.AppleMultitouchTrackpad";
+        const TP_BT: &str = "com.apple.driver.AppleBluetoothMultitouch.trackpad";
+        const DOCK: &str = "com.apple.dock";
+        sync_cf_domain(TP_BUILTIN);
+        sync_cf_domain(TP_BT);
+        sync_cf_domain(DOCK);
+        let mut out = Self::default();
+        for (i, &key) in TRACKPAD_PREF_KEYS.iter().enumerate() {
+            out.trackpad[i] =
+                read_cf_pref_i32(TP_BUILTIN, key).or_else(|| read_cf_pref_i32(TP_BT, key));
+        }
+        for (i, &key) in DOCK_PREF_KEYS.iter().enumerate() {
+            out.dock[i] = read_cf_pref_i32(DOCK, key);
+        }
+        out
+    }
+
+    fn trackpad_val(&self, key: &str) -> Option<i32> {
+        TRACKPAD_PREF_KEYS
+            .iter()
+            .position(|&k| k == key)
+            .and_then(|i| self.trackpad[i])
+    }
+
+    fn dock_bool(&self, key: &str) -> Option<bool> {
+        DOCK_PREF_KEYS
+            .iter()
+            .position(|&k| k == key)
+            .and_then(|i| self.dock[i].map(|v| v != 0))
+    }
 }
 
 struct GesturePrefs {
     read_at: i64,
     last_run_at: i64,
-    trackpad: HashMap<String, i32>,
-    dock: HashMap<String, i32>,
+    cached: CachedGesturePrefs,
 }
 
 fn gesture_prefs() -> &'static Mutex<GesturePrefs> {
@@ -823,8 +1001,7 @@ fn gesture_prefs() -> &'static Mutex<GesturePrefs> {
         Mutex::new(GesturePrefs {
             read_at: 0,
             last_run_at: 0,
-            trackpad: HashMap::new(),
-            dock: HashMap::new(),
+            cached: CachedGesturePrefs::default(),
         })
     })
 }
@@ -833,7 +1010,7 @@ pub fn run_gesture(kind: &str) -> bool {
     if !is_gesture(kind) {
         return false;
     }
-    let (trackpad, dock) = {
+    let prefs = {
         let mut st = gesture_prefs().lock().unwrap_or_else(|e| e.into_inner());
         let now = monotonic_ms();
         if now - st.last_run_at < 350 {
@@ -842,21 +1019,12 @@ pub fn run_gesture(kind: &str) -> bool {
         st.last_run_at = now;
         if st.read_at == 0 || now - st.read_at >= 2_000 {
             st.read_at = now;
-            let mut merged = read_defaults_map("com.apple.AppleMultitouchTrackpad");
-            for (k, v) in read_defaults_map("com.apple.driver.AppleBluetoothMultitouch.trackpad") {
-                merged.entry(k).or_insert(v);
-            }
-            st.trackpad = merged;
-            st.dock = read_defaults_map("com.apple.dock");
+            st.cached = CachedGesturePrefs::refresh();
         }
-        (st.trackpad.clone(), st.dock.clone())
+        st.cached
     };
 
-    let action = resolve_gesture(
-        kind,
-        |k| trackpad.get(k).copied(),
-        |k| dock.get(k).map(|&v| v != 0),
-    );
+    let action = resolve_gesture(kind, |k| prefs.trackpad_val(k), |k| prefs.dock_bool(k));
     match action {
         GestureAction::MissionControl => Command::new("/usr/bin/open")
             .args(["-a", "Mission Control"])
@@ -917,8 +1085,16 @@ fn clamp_opt(v: Option<f64>, max_abs: i32) -> i32 {
 
 pub fn execute_trackpad(msg: &TrackpadPayload) -> Result<(), String> {
     let raw = msg.kind.as_deref().or(msg.action.as_deref()).unwrap_or("");
-    let action = raw.to_ascii_lowercase();
-    match action.as_str() {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 24 || !raw.is_ascii() {
+        return Ok(());
+    }
+    let mut buf = [0u8; 24];
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let action = std::str::from_utf8(&buf[..bytes.len()]).unwrap_or("");
+    match action {
         "move" => {
             let dx = clamp_opt(msg.dx, MAX_MOVE_DELTA);
             let dy = clamp_opt(msg.dy, MAX_MOVE_DELTA);
@@ -934,11 +1110,8 @@ pub fn execute_trackpad(msg: &TrackpadPayload) -> Result<(), String> {
         "scroll" => {
             let delta = clamp_opt(msg.delta.or(msg.dy), MAX_SCROLL_DELTA);
             let h_delta = clamp_opt(msg.dx, MAX_SCROLL_DELTA);
-            if h_delta != 0 {
-                mouse_hscroll(h_delta)?;
-            }
-            if delta != 0 {
-                mouse_scroll(delta)?;
+            if delta != 0 || h_delta != 0 {
+                mouse_scroll_xy(delta, h_delta)?;
             }
             Ok(())
         }
@@ -1036,5 +1209,16 @@ mod tests {
         assert_eq!(take_scroll_pixels(&mut rem, 2), 0);
         assert_eq!(take_scroll_pixels(&mut rem, 2), 1);
         assert_eq!(rem, 1);
+    }
+
+    #[test]
+    fn cf_gesture_prefs_refresh_runs_in_process() {
+        let prefs = CachedGesturePrefs::refresh();
+        // Calling resolve_gesture with live CFPreferences never panics and yields a valid action.
+        let _ = resolve_gesture(
+            "swipe4up",
+            |k| prefs.trackpad_val(k),
+            |k| prefs.dock_bool(k),
+        );
     }
 }

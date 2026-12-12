@@ -18,7 +18,6 @@ use tokio::sync::{Semaphore, watch};
 const CMD_TIMEOUT: Duration = Duration::from_secs(20);
 const ACTIVE_WINDOW_MS: i64 = 30_000;
 const POLL_ACTIVE: Duration = Duration::from_secs(4);
-const POLL_IDLE: Duration = Duration::from_millis(500);
 const STATS_EVERY: Duration = Duration::from_secs(15);
 const COLD_WAIT: Duration = Duration::from_secs(2);
 const ACT_REFRESH_WAIT: Duration = Duration::from_secs(25);
@@ -71,6 +70,7 @@ pub struct DockerMonitor {
     cfg: Arc<ConfigStore>,
     gate: Arc<Semaphore>,
     last_request_ms: AtomicI64,
+    wake: tokio::sync::Notify,
     inner: Mutex<InnerState>,
 }
 
@@ -241,6 +241,7 @@ impl DockerMonitor {
             cfg,
             gate: Arc::new(Semaphore::new(1)),
             last_request_ms: AtomicI64::new(-ACTIVE_WINDOW_MS * 2),
+            wake: tokio::sync::Notify::new(),
             inner: Mutex::new(InnerState {
                 active_cli: None,
                 snap: DockerSnapshot {
@@ -265,6 +266,7 @@ impl DockerMonitor {
     pub async fn snapshot(self: &Arc<Self>) -> DockerResponse {
         self.last_request_ms
             .store(monotonic_ms(), Ordering::Relaxed);
+        self.wake.notify_one();
         let updated = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.snap.updated
@@ -504,9 +506,17 @@ impl DockerMonitor {
                         _ = shutdown.changed() => {}
                     }
                 } else {
+                    let notified = me.wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if monotonic_ms() - me.last_request_ms.load(Ordering::Relaxed)
+                        < ACTIVE_WINDOW_MS
+                    {
+                        continue;
+                    }
                     tokio::select! {
-                        _ = tokio::time::sleep(POLL_IDLE) => {}
-                        _ = shutdown.changed() => {}
+                        _ = notified => {}
+                        _ = shutdown.changed() => { break; }
                     }
                 }
             }

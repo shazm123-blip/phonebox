@@ -66,6 +66,7 @@ fn main() {
         "CoreMediaIO",
         "CoreFoundation",
         "CoreGraphics",
+        "ImageIO",
         "ApplicationServices",
         "AppKit",
         "Foundation",

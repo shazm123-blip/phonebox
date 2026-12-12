@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -136,10 +137,12 @@ impl FeedMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                cfg_wake.mark();
                 let (sources, shown) = me.read_sources_and_shown();
                 if shown && !sources.is_empty() {
                     let me_bg = Arc::clone(&me);
@@ -147,21 +150,25 @@ impl FeedMonitor {
                         me_bg.poll_due_blocking(&sources);
                     })
                     .await;
-                } else if sources.is_empty() {
-                    let mut g = me.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !g.slots.is_empty() || !g.items.is_empty() {
-                        g.slots.clear();
-                        g.items.clear();
-                        g.links.clear();
-                        g.errors.clear();
+                    if !cfg_wake
+                        .sleep_or_changed(TICK_INTERVAL, &mut shutdown)
+                        .await
+                    {
+                        break;
                     }
-                }
-
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() { break; }
+                } else {
+                    if sources.is_empty() {
+                        let mut g = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !g.slots.is_empty() || !g.items.is_empty() {
+                            g.slots.clear();
+                            g.items.clear();
+                            g.links.clear();
+                            g.errors.clear();
+                        }
                     }
-                    _ = tokio::time::sleep(TICK_INTERVAL) => {}
+                    if !cfg_wake.wait(&mut shutdown).await {
+                        break;
+                    }
                 }
             }
         });
@@ -248,33 +255,52 @@ impl FeedMonitor {
             return;
         }
 
-        for (src, etag, last_mod) in due_list {
-            let outcome = fetch_and_parse_feed(&src, etag.as_deref(), last_mod.as_deref());
-            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = g.slots.get_mut(&src.url) {
-                match outcome {
-                    FeedFetchOutcome::NotModified => {
-                        slot.error = None;
-                    }
-                    FeedFetchOutcome::Updated {
-                        items,
-                        etag,
-                        last_modified,
-                    } => {
-                        slot.items = items;
-                        if etag.is_some() {
-                            slot.etag = etag;
+        const MAX_WORKERS: usize = 4;
+        let workers = due_list.len().min(MAX_WORKERS);
+        let next_idx = AtomicUsize::new(0);
+        let run_worker = || {
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some((src, etag, last_mod)) = due_list.get(idx) else {
+                    break;
+                };
+                let outcome = fetch_and_parse_feed(src, etag.as_deref(), last_mod.as_deref());
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = g.slots.get_mut(&src.url) {
+                    match outcome {
+                        FeedFetchOutcome::NotModified => {
+                            slot.error = None;
                         }
-                        if last_modified.is_some() {
-                            slot.last_modified = last_modified;
+                        FeedFetchOutcome::Updated {
+                            items,
+                            etag,
+                            last_modified,
+                        } => {
+                            slot.items = items;
+                            if etag.is_some() {
+                                slot.etag = etag;
+                            }
+                            if last_modified.is_some() {
+                                slot.last_modified = last_modified;
+                            }
+                            slot.error = None;
                         }
-                        slot.error = None;
-                    }
-                    FeedFetchOutcome::Error(msg) => {
-                        slot.error = Some(msg);
+                        FeedFetchOutcome::Error(msg) => {
+                            slot.error = Some(msg);
+                        }
                     }
                 }
             }
+        };
+        if workers <= 1 {
+            run_worker();
+        } else {
+            thread::scope(|s| {
+                for _ in 1..workers {
+                    s.spawn(run_worker);
+                }
+                run_worker();
+            });
         }
 
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());

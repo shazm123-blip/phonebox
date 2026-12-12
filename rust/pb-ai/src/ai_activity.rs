@@ -377,7 +377,7 @@ impl AiActivityTracker {
                 return g.1;
             }
         }
-        let (live, _) = config.get_live();
+        let (live, _) = config.get_cached();
         let on = pet_targets(&live).iter().any(|t| t.installed);
         let mut g = self.on_cache.lock().unwrap_or_else(|e| e.into_inner());
         *g = (Some(Instant::now()), on);

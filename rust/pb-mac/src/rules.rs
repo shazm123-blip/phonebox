@@ -84,6 +84,8 @@ struct EngineState {
     states: HashMap<String, RuleRuntime>,
     fired: HashMap<String, i64>,
     active_ids: Vec<String>,
+    cached_cfg_ver: i64,
+    cached_rules: Arc<Vec<(String, RuleConfig)>>,
 }
 
 pub struct RuleEngine {
@@ -134,6 +136,8 @@ impl RuleEngine {
                 states: HashMap::new(),
                 fired: HashMap::new(),
                 active_ids: Vec::new(),
+                cached_cfg_ver: -1,
+                cached_rules: Arc::new(Vec::new()),
             }),
         })
     }
@@ -168,17 +172,36 @@ impl RuleEngine {
     pub fn spawn(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let w = Arc::clone(&wake);
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || w.notify_one());
+            this.config.add_change_hook(Arc::downgrade(&hook));
+            let _keep_hook = hook;
+            let mut warmed = false;
             loop {
+                let seen = this.config.change_seq();
                 let has_rules = {
                     let (cfg, _) = this.config.get_cached();
-                    cfg.get("rules")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| !a.is_empty())
+                    cfg.get("rules").and_then(Value::as_array).is_some_and(|a| {
+                        a.iter()
+                            .any(|r| r.get("enabled").and_then(Value::as_bool) != Some(false))
+                    })
                 };
                 if has_rules {
+                    if !warmed {
+                        warmed = true;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
                     this.evaluate();
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if this.config.change_seq() == seen {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            _ = notified => {}
+                        }
+                    }
                 } else {
                     {
                         let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -187,33 +210,63 @@ impl RuleEngine {
                             st.states.clear();
                         }
                     }
-                    // No rules configured: stay quiescent so idle wakeups stay ~0/s
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    // No enabled rules: sleep with 0 Hz wakeups until config changes.
+                    let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if this.config.change_seq() == seen {
+                        notified.await;
+                    }
                 }
             }
         });
     }
 
-    pub fn evaluate(&self) {
-        let (cfg, _) = self.config.get_cached();
-        let rules: Vec<RuleConfig> = cfg
-            .get("rules")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| serde_json::from_value::<RuleConfig>(v.clone()).ok())
-                    .filter(|r| r.enabled)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let paused = self.paused_until().is_some();
-        let mut key_map: HashMap<String, RuleConfig> = HashMap::new();
-        for r in rules {
-            if let Ok(k) = serde_json::to_string(&r) {
-                key_map.insert(k, r);
+    fn load_enabled_rules(&self) -> Arc<Vec<(String, RuleConfig)>> {
+        let (cfg, ver) = self.config.get_cached();
+        {
+            let eng = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if eng.cached_cfg_ver == ver {
+                return Arc::clone(&eng.cached_rules);
             }
         }
+        let mut parsed: Vec<(String, RuleConfig)> = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(arr) = cfg.get("rules").and_then(Value::as_array) {
+            for v in arr {
+                if let Ok(r) = serde_json::from_value::<RuleConfig>(v.clone())
+                    && r.enabled
+                    && let Ok(k) = serde_json::to_string(&r)
+                    && seen.insert(k.clone())
+                {
+                    parsed.push((k, r));
+                }
+            }
+        }
+        let arc = Arc::new(parsed);
+        let mut eng = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        eng.cached_cfg_ver = ver;
+        eng.cached_rules = Arc::clone(&arc);
+        arc
+    }
+
+    pub fn evaluate(&self) {
+        let rules = self.load_enabled_rules();
+        let paused = self.paused_until().is_some();
+
+        // Evaluate predicates OUTSIDE `self.state` lock and compute running process names at most once per tick.
+        let mut procs_cache: Option<HashSet<String>> = None;
+        let evals: Vec<(&str, &RuleConfig, bool, String)> = if paused {
+            Vec::new()
+        } else {
+            rules
+                .iter()
+                .map(|(key, rule)| {
+                    let (holds, detail) = self.check(rule, &mut procs_cache);
+                    (key.as_str(), rule, holds, detail)
+                })
+                .collect()
+        };
 
         let mut to_undo = Vec::new();
         let mut to_do = Vec::new();
@@ -225,10 +278,12 @@ impl RuleEngine {
                 states,
                 fired,
                 active_ids,
+                ..
             } = &mut *eng;
+            let live_keys: HashSet<&str> = rules.iter().map(|(k, _)| k.as_str()).collect();
             let stale_keys: Vec<String> = states
                 .keys()
-                .filter(|k| paused || !key_map.contains_key(*k))
+                .filter(|k| paused || !live_keys.contains(k.as_str()))
                 .cloned()
                 .collect();
             for k in stale_keys {
@@ -244,14 +299,15 @@ impl RuleEngine {
                 active_ids.clear();
             } else {
                 let mut active = Vec::new();
-                for (key, rule) in key_map {
-                    let (holds, detail) = self.check(&rule);
-                    let rt = states.entry(key).or_insert_with(|| RuleRuntime {
-                        rule: rule.clone(),
-                        active: false,
-                        true_since: 0,
-                        false_since: 0,
-                    });
+                for (key, rule, holds, detail) in evals {
+                    let rt = states
+                        .entry(key.to_string())
+                        .or_insert_with(|| RuleRuntime {
+                            rule: rule.clone(),
+                            active: false,
+                            true_since: 0,
+                            false_since: 0,
+                        });
                     if holds {
                         rt.false_since = 0;
                         if rt.true_since == 0 {
@@ -286,7 +342,7 @@ impl RuleEngine {
                         }
                     }
                     if rt.active {
-                        active.push(rule.id);
+                        active.push(rule.id.clone());
                     }
                 }
                 *active_ids = active;
@@ -301,7 +357,7 @@ impl RuleEngine {
         }
     }
 
-    fn check(&self, r: &RuleConfig) -> (bool, String) {
+    fn check(&self, r: &RuleConfig, procs_cache: &mut Option<HashSet<String>>) -> (bool, String) {
         let match_str = r.r#match.as_deref().unwrap_or("").trim();
         let names: Vec<&str> = match_str
             .split('|')
@@ -360,10 +416,12 @@ impl RuleEngine {
                 (false, String::new())
             }
             "process-running" => {
-                let procs: HashSet<String> = running_process_names()
-                    .into_iter()
-                    .map(|p| p.to_ascii_lowercase())
-                    .collect();
+                let procs = procs_cache.get_or_insert_with(|| {
+                    running_process_names()
+                        .into_iter()
+                        .map(|p| p.to_ascii_lowercase())
+                        .collect()
+                });
                 for n in names {
                     let clean = n.strip_suffix(".exe").unwrap_or(n).to_ascii_lowercase();
                     if procs.contains(&clean) {
@@ -574,9 +632,17 @@ impl RuleEngine {
                     {
                         return;
                     }
-                    let _ = self
-                        .shortcuts
-                        .run(&cfg, sc_id, &self.push, &self.audio, false, None);
+                    let runners = Arc::clone(&self.shortcuts);
+                    let push = Arc::clone(&self.push);
+                    let audio = Arc::clone(&self.audio);
+                    let sc_id = sc_id.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || {
+                            let _ = runners.run(&cfg, &sc_id, &push, &audio, false, None);
+                        });
+                    } else {
+                        let _ = runners.run(&cfg, &sc_id, &push, &audio, false, None);
+                    }
                 }
             }
             "night" => {}
@@ -603,9 +669,17 @@ impl RuleEngine {
                         && (sc.toggle || sc.cmd == "builtin:mute")
                         && self.shortcuts.state(&sc, &self.push, &self.audio) == Some(true)
                     {
-                        let _ =
-                            self.shortcuts
-                                .run(&cfg, sc_id, &self.push, &self.audio, false, None);
+                        let runners = Arc::clone(&self.shortcuts);
+                        let push = Arc::clone(&self.push);
+                        let audio = Arc::clone(&self.audio);
+                        let sc_id = sc_id.clone();
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn_blocking(move || {
+                                let _ = runners.run(&cfg, &sc_id, &push, &audio, false, None);
+                            });
+                        } else {
+                            let _ = runners.run(&cfg, &sc_id, &push, &audio, false, None);
+                        }
                     }
                 }
             }

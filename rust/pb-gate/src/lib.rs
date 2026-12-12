@@ -87,9 +87,13 @@ pub mod port {
         if let Some(origin) = origin_header
             && !origin.is_empty()
         {
-            let ok_ip = format!("http://127.0.0.1:{port}");
-            let ok_lh = format!("http://localhost:{port}");
-            if origin != ok_ip && origin != ok_lh {
+            let matches_port = |prefix: &str| {
+                origin
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.parse::<u16>().ok())
+                    .is_some_and(|p| p == port)
+            };
+            if !matches_port("http://127.0.0.1:") && !matches_port("http://localhost:") {
                 return LocalGateDecision::Forbidden;
             }
         }
@@ -178,16 +182,21 @@ pub mod port {
 
         pub fn add(&self, route: &str, ms: i64) {
             let mut map = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-            let key =
-                if !map.contains_key(route) && map.len() >= self.max_routes && route != OTHER_ROUTE
-                {
+            let s = if let Some(existing) = map.get_mut(route) {
+                existing
+            } else {
+                let key = if map.len() >= self.max_routes && route != OTHER_ROUTE {
                     OTHER_ROUTE
                 } else {
                     route
                 };
-            let s = map
-                .entry(key.to_string())
-                .or_insert_with(|| Series::new(self.keep));
+                if let Some(existing) = map.get_mut(key) {
+                    existing
+                } else {
+                    map.entry(key.to_string())
+                        .or_insert_with(|| Series::new(self.keep))
+                }
+            };
             s.count += 1;
             if ms >= SLOW_MS {
                 s.slow += 1;
@@ -241,7 +250,7 @@ pub mod port {
 
     /// Maps an incoming `(method, path)` to the canonical ASP.NET Core route pattern
     /// recorded by `RequestTimings.RouteOf`, or `None` when no PhoneBox API endpoint matches.
-    pub fn canonical_api_route(method: &str, path: &str) -> Option<String> {
+    pub fn canonical_api_route(method: &str, path: &str) -> Option<&'static str> {
         let trimmed = if path.len() > 1 {
             path.trim_end_matches('/')
         } else {
@@ -250,292 +259,338 @@ pub mod port {
         if !starts_with_segment(trimmed, "/api") {
             return None;
         }
-        let m = method.to_ascii_uppercase();
-        let pattern = match (m.as_str(), trimmed) {
-            ("POST", "/api/adb/wifi/pair") => "/api/adb/wifi/pair",
-            ("POST", "/api/adb/wifi/connect") => "/api/adb/wifi/connect",
-            ("POST", "/api/adb/wifi/phone") => "/api/adb/wifi/phone",
-            ("POST", "/api/adb/wifi/forget") => "/api/adb/wifi/forget",
-            ("POST", "/api/adb/wifi/disconnect") => "/api/adb/wifi/disconnect",
-            ("GET", "/api/app/apk") => "/api/app/apk",
-            ("GET", "/api/approvals") => "/api/approvals",
-            ("GET", "/api/apps") => "/api/apps",
-            ("GET", "/api/apps/icon") => "/api/apps/icon",
-            ("POST", "/api/apps/open") => "/api/apps/open",
-            ("GET", "/api/art") => "/api/art",
-            ("GET", "/api/bambu") => "/api/bambu",
-            ("GET", "/api/bambu/camera") => "/api/bambu/camera",
-            ("POST", "/api/bambu/test") => "/api/bambu/test",
-            ("GET", "/api/batteries") => "/api/batteries",
-            ("GET", "/api/calendar") => "/api/calendar",
-            ("GET", "/api/camera") => "/api/camera",
-            ("POST", "/api/camera/tab") => "/api/camera/tab",
-            ("GET", "/api/camera/tabs") => "/api/camera/tabs",
-            ("GET", "/api/catalog") => "/api/catalog",
-            ("GET", "/api/charge") => "/api/charge",
-            ("POST", "/api/charge/test") => "/api/charge/test",
-            ("GET" | "POST" | "DELETE", "/api/claude/hook") => "/api/claude/hook",
-            ("GET", "/api/clipboard") => "/api/clipboard",
-            ("POST", "/api/clipboard/clear") => "/api/clipboard/clear",
-            ("GET" | "POST" | "DELETE", "/api/codex/hook") => "/api/codex/hook",
-            ("GET", "/api/computer-time") => "/api/computer-time",
-            ("GET", "/api/computer-time/apps") => "/api/computer-time/apps",
-            ("POST", "/api/computer-time/clear") => "/api/computer-time/clear",
-            ("GET", "/api/config") => "/api/config",
-            ("GET", "/api/console") => "/api/console",
-            ("POST", "/api/controls/capture") => "/api/controls/capture",
-            ("GET", "/api/controls/levels") => "/api/controls/levels",
-            ("GET", "/api/controls/listen") => "/api/controls/listen",
-            ("GET", "/api/controls/obs") => "/api/controls/obs",
-            ("GET", "/api/controls/plex/check") => "/api/controls/plex/check",
-            ("GET", "/api/controls/plex/playlists") => "/api/controls/plex/playlists",
-            ("GET", "/api/controls/plex/state") => "/api/controls/plex/state",
+        let m = if method.eq_ignore_ascii_case("GET") {
+            "GET"
+        } else if method.eq_ignore_ascii_case("POST") {
+            "POST"
+        } else if method.eq_ignore_ascii_case("PUT") {
+            "PUT"
+        } else if method.eq_ignore_ascii_case("DELETE") {
+            "DELETE"
+        } else {
+            return None;
+        };
+        let route = match (m, trimmed) {
+            ("POST", "/api/adb/wifi/pair") => "POST /api/adb/wifi/pair",
+            ("POST", "/api/adb/wifi/connect") => "POST /api/adb/wifi/connect",
+            ("POST", "/api/adb/wifi/phone") => "POST /api/adb/wifi/phone",
+            ("POST", "/api/adb/wifi/forget") => "POST /api/adb/wifi/forget",
+            ("POST", "/api/adb/wifi/disconnect") => "POST /api/adb/wifi/disconnect",
+            ("GET", "/api/app/apk") => "GET /api/app/apk",
+            ("GET", "/api/approvals") => "GET /api/approvals",
+            ("GET", "/api/apps") => "GET /api/apps",
+            ("GET", "/api/apps/icon") => "GET /api/apps/icon",
+            ("POST", "/api/apps/open") => "POST /api/apps/open",
+            ("GET", "/api/art") => "GET /api/art",
+            ("GET", "/api/bambu") => "GET /api/bambu",
+            ("GET", "/api/bambu/camera") => "GET /api/bambu/camera",
+            ("POST", "/api/bambu/test") => "POST /api/bambu/test",
+            ("GET", "/api/batteries") => "GET /api/batteries",
+            ("GET", "/api/calendar") => "GET /api/calendar",
+            ("GET", "/api/camera") => "GET /api/camera",
+            ("POST", "/api/camera/tab") => "POST /api/camera/tab",
+            ("GET", "/api/camera/tabs") => "GET /api/camera/tabs",
+            ("GET", "/api/catalog") => "GET /api/catalog",
+            ("GET", "/api/charge") => "GET /api/charge",
+            ("POST", "/api/charge/test") => "POST /api/charge/test",
+            ("GET", "/api/claude/hook") => "GET /api/claude/hook",
+            ("POST", "/api/claude/hook") => "POST /api/claude/hook",
+            ("DELETE", "/api/claude/hook") => "DELETE /api/claude/hook",
+            ("GET", "/api/clipboard") => "GET /api/clipboard",
+            ("POST", "/api/clipboard/clear") => "POST /api/clipboard/clear",
+            ("GET", "/api/codex/hook") => "GET /api/codex/hook",
+            ("POST", "/api/codex/hook") => "POST /api/codex/hook",
+            ("DELETE", "/api/codex/hook") => "DELETE /api/codex/hook",
+            ("GET", "/api/computer-time") => "GET /api/computer-time",
+            ("GET", "/api/computer-time/apps") => "GET /api/computer-time/apps",
+            ("POST", "/api/computer-time/clear") => "POST /api/computer-time/clear",
+            ("GET", "/api/config") => "GET /api/config",
+            ("GET", "/api/console") => "GET /api/console",
+            ("POST", "/api/controls/capture") => "POST /api/controls/capture",
+            ("GET", "/api/controls/levels") => "GET /api/controls/levels",
+            ("GET", "/api/controls/listen") => "GET /api/controls/listen",
+            ("GET", "/api/controls/obs") => "GET /api/controls/obs",
+            ("GET", "/api/controls/plex/check") => "GET /api/controls/plex/check",
+            ("GET", "/api/controls/plex/playlists") => "GET /api/controls/plex/playlists",
+            ("GET", "/api/controls/plex/state") => "GET /api/controls/plex/state",
             ("POST", "/api/controls/radio-directory/check") => {
-                "/api/controls/radio-directory/check"
+                "POST /api/controls/radio-directory/check"
             }
             ("GET", "/api/controls/radio-directory/countries") => {
-                "/api/controls/radio-directory/countries"
+                "GET /api/controls/radio-directory/countries"
             }
             ("GET", "/api/controls/radio-directory/stations") => {
-                "/api/controls/radio-directory/stations"
+                "GET /api/controls/radio-directory/stations"
             }
-            ("GET", "/api/controls/radio-logo") => "/api/controls/radio-logo",
-            ("GET", "/api/controls/spotify/callback") => "/api/controls/spotify/callback",
-            ("GET", "/api/controls/spotify/connect") => "/api/controls/spotify/connect",
-            ("POST", "/api/controls/spotify/disconnect") => "/api/controls/spotify/disconnect",
-            ("GET", "/api/controls/spotify/library") => "/api/controls/spotify/library",
-            ("GET", "/api/controls/spotify/state") => "/api/controls/spotify/state",
-            ("GET", "/api/controls/state") => "/api/controls/state",
-            ("POST", "/api/conversation/process") => "/api/conversation/process",
-            ("GET" | "POST" | "DELETE", "/api/cursor/hook") => "/api/cursor/hook",
-            ("POST", "/api/dictate") => "/api/dictate",
-            ("GET", "/api/discord") => "/api/discord",
-            ("GET", "/api/discord/chat") => "/api/discord/chat",
-            ("POST", "/api/discord/chat/choose") => "/api/discord/chat/choose",
-            ("POST", "/api/discord/chat/open") => "/api/discord/chat/open",
-            ("GET", "/api/discord/img") => "/api/discord/img",
-            ("GET", "/api/discord/share") => "/api/discord/share",
-            ("POST", "/api/discord/sound") => "/api/discord/sound",
-            ("GET", "/api/discord/sounds") => "/api/discord/sounds",
-            ("POST", "/api/discord/watch") => "/api/discord/watch",
-            ("GET", "/api/docker") => "/api/docker",
-            ("GET", "/api/feeds") => "/api/feeds",
-            ("POST", "/api/feeds/open") => "/api/feeds/open",
-            ("GET", "/api/font") => "/api/font",
-            ("GET", "/api/gitea") => "/api/gitea",
-            ("GET", "/api/github-stars") => "/api/github-stars",
-            ("POST", "/api/goto/next") => "/api/goto/next",
-            ("POST", "/api/goto/prev") => "/api/goto/prev",
-            ("GET", "/api/guba") => "/api/guba",
-            ("GET", "/api/ha/dashboards") => "/api/ha/dashboards",
-            ("GET", "/api/ha/entities") => "/api/ha/entities",
-            ("GET", "/api/ha/states") => "/api/ha/states",
-            ("POST", "/api/ha/test") => "/api/ha/test",
-            ("POST", "/api/hooks/claude/activity") => "/api/hooks/claude/activity",
-            ("POST", "/api/hooks/claude/continued") => "/api/hooks/claude/continued",
-            ("POST", "/api/hooks/claude/permission") => "/api/hooks/claude/permission",
-            ("POST", "/api/hooks/claude/stop") => "/api/hooks/claude/stop",
-            ("POST", "/api/hooks/codex/permission") => "/api/hooks/codex/permission",
-            ("POST", "/api/hooks/copilot/permission") => "/api/hooks/copilot/permission",
+            ("GET", "/api/controls/radio-logo") => "GET /api/controls/radio-logo",
+            ("GET", "/api/controls/spotify/callback") => "GET /api/controls/spotify/callback",
+            ("GET", "/api/controls/spotify/connect") => "GET /api/controls/spotify/connect",
+            ("POST", "/api/controls/spotify/disconnect") => "POST /api/controls/spotify/disconnect",
+            ("GET", "/api/controls/spotify/library") => "GET /api/controls/spotify/library",
+            ("GET", "/api/controls/spotify/state") => "GET /api/controls/spotify/state",
+            ("GET", "/api/controls/state") => "GET /api/controls/state",
+            ("POST", "/api/conversation/process") => "POST /api/conversation/process",
+            ("GET", "/api/cursor/hook") => "GET /api/cursor/hook",
+            ("POST", "/api/cursor/hook") => "POST /api/cursor/hook",
+            ("DELETE", "/api/cursor/hook") => "DELETE /api/cursor/hook",
+            ("POST", "/api/dictate") => "POST /api/dictate",
+            ("GET", "/api/discord") => "GET /api/discord",
+            ("GET", "/api/discord/chat") => "GET /api/discord/chat",
+            ("POST", "/api/discord/chat/choose") => "POST /api/discord/chat/choose",
+            ("POST", "/api/discord/chat/open") => "POST /api/discord/chat/open",
+            ("GET", "/api/discord/img") => "GET /api/discord/img",
+            ("GET", "/api/discord/share") => "GET /api/discord/share",
+            ("POST", "/api/discord/sound") => "POST /api/discord/sound",
+            ("GET", "/api/discord/sounds") => "GET /api/discord/sounds",
+            ("POST", "/api/discord/watch") => "POST /api/discord/watch",
+            ("GET", "/api/docker") => "GET /api/docker",
+            ("GET", "/api/feeds") => "GET /api/feeds",
+            ("POST", "/api/feeds/open") => "POST /api/feeds/open",
+            ("GET", "/api/font") => "GET /api/font",
+            ("GET", "/api/gitea") => "GET /api/gitea",
+            ("GET", "/api/github-stars") => "GET /api/github-stars",
+            ("POST", "/api/goto/next") => "POST /api/goto/next",
+            ("POST", "/api/goto/prev") => "POST /api/goto/prev",
+            ("GET", "/api/guba") => "GET /api/guba",
+            ("GET", "/api/ha/dashboards") => "GET /api/ha/dashboards",
+            ("GET", "/api/ha/entities") => "GET /api/ha/entities",
+            ("GET", "/api/ha/states") => "GET /api/ha/states",
+            ("POST", "/api/ha/test") => "POST /api/ha/test",
+            ("POST", "/api/hooks/claude/activity") => "POST /api/hooks/claude/activity",
+            ("POST", "/api/hooks/claude/continued") => "POST /api/hooks/claude/continued",
+            ("POST", "/api/hooks/claude/permission") => "POST /api/hooks/claude/permission",
+            ("POST", "/api/hooks/claude/stop") => "POST /api/hooks/claude/stop",
+            ("POST", "/api/hooks/codex/permission") => "POST /api/hooks/codex/permission",
+            ("POST", "/api/hooks/copilot/permission") => "POST /api/hooks/copilot/permission",
             ("GET", "/api/hooks/copilot/permission/history") => {
-                "/api/hooks/copilot/permission/history"
+                "GET /api/hooks/copilot/permission/history"
             }
-            ("POST", "/api/hooks/cursor/permission") => "/api/hooks/cursor/permission",
-            ("POST", "/api/hooks/pi/permission") => "/api/hooks/pi/permission",
-            ("POST", "/api/hooks/workbuddy/elicitation") => "/api/hooks/workbuddy/elicitation",
-            ("POST", "/api/hooks/workbuddy/permission") => "/api/hooks/workbuddy/permission",
-            ("POST", "/api/immich/albums") => "/api/immich/albums",
-            ("GET", "/api/info") => "/api/info",
-            ("GET", "/api/jellyfin") => "/api/jellyfin",
-            ("GET", "/api/jellyfin/poster") => "/api/jellyfin/poster",
-            ("POST", "/api/jellyfin/test") => "/api/jellyfin/test",
-            ("GET", "/api/klipper") => "/api/klipper",
-            ("POST", "/api/klipper/test") => "/api/klipper/test",
-            ("GET", "/api/lan") => "/api/lan",
-            ("GET", "/api/latency") => "/api/latency",
-            ("GET", "/api/llamaswap") => "/api/llamaswap",
-            ("GET", "/api/lyrics") => "/api/lyrics",
-            ("GET", "/api/mail") => "/api/mail",
-            ("POST", "/api/mail/test") => "/api/mail/test",
-            ("GET", "/api/media") => "/api/media",
-            ("POST", "/api/media/select") => "/api/media/select",
-            ("POST", "/api/media/volume") => "/api/media/volume",
-            ("GET", "/api/mqtt/status") => "/api/mqtt/status",
-            ("POST", "/api/mqtt/test") => "/api/mqtt/test",
-            ("GET", "/api/network/adapters") => "/api/network/adapters",
-            ("POST", "/api/notify") => "/api/notify",
-            ("GET", "/api/obs") => "/api/obs",
-            ("POST", "/api/obs-test") => "/api/obs-test",
-            ("GET", "/api/octoprint") => "/api/octoprint",
-            ("POST", "/api/octoprint/test") => "/api/octoprint/test",
-            ("GET", "/api/pair") => "/api/pair",
-            ("POST", "/api/pair/start") => "/api/pair/start",
-            ("POST", "/api/pair/cancel") => "/api/pair/cancel",
-            ("GET", "/api/pair/status") => "/api/pair/status",
-            ("POST", "/api/pair/claim") => "/api/pair/claim",
-            ("GET" | "POST" | "DELETE", "/api/pet/hook") => "/api/pet/hook",
-            ("GET", "/api/pets") => "/api/pets",
-            ("GET", "/api/phone-mic") => "/api/phone-mic",
-            ("POST", "/api/phone-mic/mute") => "/api/phone-mic/mute",
-            ("POST", "/api/phone-mic/setup") => "/api/phone-mic/setup",
-            ("POST", "/api/phone/battery") => "/api/phone/battery",
-            ("POST", "/api/phone/install") => "/api/phone/install",
-            ("POST", "/api/phone/open") => "/api/phone/open",
-            ("GET", "/api/phones") => "/api/phones",
-            ("GET", "/api/photos") => "/api/photos",
-            ("GET" | "POST" | "DELETE", "/api/pi/hook") => "/api/pi/hook",
-            ("GET", "/api/procs") => "/api/procs",
-            ("GET", "/api/procs/icon") => "/api/procs/icon",
-            ("GET", "/api/procs/detail") => "/api/procs/detail",
-            ("POST", "/api/procs/kill") => "/api/procs/kill",
-            ("GET", "/api/proxy") => "/api/proxy",
-            ("GET" | "DELETE", "/api/push") => "/api/push",
-            ("GET", "/api/quotas") => "/api/quotas",
-            ("POST", "/api/refresh") => "/api/refresh",
-            ("POST", "/api/restart") => "/api/restart",
-            ("POST", "/api/rules/pause") => "/api/rules/pause",
-            ("POST", "/api/rules/test") => "/api/rules/test",
-            ("GET" | "PUT", "/api/settings") => "/api/settings",
-            ("GET" | "POST" | "DELETE", "/api/settings/font") => "/api/settings/font",
-            ("POST" | "DELETE", "/api/settings/shortcut-icon") => "/api/settings/shortcut-icon",
-            ("POST" | "DELETE", "/api/settings/sound") => "/api/settings/sound",
-            ("POST" | "DELETE", "/api/settings/wallpaper") => "/api/settings/wallpaper",
-            ("GET", "/api/shortcuts/icon") => "/api/shortcuts/icon",
-            ("POST", "/api/shortcuts/test") => "/api/shortcuts/test",
-            ("GET", "/api/slack") => "/api/slack",
-            ("GET", "/api/slack/scopes") => "/api/slack/scopes",
-            ("POST", "/api/slack/refresh") => "/api/slack/refresh",
-            ("GET", "/api/spectrum") => "/api/spectrum",
-            ("GET", "/api/state") => "/api/state",
-            ("GET", "/api/steam") => "/api/steam",
-            ("GET", "/api/steam/avatar") => "/api/steam/avatar",
-            ("GET", "/api/steam/cover") => "/api/steam/cover",
-            ("GET", "/api/steam/games") => "/api/steam/games",
-            ("POST", "/api/steam/launch") => "/api/steam/launch",
-            ("GET", "/api/steam/library") => "/api/steam/library",
-            ("GET", "/api/stocks") => "/api/stocks",
-            ("GET", "/api/stocks/minutes") => "/api/stocks/minutes",
-            ("GET" | "POST", "/api/trackpad") => "/api/trackpad",
-            ("GET", "/api/trello") => "/api/trello",
-            ("POST", "/api/trello/open") => "/api/trello/open",
-            ("GET", "/api/update") => "/api/update",
-            ("POST", "/api/update/apply") => "/api/update/apply",
-            ("GET", "/api/update/changelog") => "/api/update/changelog",
-            ("POST", "/api/update/check") => "/api/update/check",
-            ("POST", "/api/volume") => "/api/volume",
-            ("GET", "/api/wake/macs") => "/api/wake/macs",
-            ("GET", "/api/wallpaper") => "/api/wallpaper",
-            ("GET", "/api/websites") => "/api/websites",
-            ("POST", "/api/websites/test") => "/api/websites/test",
-            ("GET", "/api/work") => "/api/work",
-            ("GET", "/api/work/conversation") => "/api/work/conversation",
-            ("GET" | "DELETE", "/api/workbuddy/always") => "/api/workbuddy/always",
-            ("GET" | "POST" | "DELETE", "/api/workbuddy/hook") => "/api/workbuddy/hook",
-            ("POST", "/api/bridge/clipboard") => "/api/bridge/clipboard",
-            ("POST", "/api/bridge/notification") => "/api/bridge/notification",
-            ("POST", "/api/bridge/notification/test") => "/api/bridge/notification/test",
+            ("POST", "/api/hooks/cursor/permission") => "POST /api/hooks/cursor/permission",
+            ("POST", "/api/hooks/pi/permission") => "POST /api/hooks/pi/permission",
+            ("POST", "/api/hooks/workbuddy/elicitation") => "POST /api/hooks/workbuddy/elicitation",
+            ("POST", "/api/hooks/workbuddy/permission") => "POST /api/hooks/workbuddy/permission",
+            ("POST", "/api/immich/albums") => "POST /api/immich/albums",
+            ("GET", "/api/info") => "GET /api/info",
+            ("GET", "/api/jellyfin") => "GET /api/jellyfin",
+            ("GET", "/api/jellyfin/poster") => "GET /api/jellyfin/poster",
+            ("POST", "/api/jellyfin/test") => "POST /api/jellyfin/test",
+            ("GET", "/api/klipper") => "GET /api/klipper",
+            ("POST", "/api/klipper/test") => "POST /api/klipper/test",
+            ("GET", "/api/lan") => "GET /api/lan",
+            ("GET", "/api/latency") => "GET /api/latency",
+            ("GET", "/api/llamaswap") => "GET /api/llamaswap",
+            ("GET", "/api/lyrics") => "GET /api/lyrics",
+            ("GET", "/api/mail") => "GET /api/mail",
+            ("POST", "/api/mail/test") => "POST /api/mail/test",
+            ("GET", "/api/media") => "GET /api/media",
+            ("POST", "/api/media/select") => "POST /api/media/select",
+            ("POST", "/api/media/volume") => "POST /api/media/volume",
+            ("GET", "/api/mqtt/status") => "GET /api/mqtt/status",
+            ("POST", "/api/mqtt/test") => "POST /api/mqtt/test",
+            ("GET", "/api/network/adapters") => "GET /api/network/adapters",
+            ("POST", "/api/notify") => "POST /api/notify",
+            ("GET", "/api/obs") => "GET /api/obs",
+            ("POST", "/api/obs-test") => "POST /api/obs-test",
+            ("GET", "/api/octoprint") => "GET /api/octoprint",
+            ("POST", "/api/octoprint/test") => "POST /api/octoprint/test",
+            ("GET", "/api/pair") => "GET /api/pair",
+            ("POST", "/api/pair/start") => "POST /api/pair/start",
+            ("POST", "/api/pair/cancel") => "POST /api/pair/cancel",
+            ("GET", "/api/pair/status") => "GET /api/pair/status",
+            ("POST", "/api/pair/claim") => "POST /api/pair/claim",
+            ("GET", "/api/pet/hook") => "GET /api/pet/hook",
+            ("POST", "/api/pet/hook") => "POST /api/pet/hook",
+            ("DELETE", "/api/pet/hook") => "DELETE /api/pet/hook",
+            ("GET", "/api/pets") => "GET /api/pets",
+            ("GET", "/api/phone-mic") => "GET /api/phone-mic",
+            ("POST", "/api/phone-mic/mute") => "POST /api/phone-mic/mute",
+            ("POST", "/api/phone-mic/setup") => "POST /api/phone-mic/setup",
+            ("POST", "/api/phone/battery") => "POST /api/phone/battery",
+            ("POST", "/api/phone/install") => "POST /api/phone/install",
+            ("POST", "/api/phone/open") => "POST /api/phone/open",
+            ("GET", "/api/phones") => "GET /api/phones",
+            ("GET", "/api/photos") => "GET /api/photos",
+            ("GET", "/api/pi/hook") => "GET /api/pi/hook",
+            ("POST", "/api/pi/hook") => "POST /api/pi/hook",
+            ("DELETE", "/api/pi/hook") => "DELETE /api/pi/hook",
+            ("GET", "/api/procs") => "GET /api/procs",
+            ("GET", "/api/procs/icon") => "GET /api/procs/icon",
+            ("GET", "/api/procs/detail") => "GET /api/procs/detail",
+            ("POST", "/api/procs/kill") => "POST /api/procs/kill",
+            ("GET", "/api/proxy") => "GET /api/proxy",
+            ("GET", "/api/push") => "GET /api/push",
+            ("DELETE", "/api/push") => "DELETE /api/push",
+            ("GET", "/api/quotas") => "GET /api/quotas",
+            ("POST", "/api/refresh") => "POST /api/refresh",
+            ("POST", "/api/restart") => "POST /api/restart",
+            ("POST", "/api/rules/pause") => "POST /api/rules/pause",
+            ("POST", "/api/rules/test") => "POST /api/rules/test",
+            ("GET", "/api/settings") => "GET /api/settings",
+            ("PUT", "/api/settings") => "PUT /api/settings",
+            ("GET", "/api/settings/font") => "GET /api/settings/font",
+            ("POST", "/api/settings/font") => "POST /api/settings/font",
+            ("DELETE", "/api/settings/font") => "DELETE /api/settings/font",
+            ("POST", "/api/settings/shortcut-icon") => "POST /api/settings/shortcut-icon",
+            ("DELETE", "/api/settings/shortcut-icon") => "DELETE /api/settings/shortcut-icon",
+            ("POST", "/api/settings/sound") => "POST /api/settings/sound",
+            ("DELETE", "/api/settings/sound") => "DELETE /api/settings/sound",
+            ("POST", "/api/settings/wallpaper") => "POST /api/settings/wallpaper",
+            ("DELETE", "/api/settings/wallpaper") => "DELETE /api/settings/wallpaper",
+            ("GET", "/api/shortcuts/icon") => "GET /api/shortcuts/icon",
+            ("POST", "/api/shortcuts/test") => "POST /api/shortcuts/test",
+            ("GET", "/api/slack") => "GET /api/slack",
+            ("GET", "/api/slack/scopes") => "GET /api/slack/scopes",
+            ("POST", "/api/slack/refresh") => "POST /api/slack/refresh",
+            ("GET", "/api/spectrum") => "GET /api/spectrum",
+            ("GET", "/api/state") => "GET /api/state",
+            ("GET", "/api/steam") => "GET /api/steam",
+            ("GET", "/api/steam/avatar") => "GET /api/steam/avatar",
+            ("GET", "/api/steam/cover") => "GET /api/steam/cover",
+            ("GET", "/api/steam/games") => "GET /api/steam/games",
+            ("POST", "/api/steam/launch") => "POST /api/steam/launch",
+            ("GET", "/api/steam/library") => "GET /api/steam/library",
+            ("GET", "/api/stocks") => "GET /api/stocks",
+            ("GET", "/api/stocks/minutes") => "GET /api/stocks/minutes",
+            ("GET", "/api/trackpad") => "GET /api/trackpad",
+            ("POST", "/api/trackpad") => "POST /api/trackpad",
+            ("GET", "/api/trello") => "GET /api/trello",
+            ("POST", "/api/trello/open") => "POST /api/trello/open",
+            ("GET", "/api/update") => "GET /api/update",
+            ("POST", "/api/update/apply") => "POST /api/update/apply",
+            ("GET", "/api/update/changelog") => "GET /api/update/changelog",
+            ("POST", "/api/update/check") => "POST /api/update/check",
+            ("POST", "/api/volume") => "POST /api/volume",
+            ("GET", "/api/wake/macs") => "GET /api/wake/macs",
+            ("GET", "/api/wallpaper") => "GET /api/wallpaper",
+            ("GET", "/api/websites") => "GET /api/websites",
+            ("POST", "/api/websites/test") => "POST /api/websites/test",
+            ("GET", "/api/work") => "GET /api/work",
+            ("GET", "/api/work/conversation") => "GET /api/work/conversation",
+            ("GET", "/api/workbuddy/always") => "GET /api/workbuddy/always",
+            ("DELETE", "/api/workbuddy/always") => "DELETE /api/workbuddy/always",
+            ("GET", "/api/workbuddy/hook") => "GET /api/workbuddy/hook",
+            ("POST", "/api/workbuddy/hook") => "POST /api/workbuddy/hook",
+            ("DELETE", "/api/workbuddy/hook") => "DELETE /api/workbuddy/hook",
+            ("POST", "/api/bridge/clipboard") => "POST /api/bridge/clipboard",
+            ("POST", "/api/bridge/notification") => "POST /api/bridge/notification",
+            ("POST", "/api/bridge/notification/test") => "POST /api/bridge/notification/test",
             ("POST", p)
                 if p.starts_with("/api/controls/obs/")
                     && !p["/api/controls/obs/".len()..].contains('/') =>
             {
-                "/api/controls/obs/{action}"
+                "POST /api/controls/obs/{action}"
             }
             ("POST", p)
                 if p.starts_with("/api/controls/command/")
                     && !p["/api/controls/command/".len()..].contains('/') =>
             {
-                "/api/controls/command/{kind}"
+                "POST /api/controls/command/{kind}"
             }
             ("GET", p)
                 if p.starts_with("/api/controls/task-output/")
                     && !p["/api/controls/task-output/".len()..].contains('/') =>
             {
-                "/api/controls/task-output/{id}"
+                "GET /api/controls/task-output/{id}"
             }
             ("POST", p)
                 if p.starts_with("/api/controls/spotify/action/")
                     && !p["/api/controls/spotify/action/".len()..].contains('/') =>
             {
-                "/api/controls/spotify/action/{action}"
+                "POST /api/controls/spotify/action/{action}"
             }
             ("POST", p)
                 if p.starts_with("/api/controls/plex/action/")
                     && !p["/api/controls/plex/action/".len()..].contains('/') =>
             {
-                "/api/controls/plex/action/{action}"
+                "POST /api/controls/plex/action/{action}"
             }
             ("POST", p)
                 if p.starts_with("/api/console/")
                     && p["/api/console/".len()..].matches('/').count() == 1 =>
             {
-                "/api/console/{profile}/{slot}"
+                "POST /api/console/{profile}/{slot}"
             }
             ("POST", p)
                 if p.starts_with("/api/obs/") && !p["/api/obs/".len()..].contains('/') =>
             {
-                "/api/obs/{action}"
+                "POST /api/obs/{action}"
             }
             ("POST", p)
                 if p.starts_with("/api/discord/share/")
                     && !p["/api/discord/share/".len()..].contains('/') =>
             {
-                "/api/discord/share/{action}"
+                "POST /api/discord/share/{action}"
             }
             ("POST", p)
                 if p.starts_with("/api/discord/")
                     && !p["/api/discord/".len()..].contains('/') =>
             {
-                "/api/discord/{action}"
+                "POST /api/discord/{action}"
             }
             ("POST", p)
                 if p.starts_with("/api/ha/toggle/")
                     && !p["/api/ha/toggle/".len()..].contains('/') =>
             {
-                "/api/ha/toggle/{id}"
+                "POST /api/ha/toggle/{id}"
             }
             ("POST", p)
                 if p.starts_with("/api/mqtt/action/")
                     && !p["/api/mqtt/action/".len()..].contains('/') =>
             {
-                "/api/mqtt/action/{id}"
+                "POST /api/mqtt/action/{id}"
             }
             ("POST", p)
                 if p.starts_with("/api/docker/")
                     && p["/api/docker/".len()..].matches('/').count() == 1 =>
             {
-                "/api/docker/{id}/{action}"
+                "POST /api/docker/{id}/{action}"
             }
             ("POST", p)
                 if p.starts_with("/api/media/") && !p["/api/media/".len()..].contains('/') =>
             {
-                "/api/media/{action}"
+                "POST /api/media/{action}"
             }
             ("POST", p) if p.starts_with("/api/run/") && !p["/api/run/".len()..].contains('/') => {
-                "/api/run/{id}"
+                "POST /api/run/{id}"
             }
             ("POST", p) if p.starts_with("/api/goto/") && !p["/api/goto/".len()..].contains('/') => {
-                "/api/goto/{page}"
+                "POST /api/goto/{page}"
             }
-            ("GET" | "POST" | "PUT" | "DELETE", p)
+            ("GET", p) if p.starts_with("/api/push/") && !p["/api/push/".len()..].contains('/') => {
+                "GET /api/push/{key}"
+            }
+            ("POST", p)
                 if p.starts_with("/api/push/") && !p["/api/push/".len()..].contains('/') =>
             {
-                "/api/push/{key}"
+                "POST /api/push/{key}"
+            }
+            ("PUT", p) if p.starts_with("/api/push/") && !p["/api/push/".len()..].contains('/') => {
+                "PUT /api/push/{key}"
+            }
+            ("DELETE", p)
+                if p.starts_with("/api/push/") && !p["/api/push/".len()..].contains('/') =>
+            {
+                "DELETE /api/push/{key}"
             }
             ("POST", p)
                 if p.starts_with("/api/approvals/")
                     && !p["/api/approvals/".len()..].contains('/') =>
             {
-                "/api/approvals/{id}"
+                "POST /api/approvals/{id}"
             }
-            ("GET", p) if p.starts_with("/api/sound/") && !p["/api/sound/".len()..].contains('/') => {
-                "/api/sound/{kind}"
+            ("GET", p)
+                if p.starts_with("/api/sound/") && !p["/api/sound/".len()..].contains('/') =>
+            {
+                "GET /api/sound/{kind}"
             }
             ("GET", p) if p.starts_with("/api/photos/") => {
                 let rest = &p["/api/photos/".len()..];
                 if !rest.contains('/') {
-                    "/api/photos/{id}"
-                } else if rest.ends_with("/name") && !rest[..rest.len() - "/name".len()].contains('/') {
-                    "/api/photos/{id}/name"
+                    "GET /api/photos/{id}"
+                } else if rest.ends_with("/name")
+                    && !rest[..rest.len() - "/name".len()].contains('/')
+                {
+                    "GET /api/photos/{id}/name"
                 } else {
                     return None;
                 }
@@ -544,7 +599,7 @@ pub mod port {
                 if p.starts_with("/api/widget/")
                     && p["/api/widget/".len()..].matches('/').count() == 1 =>
             {
-                "/api/widget/{page}/{widget}"
+                "GET /api/widget/{page}/{widget}"
             }
             ("POST", p)
                 if p.strip_prefix("/api/widget/")
@@ -554,7 +609,7 @@ pub mod port {
                         matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty())
                     }) =>
             {
-                "/api/widget/{pageId}/{widgetId}/note"
+                "POST /api/widget/{pageId}/{widgetId}/note"
             }
             ("POST", p)
                 if p.strip_prefix("/api/widget/")
@@ -564,7 +619,7 @@ pub mod port {
                         matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty())
                     }) =>
             {
-                "/api/widget/{pageId}/{widgetId}/checklist"
+                "POST /api/widget/{pageId}/{widgetId}/checklist"
             }
             ("POST", p)
                 if p.strip_prefix("/api/widget/")
@@ -574,19 +629,27 @@ pub mod port {
                         matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty())
                     }) =>
             {
-                "/api/widget/{pageId}/{widgetId}/discord-favorite"
+                "POST /api/widget/{pageId}/{widgetId}/discord-favorite"
             }
-            ("GET" | "DELETE", p)
+            ("GET", p)
                 if p.strip_prefix("/api/hooks/copilot/permission/")
                     .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
             {
-                "/api/hooks/copilot/permission/{id}"
+                "GET /api/hooks/copilot/permission/{id}"
+            }
+            ("DELETE", p)
+                if p.strip_prefix("/api/hooks/copilot/permission/")
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+            {
+                "DELETE /api/hooks/copilot/permission/{id}"
             }
             ("GET", p) if p.starts_with("/api/pets/") => {
                 let rest = &p["/api/pets/".len()..];
                 match rest.matches('/').count() {
-                    0 if !rest.is_empty() => "/api/pets/{name}",
-                    1 if !rest.starts_with('/') && !rest.ends_with('/') => "/api/pets/{name}/{file}",
+                    0 if !rest.is_empty() => "GET /api/pets/{name}",
+                    1 if !rest.starts_with('/') && !rest.ends_with('/') => {
+                        "GET /api/pets/{name}/{file}"
+                    }
                     _ => return None,
                 }
             }
@@ -594,25 +657,25 @@ pub mod port {
                 if p.strip_prefix("/api/clipboard/")
                     .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) =>
             {
-                "/api/clipboard/{id:int}"
+                "POST /api/clipboard/{id:int}"
             }
             ("POST", p)
                 if p.strip_prefix("/api/phones/")
                     .and_then(|r| r.strip_suffix("/disconnect"))
                     .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
             {
-                "/api/phones/{id}/disconnect"
+                "POST /api/phones/{id}/disconnect"
             }
             ("POST", p)
                 if p.strip_prefix("/api/phones/")
                     .and_then(|r| r.strip_suffix("/allow"))
                     .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
             {
-                "/api/phones/{id}/allow"
+                "POST /api/phones/{id}/allow"
             }
             _ => return None,
         };
-        Some(format!("{m} {pattern}"))
+        Some(route)
     }
 }
 
@@ -747,64 +810,61 @@ mod tests {
 
     #[test]
     fn batch_3d_canonical_routes() {
+        assert_eq!(canonical_api_route("GET", "/api/obs"), Some("GET /api/obs"));
         assert_eq!(
-            canonical_api_route("GET", "/api/obs").as_deref(),
-            Some("GET /api/obs")
-        );
-        assert_eq!(
-            canonical_api_route("POST", "/api/obs/record").as_deref(),
+            canonical_api_route("POST", "/api/obs/record"),
             Some("POST /api/obs/{action}")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/obs-test").as_deref(),
+            canonical_api_route("POST", "/api/obs-test"),
             Some("POST /api/obs-test")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/controls/obs").as_deref(),
+            canonical_api_route("GET", "/api/controls/obs"),
             Some("GET /api/controls/obs")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/controls/obs/volume").as_deref(),
+            canonical_api_route("POST", "/api/controls/obs/volume"),
             Some("POST /api/controls/obs/{action}")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/jellyfin").as_deref(),
+            canonical_api_route("GET", "/api/jellyfin"),
             Some("GET /api/jellyfin")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/jellyfin/poster").as_deref(),
+            canonical_api_route("GET", "/api/jellyfin/poster"),
             Some("GET /api/jellyfin/poster")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/jellyfin/test").as_deref(),
+            canonical_api_route("POST", "/api/jellyfin/test"),
             Some("POST /api/jellyfin/test")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/steam/library").as_deref(),
+            canonical_api_route("GET", "/api/steam/library"),
             Some("GET /api/steam/library")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/steam/launch").as_deref(),
+            canonical_api_route("POST", "/api/steam/launch"),
             Some("POST /api/steam/launch")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/discord/sound").as_deref(),
+            canonical_api_route("POST", "/api/discord/sound"),
             Some("POST /api/discord/sound")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/discord/watch").as_deref(),
+            canonical_api_route("POST", "/api/discord/watch"),
             Some("POST /api/discord/watch")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/discord/mute").as_deref(),
+            canonical_api_route("POST", "/api/discord/mute"),
             Some("POST /api/discord/{action}")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/discord/share/stop").as_deref(),
+            canonical_api_route("POST", "/api/discord/share/stop"),
             Some("POST /api/discord/share/{action}")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/widget/p1/w1/discord-favorite").as_deref(),
+            canonical_api_route("POST", "/api/widget/p1/w1/discord-favorite"),
             Some("POST /api/widget/{pageId}/{widgetId}/discord-favorite")
         );
     }
@@ -812,107 +872,107 @@ mod tests {
     #[test]
     fn batch_3e_canonical_routes() {
         assert_eq!(
-            canonical_api_route("GET", "/api/klipper").as_deref(),
+            canonical_api_route("GET", "/api/klipper"),
             Some("GET /api/klipper")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/klipper/test").as_deref(),
+            canonical_api_route("POST", "/api/klipper/test"),
             Some("POST /api/klipper/test")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/bambu").as_deref(),
+            canonical_api_route("GET", "/api/bambu"),
             Some("GET /api/bambu")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/bambu/camera").as_deref(),
+            canonical_api_route("GET", "/api/bambu/camera"),
             Some("GET /api/bambu/camera")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/bambu/test").as_deref(),
+            canonical_api_route("POST", "/api/bambu/test"),
             Some("POST /api/bambu/test")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/octoprint").as_deref(),
+            canonical_api_route("GET", "/api/octoprint"),
             Some("GET /api/octoprint")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/octoprint/test").as_deref(),
+            canonical_api_route("POST", "/api/octoprint/test"),
             Some("POST /api/octoprint/test")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/controls/state").as_deref(),
+            canonical_api_route("GET", "/api/controls/state"),
             Some("GET /api/controls/state")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/controls/levels").as_deref(),
+            canonical_api_route("GET", "/api/controls/levels"),
             Some("GET /api/controls/levels")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/controls/listen").as_deref(),
+            canonical_api_route("GET", "/api/controls/listen"),
             Some("GET /api/controls/listen")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/controls/command/radio").as_deref(),
+            canonical_api_route("POST", "/api/controls/command/radio"),
             Some("POST /api/controls/command/{kind}")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/controls/task-output/t1").as_deref(),
+            canonical_api_route("GET", "/api/controls/task-output/t1"),
             Some("GET /api/controls/task-output/{id}")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/controls/spotify/action/play").as_deref(),
+            canonical_api_route("POST", "/api/controls/spotify/action/play"),
             Some("POST /api/controls/spotify/action/{action}")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/controls/spotify/callback").as_deref(),
+            canonical_api_route("GET", "/api/controls/spotify/callback"),
             Some("GET /api/controls/spotify/callback")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/controls/plex/action/playlist").as_deref(),
+            canonical_api_route("POST", "/api/controls/plex/action/playlist"),
             Some("POST /api/controls/plex/action/{action}")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/console").as_deref(),
+            canonical_api_route("GET", "/api/console"),
             Some("GET /api/console")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/console/ps/k0").as_deref(),
+            canonical_api_route("POST", "/api/console/ps/k0"),
             Some("POST /api/console/{profile}/{slot}")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/camera").as_deref(),
+            canonical_api_route("GET", "/api/camera"),
             Some("GET /api/camera")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/camera/tab").as_deref(),
+            canonical_api_route("POST", "/api/camera/tab"),
             Some("POST /api/camera/tab")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/camera/tabs").as_deref(),
+            canonical_api_route("GET", "/api/camera/tabs"),
             Some("GET /api/camera/tabs")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/dictate").as_deref(),
+            canonical_api_route("POST", "/api/dictate"),
             Some("POST /api/dictate")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/update/check").as_deref(),
+            canonical_api_route("POST", "/api/update/check"),
             Some("POST /api/update/check")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/update/changelog").as_deref(),
+            canonical_api_route("GET", "/api/update/changelog"),
             Some("GET /api/update/changelog")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/update/apply").as_deref(),
+            canonical_api_route("POST", "/api/update/apply"),
             Some("POST /api/update/apply")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/phone/install").as_deref(),
+            canonical_api_route("POST", "/api/phone/install"),
             Some("POST /api/phone/install")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/app/apk").as_deref(),
+            canonical_api_route("GET", "/api/app/apk"),
             Some("GET /api/app/apk")
         );
     }
@@ -920,102 +980,102 @@ mod tests {
     #[test]
     fn edge_routes_canonical_patterns() {
         assert_eq!(
-            canonical_api_route("POST", "/api/hooks/claude/stop").as_deref(),
+            canonical_api_route("POST", "/api/hooks/claude/stop"),
             Some("POST /api/hooks/claude/stop")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/hooks/claude/activity").as_deref(),
+            canonical_api_route("POST", "/api/hooks/claude/activity"),
             Some("POST /api/hooks/claude/activity")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/hooks/workbuddy/elicitation").as_deref(),
+            canonical_api_route("POST", "/api/hooks/workbuddy/elicitation"),
             Some("POST /api/hooks/workbuddy/elicitation")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/hooks/copilot/permission").as_deref(),
+            canonical_api_route("POST", "/api/hooks/copilot/permission"),
             Some("POST /api/hooks/copilot/permission")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/hooks/copilot/permission/history").as_deref(),
+            canonical_api_route("GET", "/api/hooks/copilot/permission/history"),
             Some("GET /api/hooks/copilot/permission/history")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/hooks/copilot/permission/abc-123").as_deref(),
+            canonical_api_route("GET", "/api/hooks/copilot/permission/abc-123"),
             Some("GET /api/hooks/copilot/permission/{id}")
         );
         assert_eq!(
-            canonical_api_route("DELETE", "/api/hooks/copilot/permission/abc-123").as_deref(),
+            canonical_api_route("DELETE", "/api/hooks/copilot/permission/abc-123"),
             Some("DELETE /api/hooks/copilot/permission/{id}")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/pet/hook").as_deref(),
+            canonical_api_route("GET", "/api/pet/hook"),
             Some("GET /api/pet/hook")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/pet/hook").as_deref(),
+            canonical_api_route("POST", "/api/pet/hook"),
             Some("POST /api/pet/hook")
         );
         assert_eq!(
-            canonical_api_route("DELETE", "/api/pet/hook").as_deref(),
+            canonical_api_route("DELETE", "/api/pet/hook"),
             Some("DELETE /api/pet/hook")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/pets").as_deref(),
+            canonical_api_route("GET", "/api/pets"),
             Some("GET /api/pets")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/pets/cat").as_deref(),
+            canonical_api_route("GET", "/api/pets/cat"),
             Some("GET /api/pets/{name}")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/pets/cat/idle_0.png").as_deref(),
+            canonical_api_route("GET", "/api/pets/cat/idle_0.png"),
             Some("GET /api/pets/{name}/{file}")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/adb/wifi/pair").as_deref(),
+            canonical_api_route("POST", "/api/adb/wifi/pair"),
             Some("POST /api/adb/wifi/pair")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/adb/wifi/connect").as_deref(),
+            canonical_api_route("POST", "/api/adb/wifi/connect"),
             Some("POST /api/adb/wifi/connect")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/adb/wifi/phone").as_deref(),
+            canonical_api_route("POST", "/api/adb/wifi/phone"),
             Some("POST /api/adb/wifi/phone")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/adb/wifi/forget").as_deref(),
+            canonical_api_route("POST", "/api/adb/wifi/forget"),
             Some("POST /api/adb/wifi/forget")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/adb/wifi/disconnect").as_deref(),
+            canonical_api_route("POST", "/api/adb/wifi/disconnect"),
             Some("POST /api/adb/wifi/disconnect")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/phone/open").as_deref(),
+            canonical_api_route("POST", "/api/phone/open"),
             Some("POST /api/phone/open")
         );
         assert_eq!(
-            canonical_api_route("GET", "/api/phone-mic").as_deref(),
+            canonical_api_route("GET", "/api/phone-mic"),
             Some("GET /api/phone-mic")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/phone-mic/mute").as_deref(),
+            canonical_api_route("POST", "/api/phone-mic/mute"),
             Some("POST /api/phone-mic/mute")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/phone-mic/setup").as_deref(),
+            canonical_api_route("POST", "/api/phone-mic/setup"),
             Some("POST /api/phone-mic/setup")
         );
         // Regression: malformed / short paths must NEVER panic and must return None
         assert_eq!(canonical_api_route("POST", "/api/phones/disconnect"), None);
         assert_eq!(canonical_api_route("POST", "/api/phones/allow"), None);
         assert_eq!(
-            canonical_api_route("POST", "/api/phones/p1/disconnect").as_deref(),
+            canonical_api_route("POST", "/api/phones/p1/disconnect"),
             Some("POST /api/phones/{id}/disconnect")
         );
         assert_eq!(
-            canonical_api_route("POST", "/api/phones/p1/allow").as_deref(),
+            canonical_api_route("POST", "/api/phones/p1/allow"),
             Some("POST /api/phones/{id}/allow")
         );
         assert_eq!(canonical_api_route("GET", "/api/settings/wallpaper"), None);
@@ -1023,8 +1083,41 @@ mod tests {
         assert_eq!(canonical_api_route("POST", "/api/widget/a/b/c/note"), None);
         assert_eq!(canonical_api_route("POST", "/api/clipboard/abc"), None);
         assert_eq!(
-            canonical_api_route("POST", "/api/clipboard/42").as_deref(),
+            canonical_api_route("POST", "/api/clipboard/42"),
             Some("POST /api/clipboard/{id:int}")
         );
+    }
+
+    #[test]
+    fn canonical_api_route_handles_mixed_case_methods_and_multi_method_routes() {
+        assert_eq!(
+            canonical_api_route("get", "/api/state"),
+            Some("GET /api/state")
+        );
+        assert_eq!(
+            canonical_api_route("Put", "/api/settings"),
+            Some("PUT /api/settings")
+        );
+        assert_eq!(
+            canonical_api_route("get", "/api/push/alert"),
+            Some("GET /api/push/{key}")
+        );
+        assert_eq!(
+            canonical_api_route("post", "/api/push/alert"),
+            Some("POST /api/push/{key}")
+        );
+        assert_eq!(
+            canonical_api_route("put", "/api/push/alert"),
+            Some("PUT /api/push/{key}")
+        );
+        assert_eq!(
+            canonical_api_route("delete", "/api/push/alert"),
+            Some("DELETE /api/push/{key}")
+        );
+        assert_eq!(
+            canonical_api_route("delete", "/api/hooks/copilot/permission/req-9"),
+            Some("DELETE /api/hooks/copilot/permission/{id}")
+        );
+        assert_eq!(canonical_api_route("PATCH", "/api/settings"), None);
     }
 }

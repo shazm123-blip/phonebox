@@ -107,6 +107,8 @@ fn scan_bundles(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+const MAX_CACHED_APP_ICONS: usize = 128;
+
 struct CatalogCache {
     apps: Vec<AppEntry>,
     by_id: HashMap<String, AppEntry>,
@@ -147,7 +149,7 @@ impl AppCatalog {
     }
 
     pub fn open_allowed(&self) -> bool {
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
         live.get("pages")
             .and_then(Value::as_array)
             .map(|pages| {
@@ -193,30 +195,31 @@ impl AppCatalog {
         list
     }
 
-    pub fn list(&self) -> Vec<AppEntry> {
+    fn ensure_scanned(&self) {
         let needs_scan = {
             let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            match g.scanned_at {
-                None => true,
-                Some(t) => t.elapsed() > RESCAN_INTERVAL,
-            }
+            g.scanned_at.is_none_or(|t| t.elapsed() > RESCAN_INTERVAL)
         };
         if needs_scan {
-            self.rescan()
-        } else {
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .apps
-                .clone()
+            let _ = self.rescan();
         }
+    }
+
+    pub fn list(&self) -> Vec<AppEntry> {
+        {
+            let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if g.scanned_at.is_some_and(|t| t.elapsed() <= RESCAN_INTERVAL) {
+                return g.apps.clone();
+            }
+        }
+        self.rescan()
     }
 
     pub fn find(&self, id: &str) -> Option<AppEntry> {
         if id.is_empty() {
             return None;
         }
-        let _ = self.list();
+        self.ensure_scanned();
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -272,7 +275,15 @@ impl AppCatalog {
             if let Some(ref bytes) = generated
                 && fs::create_dir_all(&cache_dir).is_ok()
             {
-                let tmp = cache_dir.join(format!("{id}.tmp.png"));
+                let mut nonce = 0u64;
+                // SAFETY: `arc4random_buf` fills an owned stack `u64` on macOS.
+                unsafe {
+                    libc::arc4random_buf(
+                        (&mut nonce as *mut u64).cast(),
+                        std::mem::size_of::<u64>(),
+                    );
+                }
+                let tmp = cache_dir.join(format!("{id}.{nonce:016x}.tmp.png"));
                 if fs::write(&tmp, bytes).is_ok() {
                     let _ = fs::rename(&tmp, &cached_file);
                 }
@@ -280,6 +291,16 @@ impl AppCatalog {
             generated
         };
         let mut g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if g.icons.len() >= MAX_CACHED_APP_ICONS
+            && !g.icons.contains_key(id)
+            && let Some(oldest) = g
+                .icons
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            g.icons.remove(&oldest);
+        }
         g.icons
             .insert(id.to_string(), (png.clone(), Instant::now()));
         png

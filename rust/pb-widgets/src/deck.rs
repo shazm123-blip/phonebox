@@ -274,9 +274,11 @@ fn send_osc_udp(endpoint: &str, address: &str, value: f32) -> Result<(), String>
 // Radio Logos (SSRF-safe cache + Monogram SVG fallback)
 // ---------------------------------------------------------------------------
 
+const RADIO_LOGO_MEM_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct RadioLogoBytes {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub content_type: &'static str,
     pub is_fallback: bool,
 }
@@ -340,7 +342,7 @@ fn monogram_svg(label: &str) -> RadioLogoBytes {
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="20" fill="hsl({hue},45%,28%)"/><text x="48" y="60" text-anchor="middle" font-family="-apple-system,system-ui,sans-serif" font-size="38" font-weight="700" fill="#ffffff">{text}</text></svg>"##
     );
     RadioLogoBytes {
-        data: svg.into_bytes(),
+        data: Arc::from(svg.into_bytes()),
         content_type: "image/svg+xml",
         is_fallback: true,
     }
@@ -382,7 +384,7 @@ fn fetch_public_image_sync(raw_url: &str, timeout: Duration) -> Option<RadioLogo
         }
         let mime = sniff_raster_mime(&resp.body)?;
         return Some(RadioLogoBytes {
-            data: resp.body,
+            data: Arc::from(resp.body),
             content_type: mime,
             is_fallback: false,
         });
@@ -449,6 +451,7 @@ struct DeckRuntime {
     power_nonces: HashMap<String, (String, i64)>, // nonce -> (action, created_ms)
     tasks: HashMap<String, TaskState>,
     logo_mem: HashMap<String, (Instant, RadioLogoBytes)>,
+    logo_mem_bytes: usize,
 }
 
 pub struct ControlDeck {
@@ -503,6 +506,7 @@ impl ControlDeck {
                 power_nonces: HashMap::new(),
                 tasks: HashMap::new(),
                 logo_mem: HashMap::new(),
+                logo_mem_bytes: 0,
             })),
             media_focus: AsyncMutex::new(()),
             tick_needed: tokio::sync::Notify::new(),
@@ -1949,7 +1953,7 @@ impl ControlDeck {
             && let Some(mime) = sniff_raster_mime(&bytes)
         {
             let hit = RadioLogoBytes {
-                data: bytes,
+                data: Arc::from(bytes),
                 content_type: mime,
                 is_fallback: false,
             };
@@ -2022,7 +2026,7 @@ impl ControlDeck {
                     let _ = fs::create_dir_all(&self.logos_dir);
                 }
             }
-            let _ = fs::write(&bin_path, &resolved.data);
+            let _ = fs::write(&bin_path, &*resolved.data);
             let _ = fs::write(
                 self.logos_dir.join(format!("{key}.mime")),
                 resolved.content_type.as_bytes(),
@@ -2034,10 +2038,18 @@ impl ControlDeck {
 
     fn put_logo_mem(&self, key: String, item: RadioLogoBytes) {
         let mut g = self.rt.lock().unwrap_or_else(|e| e.into_inner());
-        if g.logo_mem.len() >= RADIO_LOGO_MEM_LIMIT {
+        let existing_len = g.logo_mem.get(&key).map_or(0, |(_, v)| v.data.len());
+        if g.logo_mem.len() >= RADIO_LOGO_MEM_LIMIT
+            || g.logo_mem_bytes.saturating_sub(existing_len) + item.data.len()
+                > RADIO_LOGO_MEM_MAX_BYTES
+        {
             g.logo_mem.clear();
+            g.logo_mem_bytes = 0;
         }
-        g.logo_mem.insert(key, (Instant::now(), item));
+        g.logo_mem_bytes += item.data.len();
+        if let Some((_, old)) = g.logo_mem.insert(key, (Instant::now(), item)) {
+            g.logo_mem_bytes = g.logo_mem_bytes.saturating_sub(old.data.len());
+        }
     }
 
     // --- Radio Directory (`GET /api/controls/radio-directory/*`) ---

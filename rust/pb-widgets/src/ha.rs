@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::{
 };
 use url::Url;
 
-use crate::net::{CurlOptions, FetchError, PHONEBOX_UA, curl_fetch, system_tls_connector};
+use crate::net::{CurlOptions, FetchError, PHONEBOX_UA, curl_fetch, system_tls_connector_async};
 
 const REST_TIMEOUT: Duration = Duration::from_secs(10);
 const VOICE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -768,7 +768,23 @@ impl HomeAssistant {
         }
 
         let ips = {
+            const MAX_ALT_CACHE: usize = 64;
             let mut g = self.alt_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() >= MAX_ALT_CACHE && !g.contains_key(&key) {
+                g.retain(|_, ent| {
+                    let ttl = if ent.ips.is_empty() {
+                        ALT_TTL_MISS
+                    } else {
+                        ALT_KEEP_FOUND
+                    };
+                    now.saturating_duration_since(ent.at) < ttl
+                });
+                if g.len() >= MAX_ALT_CACHE
+                    && let Some(oldest) = g.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone())
+                {
+                    g.remove(&oldest);
+                }
+            }
             if !found_ips.is_empty() {
                 g.insert(
                     key,
@@ -1038,6 +1054,7 @@ async fn fetch_dashboards_ws(
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
+    let _ = tcp.set_nodelay(true);
     let mut ws_cfg = WebSocketConfig::default();
     ws_cfg.max_message_size = Some(WS_MAX_BYTES);
     ws_cfg.max_frame_size = Some(WS_MAX_BYTES);
@@ -1045,7 +1062,7 @@ async fn fetch_dashboards_ws(
     let req = ws_url.into_client_request().map_err(|e| e.to_string())?;
 
     if is_tls {
-        let connector = system_tls_connector()?;
+        let connector = system_tls_connector_async().await?;
         let sni = rustls::pki_types::ServerName::try_from(host).map_err(|e| e.to_string())?;
         let tls = connector
             .connect(sni, tcp)

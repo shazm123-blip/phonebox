@@ -9,19 +9,13 @@
 //!    early auth-prompt termination and 30-minute failure backoff.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme,
-    StreamOwned,
-};
 use serde_json::{Map, Value};
 
 use crate::quotas::{QuotaLimit, QuotaProvider};
@@ -695,58 +689,6 @@ where
 
 // ------------------------------------------------------------------ Loopback HTTP/HTTPS RPC
 
-#[derive(Debug)]
-struct LoopbackSelfSignedVerifier;
-
-impl ServerCertVerifier for LoopbackSelfSignedVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        let allowed = match server_name {
-            ServerName::IpAddress(ip) => IpAddr::from(*ip).is_loopback(),
-            ServerName::DnsName(dns) => dns.as_ref().eq_ignore_ascii_case("localhost"),
-            _ => false,
-        };
-        if allowed {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(TlsError::General(
-                "refusing self-signed certificate for non-loopback host".to_string(),
-            ))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    #[allow(deprecated)]
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 fn is_loopback_host(host: &str) -> Option<IpAddr> {
     let bare = host.trim_matches(|c| c == '[' || c == ']');
     if bare.eq_ignore_ascii_case("localhost") {
@@ -758,121 +700,38 @@ fn is_loopback_host(host: &str) -> Option<IpAddr> {
 
 fn post_loopback_rpc(ep: &AntigravityEndpoint, method: &str, timeout: Duration) -> Option<Value> {
     let ip = is_loopback_host(&ep.host)?;
-    let addr = SocketAddr::new(ip, ep.port);
-    let stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
-    let req = format!(
-        "POST /exa.language_server_pb.LanguageServerService/{method} HTTP/1.1\r\n\
-         Host: {}:{}\r\n\
-         X-Codeium-Csrf-Token: {}\r\n\
-         Connect-Protocol-Version: 1\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: 2\r\n\
-         Connection: close\r\n\r\n{{}}",
-        ep.host, ep.port, ep.csrf_token
-    );
-
-    let raw_resp = match ep.scheme.as_str() {
-        "http" => {
-            let mut s = stream;
-            s.write_all(req.as_bytes()).ok()?;
-            s.flush().ok()?;
-            read_bounded(&mut s, MAX_CLI_STDOUT_BYTES)
-        }
-        "https" => {
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let cfg = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .ok()?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(LoopbackSelfSignedVerifier))
-                .with_no_client_auth();
-            let server_name = ServerName::from(ip);
-            let conn = ClientConnection::new(Arc::new(cfg), server_name).ok()?;
-            let mut tls = StreamOwned::new(conn, stream);
-            tls.write_all(req.as_bytes()).ok()?;
-            tls.flush().ok()?;
-            read_bounded(&mut tls, MAX_CLI_STDOUT_BYTES)
-        }
-        _ => return None,
-    }?;
-
-    parse_http_json_body(&raw_resp)
-}
-
-fn read_bounded<R: Read>(r: &mut R, limit: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match r.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let take = n.min(limit.saturating_sub(out.len()));
-                out.extend_from_slice(&buf[..take]);
-                if out.len() >= limit {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                if out.is_empty() {
-                    return None;
-                }
-                break;
-            }
-        }
-    }
-    Some(out)
-}
-
-fn parse_http_json_body(raw: &[u8]) -> Option<Value> {
-    let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&raw[..header_end]).ok()?;
-    let status_line = head.lines().next()?;
-    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
-    if !(200..300).contains(&status) {
+    if ep.scheme != "http" && ep.scheme != "https" {
         return None;
     }
-    let is_chunked = head.lines().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-    let body = &raw[header_end + 4..];
-    if is_chunked {
-        let decoded = decode_chunked(body)?;
-        serde_json::from_slice::<Value>(&decoded).ok()
-    } else {
-        serde_json::from_slice::<Value>(body).ok()
+    let url = format!(
+        "{}://{}:{}/exa.language_server_pb.LanguageServerService/{method}",
+        ep.scheme, ep.host, ep.port
+    );
+    let headers = [
+        ("X-Codeium-Csrf-Token", ep.csrf_token.as_str()),
+        ("Connect-Protocol-Version", "1"),
+        ("Content-Type", "application/json"),
+    ];
+    let req = crate::http_pool::NativeRequest {
+        method: "POST",
+        url: &url,
+        headers: &headers,
+        body: Some(b"{}"),
+        user_agent: crate::http_client::USER_AGENT,
+        timeout,
+        connect_timeout: timeout,
+        max_body_bytes: MAX_CLI_STDOUT_BYTES,
+        allow_redirects: None,
+        no_proxy: true,
+        resolve_ip: Some((&ep.host, ep.port, ip)),
+        insecure_tls: ep.scheme == "https",
+        allow_body_truncation: false,
+    };
+    let resp = crate::http_pool::native_fetch(&req).ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
     }
-}
-
-fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    while !data.is_empty() {
-        let crlf = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&data[..crlf])
-            .ok()?
-            .split(';')
-            .next()?
-            .trim();
-        let size = usize::from_str_radix(size_str, 16).ok()?;
-        data = &data[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size {
-            return None;
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-    }
-    Some(out)
+    serde_json::from_slice(&resp.body).ok()
 }
 
 pub fn read_antigravity_endpoints(
@@ -1445,6 +1304,7 @@ pub fn parse_antigravity_legacy_limits(root: &Value) -> Vec<QuotaLimit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::net::TcpListener;
 
     #[test]

@@ -36,7 +36,6 @@ const BAMBU_JPEG_PORT: u16 = 6000;
 const BAMBU_RTSPS_PORT: u16 = 322;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const SUPERVISOR_TICK: Duration = Duration::from_secs(2);
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 const STABLE_AFTER: Duration = Duration::from_secs(60);
@@ -58,6 +57,8 @@ const BAMBU_JPEG_REFUSED_MAGIC: u32 = 0x0003_013f;
 pub struct JpegSplitter {
     buf: Vec<u8>,
     max_frame: usize,
+    /// Next byte index to inspect for EOI (`0` means SOI `[0xFF, 0xD8]` has not been located yet).
+    scan_pos: usize,
 }
 
 impl JpegSplitter {
@@ -65,39 +66,49 @@ impl JpegSplitter {
         Self {
             buf: Vec::with_capacity(64 * 1024),
             max_frame,
+            scan_pos: 0,
         }
     }
 
     pub fn push(&mut self, chunk: &[u8], mut on_frame: impl FnMut(Vec<u8>)) {
         if self.buf.len() + chunk.len() > self.max_frame * 2 {
             self.buf.clear();
+            self.scan_pos = 0;
         }
         self.buf.extend_from_slice(chunk);
         loop {
-            let Some(soi) = self.buf.windows(2).position(|w| w == [0xFF, 0xD8]) else {
-                if self.buf.len() > 1 {
-                    let last = *self.buf.last().unwrap();
-                    self.buf.clear();
-                    if last == 0xFF {
-                        self.buf.push(0xFF);
+            if self.scan_pos == 0 {
+                let Some(soi) = self.buf.windows(2).position(|w| w == [0xFF, 0xD8]) else {
+                    if self.buf.len() > 1 {
+                        let last = *self.buf.last().unwrap();
+                        self.buf.clear();
+                        if last == 0xFF {
+                            self.buf.push(0xFF);
+                        }
                     }
+                    break;
+                };
+                if soi > 0 {
+                    self.buf.drain(..soi);
                 }
-                break;
-            };
-            if soi > 0 {
-                self.buf.drain(..soi);
+                if self.buf.len() < 4 {
+                    break;
+                }
+                self.scan_pos = 2;
             }
-            if self.buf.len() < 4 {
-                break;
-            }
-            let Some(rel_eoi) = self.buf[2..].windows(2).position(|w| w == [0xFF, 0xD9]) else {
+            let start = self.scan_pos.max(2).min(self.buf.len());
+            let Some(rel_eoi) = self.buf[start..].windows(2).position(|w| w == [0xFF, 0xD9]) else {
                 if self.buf.len() > self.max_frame {
                     self.buf.clear();
+                    self.scan_pos = 0;
+                } else {
+                    self.scan_pos = self.buf.len().saturating_sub(1).max(2);
                 }
                 break;
             };
-            let end = 2 + rel_eoi + 2;
+            let end = start + rel_eoi + 2;
             let frame: Vec<u8> = self.buf.drain(..end).collect();
+            self.scan_pos = 0;
             if frame.len() <= self.max_frame {
                 on_frame(frame);
             }
@@ -922,6 +933,7 @@ impl BambuMonitor {
                 let tcp = TcpStream::connect(SocketAddr::new(ip, BAMBU_MQTT_PORT))
                     .await
                     .map_err(classify_io_err)?;
+                let _ = tcp.set_nodelay(true);
                 let _tls = connector
                     .connect(server_name_for(&serial), tcp)
                     .await
@@ -974,6 +986,7 @@ impl BambuMonitor {
             let tcp = TcpStream::connect(SocketAddr::new(ip, BAMBU_MQTT_PORT))
                 .await
                 .map_err(classify_io_err)?;
+            let _ = tcp.set_nodelay(true);
             let mut tls = connector
                 .connect(server_name_for(&serial), tcp)
                 .await
@@ -1038,14 +1051,15 @@ impl BambuMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                cfg_wake.mark();
                 me.reconcile(&shutdown);
-                tokio::select! {
-                    _ = tokio::time::sleep(SUPERVISOR_TICK) => {}
-                    _ = shutdown.changed() => { break; }
+                if !cfg_wake.wait(&mut shutdown).await {
+                    break;
                 }
             }
             let mut g = me.links.lock().unwrap_or_else(|e| e.into_inner());
@@ -1211,6 +1225,7 @@ async fn run_bambu_mqtt_session(
         let tcp = TcpStream::connect(SocketAddr::new(ip, BAMBU_MQTT_PORT))
             .await
             .map_err(classify_io_err)?;
+        let _ = tcp.set_nodelay(true);
         connector
             .connect(server_name_for(&printer.serial), tcp)
             .await
@@ -1333,7 +1348,7 @@ async fn run_bambu_mqtt_session(
 // ---------------------------------------------------------------------------
 
 pub enum BambuCameraReply {
-    Jpeg(Vec<u8>),
+    Jpeg(Arc<[u8]>),
     NoContent,
     Error(u16, &'static str),
 }
@@ -1345,7 +1360,7 @@ struct CamFeed {
     generation: u64,
     wanted_until: i64,
     started_at: i64,
-    frame: Option<Vec<u8>>,
+    frame: Option<Arc<[u8]>>,
     frame_at: i64,
     frame_seq: u64,
     got_frame: bool,
@@ -1388,6 +1403,7 @@ pub struct BambuCamera {
     cfg: Arc<ConfigStore>,
     monitor: Arc<BambuMonitor>,
     feeds: Arc<Mutex<HashMap<String, CamFeed>>>,
+    wake: tokio::sync::Notify,
 }
 
 impl BambuCamera {
@@ -1396,6 +1412,7 @@ impl BambuCamera {
             cfg,
             monitor,
             feeds: Arc::new(Mutex::new(HashMap::new())),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -1403,6 +1420,32 @@ impl BambuCamera {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let empty = me
+                    .feeds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if empty {
+                    let notified = me.wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !me
+                        .feeds
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
+                    {
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = shutdown.changed() => { break; }
+                    }
+                    continue;
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {
                         me.tick();
@@ -1472,6 +1515,9 @@ impl BambuCamera {
             }
         }
 
+        if restart.is_empty() {
+            return;
+        }
         let ffmpeg_cfg = self.ffmpeg_cfg_path();
         for (name, host, serial, code, gen_id, rx) in restart {
             spawn_bambu_camera_race(
@@ -1618,7 +1664,7 @@ impl BambuCamera {
                         }
                         f.served.insert(asker, f.frame_seq);
                     }
-                    BambuCameraReply::Jpeg(jpeg.clone())
+                    BambuCameraReply::Jpeg(Arc::clone(jpeg))
                 }
             } else {
                 BambuCameraReply::Error(503, f.best_error())
@@ -1638,6 +1684,7 @@ impl BambuCamera {
                 ffmpeg_cfg,
                 rx,
             );
+            self.wake.notify_one();
         }
         reply
     }
@@ -1793,6 +1840,7 @@ async fn run_bambu_jpeg_stream(
         let tcp = TcpStream::connect(SocketAddr::new(ip, BAMBU_JPEG_PORT))
             .await
             .map_err(|_| "unreachable")?;
+        let _ = tcp.set_nodelay(true);
         connector
             .connect(server_name_for(serial), tcp)
             .await
@@ -1859,7 +1907,7 @@ async fn run_bambu_jpeg_stream(
         if let Some(f) = g.get_mut(key)
             && f.generation == gen_id
         {
-            f.frame = Some(buf);
+            f.frame = Some(Arc::from(buf));
             f.frame_at = now;
             f.frame_seq = f.frame_seq.wrapping_add(1);
             f.got_frame = true;
@@ -1964,7 +2012,7 @@ async fn run_bambu_rtsps_stream(
                             if let Some(f) = g.get_mut(key)
                                 && f.generation == gen_id
                             {
-                                f.frame = Some(jpeg);
+                                f.frame = Some(Arc::from(jpeg));
                                 f.frame_at = now;
                                 f.frame_seq = f.frame_seq.wrapping_add(1);
                                 f.got_frame = true;

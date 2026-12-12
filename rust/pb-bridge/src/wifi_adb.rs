@@ -258,6 +258,7 @@ pub struct WifiAdbManager {
     gate: Arc<Semaphore>,
     auto_held: AtomicBool,
     auto_cancel: Mutex<Option<watch::Sender<bool>>>,
+    wake: tokio::sync::Notify,
 }
 
 /// Parses `adb mdns services` output (`adb-<hw>-<suffix>\t_adb-tls-connect._tcp.\t<ip>:<port>`).
@@ -483,6 +484,7 @@ impl WifiAdbManager {
             gate: Arc::new(Semaphore::new(1)),
             auto_held: AtomicBool::new(false),
             auto_cancel: Mutex::new(None),
+            wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -683,6 +685,8 @@ impl WifiAdbManager {
         live.state = "connected";
         live.via = Some("Wi-Fi");
         st.hw_by_serial.insert(canon_ep, hw.to_string());
+        drop(st);
+        self.wake.notify_waiters();
         true
     }
 
@@ -728,6 +732,8 @@ impl WifiAdbManager {
         {
             let _ = tx.send(true);
         }
+        drop(st);
+        self.wake.notify_waiters();
         (200, Some(json!({ "ok": true })))
     }
 
@@ -828,9 +834,13 @@ impl WifiAdbManager {
 
     /// Builds the `wifiAdb` section for `GET /api/info` (`AdbAutoConnect.cs:527-567`).
     pub fn info_json(&self) -> Value {
+        let snap = self.adb.snapshot();
+        self.info_json_with(&snap)
+    }
+
+    pub fn info_json_with(&self, snap: &crate::adb::AdbSnapshot) -> Value {
         let auto_connect = self.global_auto_connect();
         let now = now_epoch_ms();
-        let snap = self.adb.snapshot();
         let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
 
         let phones: Vec<Value> = st
@@ -897,28 +907,47 @@ impl WifiAdbManager {
         })
     }
 
-    /// Spawns a zero-overhead auto-connect monitor that only does work when `wifiAdb.autoConnect`
-    /// is enabled AND at least one phone is remembered (`AdbAutoConnect.Tick`).
+    /// Spawns a zero-overhead auto-connect monitor that sleeps indefinitely (0 Hz wakeups)
+    /// when `wifiAdb.autoConnect` is disabled or no phones are remembered (`AdbAutoConnect.Tick`).
     pub fn spawn_auto_connect(self: &Arc<Self>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(6));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let wake_ref = Arc::clone(&me);
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ref.wake.notify_one());
+            me.config.add_change_hook(Arc::downgrade(&hook));
+            let _keep_hook = hook;
             loop {
-                interval.tick().await;
+                let seen = me.config.change_seq();
                 if !me.global_auto_connect() || !me.has_phones() {
+                    let notified = me.wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if me.config.change_seq() == seen
+                        && (!me.global_auto_connect() || !me.has_phones())
+                    {
+                        notified.await;
+                    }
                     continue;
                 }
                 me.auto_tick().await;
+                let notified = me.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if me.config.change_seq() == seen {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(6)) => {}
+                        _ = notified => {}
+                    }
+                }
             }
         });
     }
 
     async fn auto_tick(self: &Arc<Self>) {
-        let Some(adb) = self.adb.resolve_adb() else {
+        let snap = self.adb.snapshot();
+        let Some(adb) = snap.adb.clone() else {
             return;
         };
-        let snap = self.adb.snapshot();
         let (live_cfg, _) = self.config.get_cached();
         let ignored: HashSet<String> = live_cfg
             .get("ignoredDeviceSerials")

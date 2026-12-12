@@ -59,7 +59,7 @@ struct AppWindow {
 
 struct BridgeInner {
     queue: VecDeque<Post>,
-    seen: HashMap<String, String>,
+    seen: HashMap<String, [u8; 32]>,
     seen_order: VecDeque<String>,
     windows: HashMap<String, AppWindow>,
 }
@@ -84,15 +84,14 @@ fn cut(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn sha256_hex(s: &str) -> String {
+fn sha256_notification(title: &str, text: &str, category: &str) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(s.as_bytes());
-    let digest = h.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02X}"));
-    }
-    out
+    h.update(title.as_bytes());
+    h.update(b"\n");
+    h.update(text.as_bytes());
+    h.update(b"\n");
+    h.update(category.as_bytes());
+    h.finalize().into()
 }
 
 /// Builds injection-safe `osascript` arguments: `-e <line>... -- <body> <title> <subtitle>`.
@@ -118,6 +117,7 @@ async fn post_osascript(post: &Post) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .status();
     matches!(
         tokio::time::timeout(OSASCRIPT_TIMEOUT, fut).await,
@@ -180,8 +180,8 @@ impl NotificationBridge {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let seen_key = format!("{}|{}", device_id.unwrap_or(""), n.key);
-            let hash = sha256_hex(&format!("{title}\n{text}\n{}", n.category));
-            if st.seen.get(&seen_key).is_some_and(|old| old == &hash) {
+            let hash = sha256_notification(&title, &text, &n.category);
+            if st.seen.get(&seen_key) == Some(&hash) {
                 return NotifyResult::Duplicate;
             }
             if !st.seen.contains_key(&seen_key) {

@@ -372,7 +372,7 @@ fn classify_ffmpeg_stderr(stderr: &str) -> &'static str {
 // ---------------------------------------------------------------------------
 
 pub enum CameraReply {
-    Jpeg(Vec<u8>),
+    Jpeg(Arc<[u8]>),
     NoContent,
     Error(u16, &'static str),
 }
@@ -382,7 +382,7 @@ struct ActiveFeed {
     generation: u64,
     wanted_until: i64,
     started_at: i64,
-    frame: Option<Vec<u8>>,
+    frame: Option<Arc<[u8]>>,
     frame_at: i64,
     frame_seq: u64,
     got_frame: bool,
@@ -398,6 +398,7 @@ struct ActiveFeed {
 pub struct CameraFeeds {
     cfg: Arc<ConfigStore>,
     feeds: Arc<Mutex<HashMap<String, ActiveFeed>>>,
+    wake: tokio::sync::Notify,
 }
 
 impl CameraFeeds {
@@ -405,6 +406,7 @@ impl CameraFeeds {
         Self {
             cfg,
             feeds: Arc::new(Mutex::new(HashMap::new())),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -412,6 +414,32 @@ impl CameraFeeds {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let empty = me
+                    .feeds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if empty {
+                    let notified = me.wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !me
+                        .feeds
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
+                    {
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = shutdown.changed() => { break; }
+                    }
+                    continue;
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {
                         me.tick();
@@ -676,7 +704,7 @@ impl CameraFeeds {
                         }
                         f.served.insert(asker, f.frame_seq);
                     }
-                    CameraReply::Jpeg(jpeg.clone())
+                    CameraReply::Jpeg(Arc::clone(jpeg))
                 } else {
                     let st = if f.source.kind == "tab" {
                         "tab-waiting"
@@ -693,6 +721,7 @@ impl CameraFeeds {
         if let Some((src, gen_id, rx)) = to_spawn {
             spawn_rtsp_feed(Arc::clone(&self.feeds), cam_id, src, gen_id, ff_cfg, rx);
         }
+        self.wake.notify_one();
         reply
     }
 
@@ -730,7 +759,7 @@ impl CameraFeeds {
             return (200, json!({ "wanted": false }));
         }
         if let Some(bytes) = jpeg {
-            feed.frame = Some(bytes);
+            feed.frame = Some(Arc::from(bytes));
             feed.frame_at = now;
             feed.frame_seq = feed.frame_seq.wrapping_add(1);
             feed.got_frame = true;
@@ -860,7 +889,7 @@ fn spawn_rtsp_feed(
                                 if let Some(f) = g.get_mut(&id)
                                     && f.generation == gen_id
                                 {
-                                    f.frame = Some(jpeg);
+                                    f.frame = Some(Arc::from(jpeg));
                                     f.frame_at = now;
                                     f.frame_seq = f.frame_seq.wrapping_add(1);
                                     f.got_frame = true;

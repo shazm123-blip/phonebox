@@ -7,11 +7,13 @@
 //! `snapshot_async()` or `control_async()` call and sits blocked in `dispatch_main()` (0% idle CPU).
 
 use std::collections::HashMap;
+use std::ffi::{c_char, c_void};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::ptr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -27,6 +29,49 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 use crate::util::{monotonic_ms, now_epoch_ms};
 
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDataCreate(alloc: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
+    fn CFDataCreateMutable(alloc: *const c_void, capacity: isize) -> *mut c_void;
+    fn CFDataGetLength(the_data: *const c_void) -> isize;
+    fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *const c_void;
+    fn CGImageSourceCreateImageAtIndex(
+        isrc: *const c_void,
+        index: usize,
+        options: *const c_void,
+    ) -> *const c_void;
+    fn CGImageDestinationCreateWithData(
+        data: *mut c_void,
+        uti: *const c_void,
+        count: usize,
+        options: *const c_void,
+    ) -> *const c_void;
+    fn CGImageDestinationAddImage(
+        idst: *const c_void,
+        image: *const c_void,
+        properties: *const c_void,
+    );
+    fn CGImageDestinationFinalize(idst: *const c_void) -> u8;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageRelease(image: *const c_void);
+}
+
 const MEDIA_DYLIB_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/libPhoneBoxMedia.dylib"));
 
@@ -35,6 +80,7 @@ const MAX_ART_B64_CHARS: usize = 8_000_000;
 const ART_MISSING_GRACE_MS: i64 = 3_000;
 const STREAM_CACHE_MAX_AGE_MS: i64 = 10_000;
 const STREAM_RESTART_BACKOFF_MS: i64 = 2_000;
+const HELPER_IDLE_REAP_MS: i64 = 120_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 const PERL_BOOTSTRAP: &str = r#"
@@ -50,7 +96,7 @@ $fn->();
 
 #[derive(Debug, Clone)]
 pub struct AlbumArt {
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
     pub mime: &'static str,
 }
 
@@ -223,6 +269,8 @@ struct PendingReply {
 struct StreamShared {
     alive: bool,
     available: bool,
+    reaped: bool,
+    generation: u64,
     last_media: Option<Value>,
     last_updated_ms: i64,
     last_start_fail_ms: i64,
@@ -238,10 +286,14 @@ type UpdateCallback = Arc<dyn Fn(Option<Value>) + Send + Sync>;
 type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Persistent `/usr/bin/perl -MDynaLoader` host for `libPhoneBoxMedia.dylib` (`MacMediaStream.cs`).
+///
+/// Lazily started on first media read/control and automatically reaped after 120s of zero panel/rule
+/// activity (freeing 12–25 MiB helper RSS while idle).
 pub struct MacMediaStream {
     shared: Arc<Mutex<StreamShared>>,
-    proc: AsyncMutex<Option<HelperProc>>,
+    proc: Arc<AsyncMutex<Option<HelperProc>>>,
     seq: AtomicI64,
+    last_activity_ms: Arc<AtomicI64>,
     on_update: Arc<Mutex<Option<UpdateCallback>>>,
 }
 
@@ -251,15 +303,23 @@ impl MacMediaStream {
             shared: Arc::new(Mutex::new(StreamShared {
                 alive: false,
                 available: false,
+                reaped: false,
+                generation: 0,
                 last_media: None,
                 last_updated_ms: 0,
                 last_start_fail_ms: 0,
                 pending: HashMap::new(),
             })),
-            proc: AsyncMutex::new(None),
+            proc: Arc::new(AsyncMutex::new(None)),
             seq: AtomicI64::new(1),
+            last_activity_ms: Arc::new(AtomicI64::new(monotonic_ms())),
             on_update: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
     }
 
     pub fn set_on_update(&self, cb: Arc<dyn Fn(Option<Value>) + Send + Sync>) {
@@ -269,6 +329,7 @@ impl MacMediaStream {
     }
 
     async fn ensure_started(&self) -> bool {
+        self.touch_activity();
         let mut guard = self.proc.lock().await;
         {
             let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -319,12 +380,15 @@ impl MacMediaStream {
             return false;
         };
 
-        {
+        let generation = {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation = st.generation.wrapping_add(1);
             st.alive = true;
             st.available = true;
+            st.reaped = false;
             st.last_updated_ms = 0;
-        }
+            st.generation
+        };
 
         let shared = Arc::clone(&self.shared);
         let on_update = Arc::clone(&self.on_update);
@@ -347,6 +411,9 @@ impl MacMediaStream {
 
                 let waiter = {
                     let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.generation != generation {
+                        return;
+                    }
                     st.available = available;
                     if available {
                         st.last_media = media.clone();
@@ -374,15 +441,67 @@ impl MacMediaStream {
             }
             // Helper exited: wake all pending requests cleanly
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation != generation {
+                return;
+            }
             st.alive = false;
             st.available = false;
-            st.last_start_fail_ms = monotonic_ms();
+            if !st.reaped {
+                st.last_start_fail_ms = monotonic_ms();
+            }
+            st.reaped = false;
             for (_, tx) in st.pending.drain() {
                 let _ = tx.send(PendingReply {
                     available: false,
                     ok: false,
                     media: None,
                 });
+            }
+        });
+
+        // Reap idle `/usr/bin/perl` helper after 120s of zero observer activity (zero periodic ticks).
+        let shared_reap = Arc::clone(&self.shared);
+        let proc_reap = Arc::clone(&self.proc);
+        let activity_reap = Arc::clone(&self.last_activity_ms);
+        tokio::spawn(async move {
+            loop {
+                let last = activity_reap.load(Ordering::Relaxed);
+                let idle_ms = monotonic_ms().saturating_sub(last);
+                let rem_ms = HELPER_IDLE_REAP_MS.saturating_sub(idle_ms);
+                if rem_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(rem_ms as u64)).await;
+                }
+                {
+                    let st = shared_reap.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.alive || st.generation != generation {
+                        return;
+                    }
+                }
+                let idle_now = monotonic_ms().saturating_sub(activity_reap.load(Ordering::Relaxed));
+                if idle_now < HELPER_IDLE_REAP_MS {
+                    continue;
+                }
+                let mut pg = proc_reap.lock().await;
+                let should_drop = {
+                    let mut st = shared_reap.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.alive
+                        && st.generation == generation
+                        && st.pending.is_empty()
+                        && monotonic_ms().saturating_sub(activity_reap.load(Ordering::Relaxed))
+                            >= HELPER_IDLE_REAP_MS
+                    {
+                        st.reaped = true;
+                        st.alive = false;
+                        st.available = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_drop {
+                    *pg = None;
+                    return;
+                }
             }
         });
 
@@ -443,6 +562,7 @@ impl MacMediaStream {
     }
 
     pub async fn read_async(&self) -> StreamRead {
+        self.touch_activity();
         let now = monotonic_ms();
         {
             let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -471,6 +591,7 @@ impl MacMediaStream {
     }
 
     pub async fn control_async(&self, action: &str, ms: Option<i64>) -> StreamControl {
+        self.touch_activity();
         let (dispatched, reply) = self.request(action, ms).await;
         match reply {
             Some(r) => StreamControl {
@@ -506,7 +627,59 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Decodes base64 artwork from MediaRemote, handling JPEG/PNG/WebP directly and converting TIFF via `sips`.
+/// Converts any macOS ImageIO-supported format (e.g., Safari TIFF artwork) to PNG in-process.
+fn convert_to_png_native(input_bytes: &[u8]) -> Option<Vec<u8>> {
+    if input_bytes.is_empty() {
+        return None;
+    }
+    // SAFETY: Every created CoreFoundation / ImageIO / CoreGraphics object is released before return.
+    unsafe {
+        let cf_data = CFDataCreate(
+            ptr::null(),
+            input_bytes.as_ptr(),
+            input_bytes.len() as isize,
+        );
+        if cf_data.is_null() {
+            return None;
+        }
+        let src = CGImageSourceCreateWithData(cf_data, ptr::null());
+        CFRelease(cf_data);
+        if src.is_null() {
+            return None;
+        }
+        let cg_img = CGImageSourceCreateImageAtIndex(src, 0, ptr::null());
+        CFRelease(src);
+        if cg_img.is_null() {
+            return None;
+        }
+        let out_data = CFDataCreateMutable(ptr::null(), 0);
+        let png_uti = CFStringCreateWithCString(
+            ptr::null(),
+            c"public.png".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let dst = CGImageDestinationCreateWithData(out_data, png_uti, 1, ptr::null());
+        CFRelease(png_uti);
+        let mut result = None;
+        if !dst.is_null() {
+            CGImageDestinationAddImage(dst, cg_img, ptr::null());
+            if CGImageDestinationFinalize(dst) != 0 {
+                let len = CFDataGetLength(out_data);
+                let ptr = CFDataGetBytePtr(out_data);
+                if len > 0 && !ptr.is_null() {
+                    result = Some(std::slice::from_raw_parts(ptr, len as usize).to_vec());
+                }
+            }
+            CFRelease(dst);
+        }
+        CFRelease(out_data.cast());
+        CGImageRelease(cg_img);
+        result
+    }
+}
+
+/// Decodes base64 artwork from MediaRemote, handling JPEG/PNG/WebP/GIF directly and converting
+/// TIFF/HEIC to PNG in-process via macOS `ImageIO` (0 subprocesses, 0 temp files).
 pub fn decode_mac_art(encoded: &str) -> Option<AlbumArt> {
     if encoded.is_empty() || encoded.len() > MAX_ART_B64_CHARS {
         return None;
@@ -518,35 +691,17 @@ pub fn decode_mac_art(encoded: &str) -> Option<AlbumArt> {
         return None;
     }
     if let Some(mime) = sniff_image_mime(&bytes) {
-        return Some(AlbumArt { bytes, mime });
+        return Some(AlbumArt {
+            bytes: Arc::from(bytes),
+            mime,
+        });
     }
-    // Safari sometimes emits TIFF artwork; convert to PNG with /usr/bin/sips
-    let tag = monotonic_ms();
-    let base = std::env::temp_dir().join(format!("pb-art-{}-{tag}", std::process::id()));
-    let out = std::env::temp_dir().join(format!("pb-art-{}-{tag}.png", std::process::id()));
-    if fs::write(&base, &bytes).is_err() {
-        return None;
-    }
-    let status = std::process::Command::new("/usr/bin/sips")
-        .args(["-s", "format", "png"])
-        .arg(&base)
-        .arg("--out")
-        .arg(&out)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = fs::remove_file(&base);
-    let converted = match status {
-        Ok(s) if s.success() => fs::read(&out).ok(),
-        _ => None,
-    };
-    let _ = fs::remove_file(&out);
-    let png = converted?;
+    let png = convert_to_png_native(&bytes)?;
     if png.is_empty() || png.len() > MAX_ART_BYTES {
         return None;
     }
     Some(AlbumArt {
-        bytes: png,
+        bytes: Arc::from(png),
         mime: "image/png",
     })
 }
@@ -625,10 +780,10 @@ fn mac_published_at_ms(data: &Value, key: &str, now_ms: i64) -> Option<i64> {
 
 struct MediaState {
     shown: Option<MediaSnapshot>,
-    art: Option<AlbumArt>,
+    art: Option<Arc<AlbumArt>>,
     art_id: i32,
     art_key: String,
-    art_encoded: String,
+    art_hash: Option<[u8; 32]>,
     art_missing_since_ms: Option<i64>,
     pos_key: String,
     pos_ms: i64,
@@ -647,7 +802,7 @@ impl Default for MediaState {
             art: None,
             art_id: 0,
             art_key: String::new(),
-            art_encoded: String::new(),
+            art_hash: None,
             art_missing_since_ms: None,
             pos_key: String::new(),
             pos_ms: 0,
@@ -709,6 +864,7 @@ impl MediaMonitor {
 
     /// Returns the last reading without starting or poking the helper (`/api/state` path).
     pub fn peek(&self) -> Option<MediaSnapshot> {
+        self.stream.touch_activity();
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -716,13 +872,19 @@ impl MediaMonitor {
             .clone()
     }
 
-    /// Returns cached album art bytes & MIME (`GET /api/art`).
-    pub fn art(&self) -> Option<AlbumArt> {
+    /// Returns cached album art bytes & MIME (`GET /api/art`, zero-copy `Arc`).
+    pub fn art(&self) -> Option<Arc<AlbumArt>> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .art
             .clone()
+    }
+
+    /// Returns cached album art alongside its monotonic `art_id` for `ETag` / `304` revalidation.
+    pub fn art_with_id(&self) -> Option<(i32, Arc<AlbumArt>)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.art.as_ref().map(|a| (st.art_id, Arc::clone(a)))
     }
 
     /// Reads current macOS Now Playing state via `MacMediaStream` (`GET /api/media`).
@@ -758,36 +920,36 @@ impl MediaMonitor {
     }
 }
 
-/// Applies raw MediaRemote JSON payload onto `MediaState` and returns whether visible playback state changed.
-fn apply_mac_media(state_mtx: &Mutex<MediaState>, data: Option<&Value>) -> bool {
-    let mut st = state_mtx.lock().unwrap_or_else(|e| e.into_inner());
-    let prev_summary = st.shown.as_ref().map(|s| {
-        (
-            s.app.clone(),
-            s.title.clone(),
-            s.artist.clone(),
-            s.playing,
-            s.art_id,
-        )
-    });
+fn sha256_str(s: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    h.finalize().into()
+}
 
+/// Applies raw MediaRemote JSON payload onto `MediaState` and returns whether visible playback state changed.
+/// Decodes album artwork lock-free outside `MediaState` so `/api/state` & `/api/art` are never stalled.
+fn apply_mac_media(state_mtx: &Mutex<MediaState>, data: Option<&Value>) -> bool {
     let Some(data) = data.filter(|v| v.is_object()) else {
+        let mut st = state_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let had = st.shown.is_some();
         st.shown = None;
         st.art = None;
         st.art_key.clear();
-        st.art_encoded.clear();
+        st.art_hash = None;
         st.pos_key.clear();
-        return prev_summary.is_some();
+        return had;
     };
 
     let title = json_str(data, "Title", "title");
     if title.trim().is_empty() {
+        let mut st = state_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let had = st.shown.is_some();
         st.shown = None;
         st.art = None;
         st.art_key.clear();
-        st.art_encoded.clear();
+        st.art_hash = None;
         st.pos_key.clear();
-        return prev_summary.is_some();
+        return had;
     }
 
     let mut bundle = json_str(data, "ClientBundleIdentifier", "bundleIdentifier");
@@ -832,13 +994,47 @@ fn apply_mac_media(state_mtx: &Mutex<MediaState>, data: Option<&Value>) -> bool 
 
     let source_key = format!("{bundle}\n{title}");
     let pos_key = format!("{source_key}\n{item_id}");
+    let art_key = if item_id == "0" {
+        format!("{pos_key}\n{artist}\n{album}")
+    } else {
+        pos_key.clone()
+    };
+
+    // Decode base64 + optional ImageIO PNG conversion OUTSIDE `MediaState` mutex lock.
+    let encoded = json_str(data, "ArtworkData", "artworkData");
+    let enc_hash = (!encoded.is_empty()).then(|| sha256_str(encoded));
+    let decoded_art: Option<Option<AlbumArt>> = if let Some(hash) = enc_hash {
+        let already_have = {
+            let st = state_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            st.art_key == art_key && st.art_hash == Some(hash)
+        };
+        if already_have {
+            None
+        } else {
+            Some(decode_mac_art(encoded))
+        }
+    } else {
+        None
+    };
+
+    let mut st = state_mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_summary = st.shown.as_ref().map(|s| {
+        (
+            s.app.clone(),
+            s.title.clone(),
+            s.artist.clone(),
+            s.playing,
+            s.art_id,
+        )
+    });
+
     let now_ms = now_epoch_ms();
     let sampled_at = Instant::now();
     let same_item = pos_key == st.pos_key && st.pos_at_ms != 0;
     let prev_raw_pos = st.last_raw_pos_ms;
 
     if pos_key != st.pos_key {
-        st.pos_key = pos_key.clone();
+        st.pos_key = pos_key;
         st.pos_ms = raw_pos_ms;
         st.last_raw_pos_ms = raw_pos_ms;
     } else {
@@ -896,41 +1092,35 @@ fn apply_mac_media(state_mtx: &Mutex<MediaState>, data: Option<&Value>) -> bool 
         st.pos_ms = dur_ms;
     }
 
-    let art_key = if item_id == "0" {
-        format!("{pos_key}\n{artist}\n{album}")
-    } else {
-        pos_key
-    };
     if art_key != st.art_key {
         st.art_key = art_key;
-        st.art_encoded.clear();
+        st.art_hash = None;
         st.art = None;
         st.art_missing_since_ms = None;
     }
-    let encoded = json_str(data, "ArtworkData", "artworkData");
-    if !encoded.is_empty() {
+    if enc_hash.is_some() {
         st.art_missing_since_ms = None;
     }
-    if encoded.is_empty() {
+    if enc_hash.is_none() {
         let since = *st.art_missing_since_ms.get_or_insert(now_ms);
         if st.art.is_none() || now_ms - since >= ART_MISSING_GRACE_MS {
-            st.art_encoded.clear();
+            st.art_hash = None;
             st.art = None;
         }
-    } else if encoded != st.art_encoded {
-        match decode_mac_art(encoded) {
+    } else if let Some(decoded) = decoded_art {
+        match decoded {
             None => {
-                st.art_encoded.clear();
+                st.art_hash = None;
                 st.art = None;
             }
             Some(next_art) => {
-                st.art_encoded = encoded.to_string();
+                st.art_hash = enc_hash;
                 let changed_bytes = match &st.art {
                     None => true,
                     Some(cur) => cur.mime != next_art.mime || cur.bytes != next_art.bytes,
                 };
                 if changed_bytes {
-                    st.art = Some(next_art);
+                    st.art = Some(Arc::new(next_art));
                     st.art_id += 1;
                 }
             }
@@ -1041,5 +1231,55 @@ mod tests {
         assert!(mon.peek().is_none());
         // Live round-trip through /usr/bin/perl + libPhoneBoxMedia.dylib
         let _snap = mon.snapshot_async().await;
+    }
+
+    #[test]
+    fn decode_mac_art_converts_tiff_via_native_imageio_and_dedups_by_hash() {
+        // Minimal valid 1x1 uncompressed baseline RGB little-endian TIFF (143 bytes)
+        let mut tiff = Vec::with_capacity(143);
+        tiff.extend_from_slice(&[b'I', b'I', 42, 0, 8, 0, 0, 0]);
+        tiff.extend_from_slice(&10u16.to_le_bytes()); // 10 IFD entries
+        let mut entry = |tag: u16, ty: u16, count: u32, val: u32| {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        };
+        entry(256, 3, 1, 1); // ImageWidth = 1
+        entry(257, 3, 1, 1); // ImageLength = 1
+        entry(258, 3, 3, 134); // BitsPerSample offset = 134
+        entry(259, 3, 1, 1); // Compression = None
+        entry(262, 3, 1, 2); // PhotometricInterpretation = RGB
+        entry(273, 4, 1, 140); // StripOffsets = 140
+        entry(277, 3, 1, 3); // SamplesPerPixel = 3
+        entry(278, 3, 1, 1); // RowsPerStrip = 1
+        entry(279, 4, 1, 3); // StripByteCounts = 3
+        entry(284, 3, 1, 1); // PlanarConfiguration = Chunky
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        assert_eq!(tiff.len(), 134);
+        tiff.extend_from_slice(&[8, 0, 8, 0, 8, 0]); // BitsPerSample = [8, 8, 8]
+        tiff.extend_from_slice(&[255, 128, 64]); // 1x1 RGB pixel
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&tiff);
+        let art = decode_mac_art(&b64).expect("native ImageIO TIFF->PNG decode");
+        assert_eq!(art.mime, "image/png");
+        assert!(art.bytes.len() > 8);
+        assert_eq!(&art.bytes[..4], &[0x89, 0x50, 0x4e, 0x47]);
+
+        // Verify apply_mac_media deduplicates identical artwork via SHA-256 art_hash
+        let state = Mutex::new(MediaState::default());
+        let p1 = json!({
+            "title": "Track 1",
+            "artist": "Artist",
+            "album": "Album",
+            "bundleIdentifier": "com.apple.Safari",
+            "playing": true,
+            "artworkData": b64,
+        });
+        assert!(apply_mac_media(&state, Some(&p1)));
+        let id1 = state.lock().unwrap().art_id;
+        assert_eq!(id1, 1);
+        assert!(!apply_mac_media(&state, Some(&p1)));
+        assert_eq!(state.lock().unwrap().art_id, id1);
     }
 }

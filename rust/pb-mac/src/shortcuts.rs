@@ -426,23 +426,40 @@ impl ShortcutRunner {
         push: &pb_push::PushStore,
         audio_snap: Option<crate::audio::AudioSnapshot>,
     ) -> Option<HashMap<String, bool>> {
+        let arr = cfg.get("shortcuts").and_then(Value::as_array)?;
+        if arr.is_empty() {
+            return None;
+        }
+        let mut rem_guard = None;
         let mut map: Option<HashMap<String, bool>> = None;
-        for sc in load_shortcuts(cfg) {
-            if !(sc.toggle || sc.cmd == "builtin:mute" || sc.cmd == "builtin:phone-mic") {
+        for entry in arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(id) = obj.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let cmd = obj.get("cmd").and_then(Value::as_str).unwrap_or("");
+            let toggle = obj.get("toggle").and_then(Value::as_bool).unwrap_or(false);
+            if !(toggle || cmd == "builtin:mute" || cmd == "builtin:phone-mic") {
                 continue;
             }
-            let on = if sc.cmd == "builtin:mute" && sc.state_key.is_none() {
+            let state_key = obj.get("stateKey").and_then(Value::as_str);
+            let on = if cmd == "builtin:mute" && state_key.is_none() {
                 audio_snap.map(|a| a.muted)
-            } else if sc.cmd == "builtin:phone-mic" && sc.state_key.is_none() {
+            } else if cmd == "builtin:phone-mic" && state_key.is_none() {
                 Some(false)
-            } else if let Some(ref sk) = sc.state_key {
+            } else if let Some(sk) = state_key {
                 Some(push_is_on(push, sk))
             } else {
-                let rem = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
-                Some(rem.get(&sc.id).copied().unwrap_or(false))
+                let rem = rem_guard.get_or_insert_with(|| {
+                    self.remembered.lock().unwrap_or_else(|e| e.into_inner())
+                });
+                Some(rem.get(id).copied().unwrap_or(false))
             };
             if let Some(val) = on {
-                map.get_or_insert_with(HashMap::new).insert(sc.id, val);
+                map.get_or_insert_with(HashMap::new)
+                    .insert(id.to_string(), val);
             }
         }
         map
@@ -461,19 +478,57 @@ impl ShortcutRunner {
     /// Returns cycle states for `builtin:cycle` shortcuts, or `None` when none have run yet.
     pub fn cycle_states(&self, cfg: &Map<String, Value>) -> Option<HashMap<String, String>> {
         let cycles = self.cycles.lock().unwrap_or_else(|e| e.into_inner());
+        if cycles.is_empty() {
+            return None;
+        }
+        let arr = cfg.get("shortcuts").and_then(Value::as_array)?;
         let mut map: Option<HashMap<String, String>> = None;
-        for sc in load_shortcuts(cfg) {
-            if sc.cmd != "builtin:cycle" {
+        for entry in arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(id) = obj.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if obj.get("cmd").and_then(Value::as_str) != Some("builtin:cycle") {
                 continue;
             }
-            let list = sc.cycle.join("\n");
-            if let Some(st) = cycles.get(&sc.id)
-                && st.list == list
-                && let Some(at) = st.shown
-                && let Some(target_id) = sc.cycle.get(at)
+            let Some(st) = cycles.get(id) else {
+                continue;
+            };
+            let Some(at) = st.shown else {
+                continue;
+            };
+            let Some(cycle_arr) = obj.get("cycle").and_then(Value::as_array) else {
+                continue;
+            };
+            // Verify cycle target sequence matches without allocating full `ShortcutDef`s.
+            let mut matched = true;
+            let mut rest = st.list.as_str();
+            let mut target_at: Option<&str> = None;
+            for (idx, item) in cycle_arr.iter().filter_map(Value::as_str).enumerate() {
+                if idx > 0 {
+                    let Some(after_nl) = rest.strip_prefix('\n') else {
+                        matched = false;
+                        break;
+                    };
+                    rest = after_nl;
+                }
+                let Some(after_item) = rest.strip_prefix(item) else {
+                    matched = false;
+                    break;
+                };
+                rest = after_item;
+                if idx == at {
+                    target_at = Some(item);
+                }
+            }
+            if matched
+                && rest.is_empty()
+                && let Some(target_id) = target_at
             {
                 map.get_or_insert_with(HashMap::new)
-                    .insert(sc.id, target_id.clone());
+                    .insert(id.to_string(), target_id.to_string());
             }
         }
         map
@@ -873,6 +928,27 @@ pub fn split_args(args: &str) -> Vec<(String, bool)> {
     out
 }
 
+fn spawn_reaped(mut cmd: Command, err_prefix: &str) -> Result<(), String> {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let mut async_cmd = tokio::process::Command::from(cmd);
+        let mut child = async_cmd
+            .spawn()
+            .map_err(|e| format!("{err_prefix}: {e}"))?;
+        rt.spawn(async move {
+            let _ = child.wait().await;
+        });
+        return Ok(());
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{err_prefix}: {e}"))?;
+    let _ = std::thread::Builder::new()
+        .name("pb-reap".to_string())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 fn start_program(sc: &ShortcutDef, value: Option<&str>) -> Result<(), String> {
     let cwd = sc.cwd.as_deref().filter(|s| !s.is_empty()).map(expand_home);
     if let Some(prog) = resolve_program(&sc.cmd, sc.cwd.as_deref()) {
@@ -897,8 +973,7 @@ fn start_program(sc: &ShortcutDef, value: Option<&str>) -> Result<(), String> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
-        return Ok(());
+        return spawn_reaped(cmd, "spawn failed");
     }
     let addr = expand_home(&sc.cmd.replace(VALUE_PLACEHOLDER, value.unwrap_or("")));
     let mut cmd = Command::new("/usr/bin/open");
@@ -915,8 +990,7 @@ fn start_program(sc: &ShortcutDef, value: Option<&str>) -> Result<(), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.spawn().map_err(|e| format!("open failed: {e}"))?;
-    Ok(())
+    spawn_reaped(cmd, "open failed")
 }
 
 /// Exact port of `Program.HintOrGeneric` (`Program.cs:2278-2281`).
@@ -976,6 +1050,61 @@ mod tests {
         assert!(!push_is_on(&push, "layout=en"));
         assert!(!push_is_on(&push, "flag"));
         assert!(push_is_on(&push, "num"));
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn direct_json_shortcut_states_and_cycles_match_expected_shapes() {
+        let tmp = std::env::temp_dir().join(format!("pb-mac-sc-st-{}.json", std::process::id()));
+        let push = pb_push::PushStore::new(tmp.clone());
+        let _ = push.set("k1", json!("on"), None);
+        let runner = ShortcutRunner::new();
+
+        // Empty shortcuts yields None
+        let empty_cfg = Map::new();
+        assert!(runner.states_with_audio(&empty_cfg, &push, None).is_none());
+        assert!(runner.cycle_states(&empty_cfg).is_none());
+
+        let mut cfg = Map::new();
+        cfg.insert(
+            "shortcuts".to_string(),
+            json!([
+                { "id": "m1", "cmd": "builtin:mute" },
+                { "id": "t1", "cmd": "echo hi", "toggle": true, "stateKey": "k1" },
+                { "id": "t2", "cmd": "echo hi", "toggle": true },
+                { "id": "plain", "cmd": "echo plain" },
+                { "id": "c1", "cmd": "builtin:cycle", "cycle": ["a", "b"] }
+            ]),
+        );
+        let audio = crate::audio::AudioSnapshot {
+            volume: 50,
+            muted: true,
+            can_control: true,
+        };
+        let st = runner
+            .states_with_audio(&cfg, &push, Some(audio))
+            .expect("toggle map");
+        assert_eq!(st.get("m1"), Some(&true));
+        assert_eq!(st.get("t1"), Some(&true));
+        assert_eq!(st.get("t2"), Some(&false));
+        assert!(!st.contains_key("plain"));
+
+        // Cycle state matches exact stored target sequence
+        {
+            let mut cyc = runner.cycles.lock().unwrap();
+            cyc.insert(
+                "c1".to_string(),
+                CycleState {
+                    list: "a\nb".to_string(),
+                    cursor: 1,
+                    retry: None,
+                    shown: Some(1),
+                },
+            );
+        }
+        let c = runner.cycle_states(&cfg).expect("cycle map");
+        assert_eq!(c.get("c1").map(String::as_str), Some("b"));
+
         let _ = std::fs::remove_file(tmp);
     }
 }

@@ -4,7 +4,9 @@
 //! decompressed only on demand when a client does not accept gzip, avoiding the
 //! ~9.6 MB permanent heap footprint of `rust-embed` decompression caches.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use flate2::read::GzDecoder;
 
@@ -70,20 +72,92 @@ pub mod port {
             .map(|idx| &ASSETS[idx])
     }
 
-    /// Looks up a `/panel/{*file}` resource applying `panel_content_type` first.
+    /// Looks up a `/panel/{*file}` resource applying `panel_content_type` first (zero allocations).
     pub fn lookup_panel(file: &str) -> Option<(&'static str, &'static [u8])> {
-        let mime = panel_content_type(file)?;
-        let key = format!("www/{file}");
-        let asset = lookup(&key)?;
-        Some((mime, asset.gzipped))
+        let asset = lookup_panel_asset(file)?;
+        Some((asset.content_type, asset.gzipped))
+    }
+
+    /// Looks up the full `EmbeddedAsset` for `/panel/{*file}` with zero heap allocations.
+    pub fn lookup_panel_asset(file: &str) -> Option<&'static EmbeddedAsset> {
+        let _mime = panel_content_type(file)?;
+        ASSETS
+            .binary_search_by(|a| {
+                let target_prefix = "www/";
+                match a.name.strip_prefix(target_prefix) {
+                    Some(rest) => rest.cmp(file),
+                    None => a.name.cmp(target_prefix),
+                }
+            })
+            .ok()
+            .map(|idx| &ASSETS[idx])
     }
 
     /// Decompresses an embedded gzipped asset into an owned `Vec<u8>`.
     pub fn inflate(gzipped: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+        inflate_with_capacity(gzipped, 0)
+    }
+
+    fn inflate_with_capacity(gzipped: &[u8], cap: usize) -> Result<Vec<u8>, std::io::Error> {
         let mut dec = GzDecoder::new(gzipped);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(cap);
         dec.read_to_end(&mut out)?;
         Ok(out)
+    }
+
+    struct InflateCache {
+        entries: HashMap<&'static str, Arc<[u8]>>,
+        order: VecDeque<&'static str>,
+        bytes: usize,
+    }
+
+    const MAX_INFLATE_CACHE_BYTES: usize = 512 * 1024;
+
+    /// Returns a cached zero-copy `Arc<[u8]>` of the decompressed asset for non-gzip clients,
+    /// bounded to 512 KiB total RSS (hot assets like `/api/catalog` avoid per-request `flate2`).
+    pub fn inflate_cached(asset: &'static EmbeddedAsset) -> Result<Arc<[u8]>, std::io::Error> {
+        static CACHE: OnceLock<Mutex<InflateCache>> = OnceLock::new();
+        if asset.uncompressed_len > MAX_INFLATE_CACHE_BYTES {
+            return inflate_with_capacity(asset.gzipped, asset.uncompressed_len).map(Arc::from);
+        }
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new(InflateCache {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                bytes: 0,
+            })
+        });
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(asset.name)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let raw: Arc<[u8]> = Arc::from(inflate_with_capacity(
+            asset.gzipped,
+            asset.uncompressed_len,
+        )?);
+        let size = raw.len();
+        if size <= MAX_INFLATE_CACHE_BYTES {
+            let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.entries.contains_key(asset.name) {
+                while g.bytes + size > MAX_INFLATE_CACHE_BYTES {
+                    let Some(evict) = g.order.pop_front() else {
+                        break;
+                    };
+                    if let Some(old) = g.entries.remove(evict) {
+                        g.bytes = g.bytes.saturating_sub(old.len());
+                    }
+                }
+                g.entries.insert(asset.name, Arc::clone(&raw));
+                g.order.push_back(asset.name);
+                g.bytes += size;
+            }
+        }
+        Ok(raw)
     }
 
     /// Total compressed bytes stored in `.rodata`.
@@ -153,5 +227,24 @@ mod tests {
 
         // Compressed asset footprint should stay well under 4 MB
         assert!(total_compressed_bytes() < 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn panel_asset_lookup_and_inflate_cache_match_exact_bytes() {
+        let a = lookup_panel_asset("index.html").expect("index.html asset");
+        let b = lookup_panel("index.html").expect("index.html tuple");
+        assert_eq!(a.content_type, b.0);
+        assert_eq!(a.gzipped.len(), b.1.len());
+
+        let direct = inflate(a.gzipped).expect("direct inflate");
+        let cached1 = inflate_cached(a).expect("cached inflate 1");
+        let cached2 = inflate_cached(a).expect("cached inflate 2");
+        assert_eq!(&*cached1, direct.as_slice());
+        assert_eq!(cached1.len(), a.uncompressed_len);
+        assert!(std::sync::Arc::ptr_eq(&cached1, &cached2));
+
+        assert!(lookup_panel_asset("main.js").is_some());
+        assert!(lookup_panel_asset("style.css").is_some());
+        assert!(lookup_panel_asset("../etc/passwd").is_none());
     }
 }

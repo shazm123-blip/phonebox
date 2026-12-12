@@ -104,8 +104,7 @@ pub fn is_protected_name(name: &str) -> bool {
         "adb",
         "dotnet",
     ];
-    let lower = name.to_ascii_lowercase();
-    PROTECTED.contains(&lower.as_str())
+    PROTECTED.iter().any(|&p| p.eq_ignore_ascii_case(name))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,6 +160,16 @@ pub struct RawProc {
     pub cpu_ns: Option<u64>,
 }
 
+static PROC_BUF: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+
+fn release_proc_buf() {
+    if let Some(pool) = PROC_BUF.get()
+        && let Ok(mut slot) = pool.lock()
+    {
+        *slot = Vec::new();
+    }
+}
+
 /// Enumerates every process via `sysctl([CTL_KERN, KERN_PROC, KERN_PROC_ALL])` (rootless, includes PID 0/1)
 /// and enriches readable processes with `proc_pidinfo(PROC_PIDTASKALLINFO)` in one pass (zero `ps` spawns).
 pub fn read_all_procs() -> Vec<RawProc> {
@@ -181,10 +190,20 @@ pub fn read_all_procs() -> Vec<RawProc> {
     {
         return Vec::new();
     }
-    // Add headroom for processes spawned between size check and read
+    // Add headroom for processes spawned between size check and read; reuse process-wide buffer
+    // while active to eliminate ~400 KiB heap churn every 2s (released back on idle transition).
     let cap = size + KINFO_PROC_SIZE * 16;
-    let mut buf = vec![0u8; cap];
-    let mut actual = cap;
+    let mut buf = {
+        let mut slot = PROC_BUF
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *slot)
+    };
+    if buf.len() < cap {
+        buf.resize(cap, 0);
+    }
+    let mut actual = buf.len();
     // SAFETY: `buf` has `actual` writable bytes.
     if unsafe {
         libc::sysctl(
@@ -226,28 +245,30 @@ pub fn read_all_procs() -> Vec<RawProc> {
         let mut cpu_ns: Option<u64> = None;
 
         // SAFETY: `task_buf` is 232 bytes matching `sizeof(struct proc_taskallinfo)`.
-        let got = unsafe {
-            proc_pidinfo(
-                pid,
-                PROC_PIDTASKALLINFO,
-                0,
-                task_buf.as_mut_ptr().cast(),
-                PROC_TASKALLINFO_SIZE as libc::c_int,
-            )
-        };
-        if got == PROC_TASKALLINFO_SIZE as libc::c_int {
-            // pbi_name at offset 64 (32B) holds untruncated name up to 31 chars
-            let full_name = c_str_from_bytes(&task_buf[64..96]);
-            if !full_name.is_empty() {
-                name = full_name;
-            }
-            // ptinfo starts at offset 136: resident_size=+8 (144), total_user=+16 (152), total_system=+24 (160)
-            rss_bytes = u64::from_le_bytes(task_buf[144..152].try_into().expect("8B"));
-            let user_ticks = u64::from_le_bytes(task_buf[152..160].try_into().expect("8B"));
-            let sys_ticks = u64::from_le_bytes(task_buf[160..168].try_into().expect("8B"));
-            cpu_ns = Some(mach_ticks_to_nanos(user_ticks.saturating_add(sys_ticks)));
-        } else if pid == 0 {
+        if pid == 0 {
             rss_bytes = cpu_mem::kernel_wired_bytes();
+        } else {
+            let got = unsafe {
+                proc_pidinfo(
+                    pid,
+                    PROC_PIDTASKALLINFO,
+                    0,
+                    task_buf.as_mut_ptr().cast(),
+                    PROC_TASKALLINFO_SIZE as libc::c_int,
+                )
+            };
+            if got == PROC_TASKALLINFO_SIZE as libc::c_int {
+                // pbi_name at offset 64 (32B) holds untruncated name up to 31 chars
+                let full_name = c_str_from_bytes(&task_buf[64..96]);
+                if !full_name.is_empty() {
+                    name = full_name;
+                }
+                // ptinfo starts at offset 136: resident_size=+8 (144), total_user=+16 (152), total_system=+24 (160)
+                rss_bytes = u64::from_le_bytes(task_buf[144..152].try_into().expect("8B"));
+                let user_ticks = u64::from_le_bytes(task_buf[152..160].try_into().expect("8B"));
+                let sys_ticks = u64::from_le_bytes(task_buf[160..168].try_into().expect("8B"));
+                cpu_ns = Some(mach_ticks_to_nanos(user_ticks.saturating_add(sys_ticks)));
+            }
         }
 
         if !name.is_empty() {
@@ -261,6 +282,14 @@ pub fn read_all_procs() -> Vec<RawProc> {
                 cpu_ns,
             });
         }
+    }
+
+    if buf.capacity() <= 4 * 1024 * 1024
+        && let Some(pool) = PROC_BUF.get()
+        && let Ok(mut slot) = pool.try_lock()
+        && slot.capacity() < buf.capacity()
+    {
+        *slot = buf;
     }
 
     out
@@ -415,12 +444,16 @@ pub fn descendants(root: i32, all: &[RawProc]) -> Vec<i32> {
     result
 }
 
+const META_NEG_TTL: Duration = Duration::from_secs(60);
+const MAX_META_ENTRIES: usize = 1024;
+const MAX_ICON_ENTRIES: usize = 256;
+
 struct ProcState {
     groups: Vec<ProcGroup>,
     last_cpu: HashMap<i32, u64>,
     pid_cpu: HashMap<i32, f64>,
     last_ts: Option<Instant>,
-    meta: HashMap<String, (String, Option<String>)>,
+    meta: HashMap<String, (String, Option<String>, Instant)>,
     icons: HashMap<String, Option<Vec<u8>>>,
 }
 
@@ -483,73 +516,115 @@ impl ProcessMonitor {
     }
 
     /// Runs one synchronous sample pass (zero subprocesses).
+    /// Runs all `proc_pidpath` / Info.plist lookups outside `self.state` so `/api/procs`
+    /// readers never contend with metadata cache misses.
     pub fn sample_now(&self) {
-        let all = read_all_procs();
-        let now = Instant::now();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let elapsed = st
-            .last_ts
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
-            .unwrap_or(0.0);
-        st.last_ts = Some(now);
-
-        let mut cpu_now: HashMap<i32, u64> = HashMap::with_capacity(all.len());
-        let mut pid_cpu: HashMap<i32, f64> = HashMap::with_capacity(all.len());
-        // key = lowercase name; value = (display_name, count, cpu, mem_bytes, locked, sample_pid)
-        let mut acc: HashMap<String, (String, usize, f64, u64, bool, i32)> = HashMap::new();
-
-        for p in &all {
-            let mut cpu = 0.0f64;
-            if let Some(ns) = p.cpu_ns {
-                cpu_now.insert(p.pid, ns);
-                if elapsed > 0.0
-                    && let Some(&prev_ns) = st.last_cpu.get(&p.pid)
-                {
-                    let delta_sec = ns.saturating_sub(prev_ns) as f64 / 1e9;
-                    cpu = (delta_sec / elapsed / self.cores * 100.0).max(0.0);
-                }
-            }
-            pid_cpu.insert(p.pid, cpu);
-
-            let locked = p.pid == 0
-                || p.pid == self.self_pid
-                || is_protected_name(&p.name)
-                || p.uid != self.self_uid;
-            let key = p.name.to_ascii_lowercase();
-            acc.entry(key)
-                .and_modify(|e| {
-                    e.1 += 1;
-                    e.2 += cpu;
-                    e.3 = e.3.saturating_add(p.rss_bytes);
-                    e.4 = e.4 || locked;
-                })
-                .or_insert_with(|| (p.name.clone(), 1, cpu, p.rss_bytes, locked, p.pid));
+        struct PendingGroup {
+            key: String,
+            name: String,
+            count: usize,
+            cpu: f64,
+            mem: u64,
+            locked: bool,
+            cached: Option<(String, bool)>,
         }
 
-        st.last_cpu = cpu_now;
-        st.pid_cpu = pid_cpu;
+        let all = read_all_procs();
+        let now = Instant::now();
+        let (pending, missing) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let elapsed = st
+                .last_ts
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+                .unwrap_or(0.0);
+            st.last_ts = Some(now);
 
-        let mut groups: Vec<ProcGroup> = Vec::with_capacity(acc.len());
-        for (key, (name, count, cpu, mem, locked, sample_pid)) in acc {
-            let (title, has_icon) = match st.meta.get(&key) {
-                Some((t, Some(_))) => (t.clone(), true),
-                _ => {
-                    let path = proc_image_path(sample_pid);
-                    let title = bundle_title(&name, path.as_deref());
-                    let has = path.is_some();
-                    if has {
-                        st.meta.insert(key, (title.clone(), path));
+            let mut cpu_now: HashMap<i32, u64> = HashMap::with_capacity(all.len());
+            let mut pid_cpu: HashMap<i32, f64> = HashMap::with_capacity(all.len());
+            // key = lowercase name; value = (display_name, count, cpu, mem_bytes, locked, sample_pid)
+            let mut acc: HashMap<String, (String, usize, f64, u64, bool, i32)> = HashMap::new();
+
+            for p in &all {
+                let mut cpu = 0.0f64;
+                if let Some(ns) = p.cpu_ns {
+                    cpu_now.insert(p.pid, ns);
+                    if elapsed > 0.0
+                        && let Some(&prev_ns) = st.last_cpu.get(&p.pid)
+                    {
+                        let delta_sec = ns.saturating_sub(prev_ns) as f64 / 1e9;
+                        cpu = (delta_sec / elapsed / self.cores * 100.0).max(0.0);
                     }
-                    (title, has)
                 }
+                pid_cpu.insert(p.pid, cpu);
+
+                let locked = p.pid == 0
+                    || p.pid == self.self_pid
+                    || is_protected_name(&p.name)
+                    || p.uid != self.self_uid;
+                let key = p.name.to_ascii_lowercase();
+                acc.entry(key)
+                    .and_modify(|e| {
+                        e.1 += 1;
+                        e.2 += cpu;
+                        e.3 = e.3.saturating_add(p.rss_bytes);
+                        e.4 = e.4 || locked;
+                    })
+                    .or_insert_with(|| (p.name.clone(), 1, cpu, p.rss_bytes, locked, p.pid));
+            }
+
+            st.last_cpu = cpu_now;
+            st.pid_cpu = pid_cpu;
+
+            let mut pending = Vec::with_capacity(acc.len());
+            let mut missing: Vec<(String, String, i32)> = Vec::new();
+            for (key, (name, count, cpu, mem, locked, sample_pid)) in acc {
+                let cached = match st.meta.get(&key) {
+                    Some((t, Some(_), _)) => Some((t.clone(), true)),
+                    Some((t, None, at)) if now.saturating_duration_since(*at) < META_NEG_TTL => {
+                        Some((t.clone(), false))
+                    }
+                    _ => {
+                        missing.push((key.clone(), name.clone(), sample_pid));
+                        None
+                    }
+                };
+                pending.push(PendingGroup {
+                    key,
+                    name,
+                    count,
+                    cpu,
+                    mem,
+                    locked,
+                    cached,
+                });
+            }
+            (pending, missing)
+        };
+
+        let mut resolved: HashMap<String, (String, Option<String>)> =
+            HashMap::with_capacity(missing.len());
+        for (key, name, sample_pid) in missing {
+            let path = proc_image_path(sample_pid);
+            let title = bundle_title(&name, path.as_deref());
+            resolved.insert(key, (title, path));
+        }
+
+        let mut groups: Vec<ProcGroup> = Vec::with_capacity(pending.len());
+        for item in pending {
+            let (title, has_icon) = match item.cached {
+                Some(hit) => hit,
+                None => match resolved.get(&item.key) {
+                    Some((t, path)) => (t.clone(), path.is_some()),
+                    None => (item.name.clone(), false),
+                },
             };
             groups.push(ProcGroup {
-                name,
+                name: item.name,
                 title,
-                count,
-                cpu: round1(cpu),
-                mem_mb: (mem as f64 / 1_048_576.0).round(),
-                locked,
+                count: item.count,
+                cpu: round1(item.cpu),
+                mem_mb: (item.mem as f64 / 1_048_576.0).round(),
+                locked: item.locked,
                 has_icon,
             });
         }
@@ -558,25 +633,47 @@ impl ProcessMonitor {
                 .total_cmp(&a.cpu)
                 .then_with(|| b.mem_mb.total_cmp(&a.mem_mb))
         });
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !resolved.is_empty() {
+            if st.meta.len().saturating_add(resolved.len()) > MAX_META_ENTRIES {
+                st.meta.clear();
+            }
+            for (key, (title, path)) in resolved {
+                st.meta.insert(key, (title, path, now));
+            }
+        }
         st.groups = groups;
     }
 
     /// Spawns the event-driven demand loop (blocks on `Notify` when idle: 0 wakeups/s).
+    /// Runs `sysctl`/`proc_pidinfo` scans inside `spawn_blocking` so Tokio workers stay free.
     pub fn spawn(self: &Arc<Self>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 if !me.active() {
-                    {
+                    let released = {
                         let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.last_ts.is_some() {
-                            st.last_cpu.clear();
-                            st.pid_cpu.clear();
+                            st.last_cpu = HashMap::new();
+                            st.pid_cpu = HashMap::new();
                             st.last_ts = None;
-                            st.groups.clear();
+                            st.groups = Vec::new();
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if released {
+                        release_proc_buf();
                     }
-                    me.wake.notified().await;
+                    let notified = me.wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !me.active() {
+                        notified.await;
+                    }
                     continue;
                 }
                 let cold = me
@@ -586,11 +683,13 @@ impl ProcessMonitor {
                     .last_ts
                     .is_none();
                 if cold {
-                    me.sample_now();
+                    let m = Arc::clone(&me);
+                    let _ = tokio::task::spawn_blocking(move || m.sample_now()).await;
                     tokio::time::sleep(Duration::from_millis(700)).await;
                 }
                 if me.active() {
-                    me.sample_now();
+                    let m = Arc::clone(&me);
+                    let _ = tokio::task::spawn_blocking(move || m.sample_now()).await;
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -639,20 +738,27 @@ impl ProcessMonitor {
         });
 
         let key = name.to_ascii_lowercase();
-        let title = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((t, Some(_))) = st.meta.get(&key) {
-                t.clone()
-            } else if let Some(pid) = first_pid {
-                let path = proc_image_path(pid);
-                let t = bundle_title(name, path.as_deref());
-                if path.is_some() {
-                    st.meta.insert(key, (t.clone(), path));
+        let cached_title = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.meta
+                .get(&key)
+                .and_then(|(t, path, _)| path.as_ref().map(|_| t.clone()))
+        };
+        let title = match cached_title {
+            Some(t) => t,
+            None => match first_pid {
+                Some(pid) => {
+                    let path = proc_image_path(pid);
+                    let t = bundle_title(name, path.as_deref());
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.meta.len() >= MAX_META_ENTRIES {
+                        st.meta.clear();
+                    }
+                    st.meta.insert(key, (t.clone(), path, Instant::now()));
+                    t
                 }
-                t
-            } else {
-                name.to_string()
-            }
+                None => name.to_string(),
+            },
         };
 
         let group_locked = is_protected_name(name)
@@ -796,23 +902,29 @@ impl ProcessMonitor {
     /// Returns a 64px PNG icon for `name` (cached in-memory, native `ImageIO`, zero `sips`/`plutil`).
     pub fn icon(&self, name: &str) -> Option<Vec<u8>> {
         let key = name.to_ascii_lowercase();
-        let path = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cached_path = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = st.icons.get(&key) {
                 return cached.clone();
             }
-            if let Some((_, Some(p))) = st.meta.get(&key) {
-                Some(p.clone())
-            } else {
+            st.meta.get(&key).and_then(|(_, p, _)| p.clone())
+        };
+        let path = match cached_path {
+            Some(p) => Some(p),
+            None => {
+                // Run process scan outside `self.state` mutex so `/api/procs` never stalls.
                 let all = read_all_procs();
                 let found = all
                     .iter()
                     .find(|p| p.name.eq_ignore_ascii_case(name))
                     .and_then(|p| proc_image_path(p.pid));
-                if let Some(ref p) = found {
-                    let t = bundle_title(name, Some(p));
-                    st.meta.insert(key.clone(), (t, Some(p.clone())));
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.meta.len() >= MAX_META_ENTRIES {
+                    st.meta.clear();
                 }
+                let t = bundle_title(name, found.as_deref());
+                st.meta
+                    .insert(key.clone(), (t, found.clone(), Instant::now()));
                 found
             }
         };
@@ -823,8 +935,26 @@ impl ProcessMonitor {
         let png = icons::bundle_icon_png(bundle_path, 64, false);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if png.is_some() {
+            if st.icons.len() >= MAX_ICON_ENTRIES {
+                st.icons.clear();
+            }
             st.icons.insert(key, png.clone());
         }
         png
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_process_names_match_case_insensitively() {
+        assert!(is_protected_name("kernel_task"));
+        assert!(is_protected_name("WindowServer"));
+        assert!(is_protected_name("windowserver"));
+        assert!(is_protected_name("LAUNCHD"));
+        assert!(!is_protected_name("Google Chrome"));
+        assert!(!is_protected_name("Code"));
     }
 }

@@ -564,8 +564,10 @@ impl SessionMonitor {
         let claude_dir = self.home_dir.join(".claude");
         let sessions_dir = claude_dir.join("sessions");
         let Ok(entries) = fs::read_dir(&sessions_dir) else {
+            title_cache.clear();
             return;
         };
+        let mut active_titles: HashSet<PathBuf> = HashSet::new();
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -598,7 +600,7 @@ impl SessionMonitor {
                 let raw = if from_name {
                     clean_title(Some(&name))
                 } else {
-                    self.read_claude_title(title_cache, &claude_dir, cwd, &sid)
+                    self.read_claude_title(title_cache, &mut active_titles, &claude_dir, cwd, &sid)
                 };
                 raw.filter(|t| t != &project)
             } else {
@@ -637,11 +639,13 @@ impl SessionMonitor {
                 activity_id: None,
             });
         }
+        title_cache.retain(|k, _| active_titles.contains(k));
     }
 
     fn read_claude_title(
         &self,
         cache: &mut HashMap<PathBuf, TitleCacheEntry>,
+        active_titles: &mut HashSet<PathBuf>,
         claude_dir: &Path,
         cwd: &str,
         session_id: &str,
@@ -654,6 +658,7 @@ impl SessionMonitor {
             .join("projects")
             .join(folder)
             .join(format!("{session_id}.jsonl"));
+        active_titles.insert(path.clone());
         let meta = fs::metadata(&path).ok()?;
         let len = meta.len();
         let mtime_ms = meta.modified().map(system_time_to_epoch_ms).unwrap_or(0);
@@ -704,6 +709,13 @@ impl SessionMonitor {
             }
         }
         let res = custom.clone().or_else(|| ai.clone());
+        const MAX_CLAUDE_TITLES: usize = 256;
+        if cache.len() >= MAX_CLAUDE_TITLES && !cache.contains_key(&path) {
+            cache.retain(|k, _| active_titles.contains(k));
+            if cache.len() >= MAX_CLAUDE_TITLES {
+                cache.clear();
+            }
+        }
         cache.insert(
             path,
             TitleCacheEntry {
@@ -1042,6 +1054,7 @@ impl SessionMonitor {
 }
 
 fn read_conversation_messages(path: &Path) -> Vec<Value> {
+    const MAX_MESSAGES: usize = 30;
     let Ok(meta) = fs::metadata(path) else {
         return Vec::new();
     };
@@ -1053,15 +1066,29 @@ fn read_conversation_messages(path: &Path) -> Vec<Value> {
     if f.seek(SeekFrom::Start(start)).is_err() {
         return Vec::new();
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity((len - start) as usize);
     if f.read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&buf);
-    let skip = usize::from(start > 0);
-    let mut msgs = Vec::new();
-    for line in text.split('\n').skip(skip) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+    // When reading from mid-file, skip the partial leading line before scanning backwards.
+    let slice = if start > 0 {
+        match text.find('\n') {
+            Some(i) => &text[i + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        text.as_ref()
+    };
+    let mut msgs = Vec::with_capacity(MAX_MESSAGES);
+    for line in slice.rsplit('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || (!trimmed.contains("\"user\"") && !trimmed.contains("\"assistant\""))
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
         let role = match str_prop(&v, "type") {
@@ -1095,13 +1122,46 @@ fn read_conversation_messages(path: &Path) -> Vec<Value> {
                 msg_text
             };
             msgs.push(json!({ "role": role, "text": capped, "at": at }));
+            if msgs.len() >= MAX_MESSAGES {
+                break;
+            }
         }
     }
-    if msgs.len() > 30 {
-        msgs.drain(0..msgs.len() - 30);
-    }
+    msgs.reverse();
     msgs
 }
 
 #[allow(dead_code)]
 fn _touch_system_time(_: SystemTime) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_conversation_messages_reverse_scan_matches_last_30_in_order() {
+        let dir = std::env::temp_dir().join(format!("pb-sess-rev-{}", pb_config::new_token()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        let mut lines = String::new();
+        for i in 0..60 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            // Mix non-message noise records between messages
+            lines.push_str(&format!("{{\"type\":\"progress\",\"step\":{i}}}\n"));
+            lines.push_str(&format!(
+                "{{\"type\":\"{role}\",\"timestamp\":\"2026-01-01T00:00:{:02}Z\",\"message\":{{\"content\":\"msg-{i}\"}}}}\n",
+                i % 60
+            ));
+        }
+        fs::write(&file, lines).unwrap();
+        let msgs = read_conversation_messages(&file);
+        assert_eq!(msgs.len(), 30);
+        for (idx, m) in msgs.iter().enumerate() {
+            let orig = 30 + idx;
+            let expected_role = if orig % 2 == 0 { "user" } else { "assistant" };
+            assert_eq!(m["role"], expected_role);
+            assert_eq!(m["text"], format!("msg-{orig}"));
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+}

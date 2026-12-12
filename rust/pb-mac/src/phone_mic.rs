@@ -20,7 +20,7 @@ pub struct PhoneMicState {
 
 impl PhoneMicState {
     pub fn new(config: Arc<pb_config::ConfigStore>) -> Arc<Self> {
-        let (live, _) = config.get_live();
+        let (live, _) = config.get_cached();
         let start_muted = live
             .get("phoneMic")
             .and_then(|m| m.get("startMuted"))
@@ -47,7 +47,7 @@ impl PhoneMicState {
 
     /// Exact port of `PhoneMic.Status()` on macOS (`PhoneMic.cs:108-125`).
     pub fn status_json(&self) -> Value {
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
         let enabled = live
             .get("phoneMic")
             .and_then(|m| m.get("enabled"))

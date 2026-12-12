@@ -123,28 +123,37 @@ impl ApprovalStore {
     }
 
     pub fn snapshot(&self) -> Vec<Approval> {
-        let now = now_epoch_ms();
-        let (live, _) = self.config.get_live();
-        let share_wb_titles = live
-            .get("workBuddy")
-            .and_then(|w| w.get("shareSessionTitles"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
         let g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return Vec::new();
+        }
+        let now = now_epoch_ms();
         let mut items: Vec<Approval> = g
             .values()
             .map(|p| p.approval.clone())
             .filter(|a| a.expires_at > now)
-            .map(|mut a| {
-                if a.source == "WorkBuddy"
-                    && !share_wb_titles
-                    && let Some(ref plain) = a.untitled_project
-                {
-                    a.project = plain.clone();
-                }
-                a
-            })
             .collect();
+        drop(g);
+        if items.is_empty() {
+            return items;
+        }
+        if items.iter().any(|a| a.source == "WorkBuddy") {
+            let (live, _) = self.config.get_cached();
+            let share_wb_titles = live
+                .get("workBuddy")
+                .and_then(|w| w.get("shareSessionTitles"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !share_wb_titles {
+                for a in &mut items {
+                    if a.source == "WorkBuddy"
+                        && let Some(ref plain) = a.untitled_project
+                    {
+                        a.project = plain.clone();
+                    }
+                }
+            }
+        }
         items.sort_by_key(|a| a.created_at);
         items
     }

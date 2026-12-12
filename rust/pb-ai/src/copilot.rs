@@ -379,7 +379,7 @@ impl CopilotApprovals {
         timeout_sec: i32,
         cancel_rx: watch::Receiver<bool>,
     ) {
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
         let claude = live.get("claude");
         let phone_approvals = claude
             .and_then(|c| c.get("phoneApprovals"))

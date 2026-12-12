@@ -13,9 +13,171 @@ use std::time::{Duration, Instant};
 
 use axum::Extension;
 use axum::serve::ListenerExt;
-use axum_server::tls_rustls::RustlsConfig;
+use axum_server::accept::{TcpConfigAcceptor, TcpKeepaliveConfig, TcpSocketConfig};
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use tokio::sync::{oneshot, watch};
 use units::pb_gate::{ListenerCtx, ListenerKind};
+
+fn build_tokio_runtime() -> tokio::runtime::Runtime {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
+        .thread_keep_alive(Duration::from_secs(15))
+        .enable_all()
+        .build()
+        .expect("build tokio runtime")
+}
+
+/// Zero-wakeup macOS `kqueue` watcher on `config_dir` so external edits to `config.json`
+/// wake all event-driven monitors immediately without polling timers.
+#[cfg(target_os = "macos")]
+fn spawn_config_dir_watcher(
+    config_dir: PathBuf,
+    config_store: Arc<pb_config::ConfigStore>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use tokio::io::unix::AsyncFd;
+
+    let open_evtonly = |p: &std::path::Path| -> Option<OwnedFd> {
+        let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `O_EVTONLY` opens a descriptor solely for `kqueue` vnode event delivery.
+        let raw = unsafe { libc::open(c.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+        if raw < 0 {
+            None
+        } else {
+            // SAFETY: `raw >= 0` is a freshly opened owned descriptor.
+            Some(unsafe { OwnedFd::from_raw_fd(raw) })
+        }
+    };
+    let register_vnode = |kq: i32, fd: &OwnedFd, fflags: u32| -> bool {
+        let change = libc::kevent {
+            ident: fd.as_raw_fd() as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: registers a single `EVFILT_VNODE` filter on `fd` with `kq`.
+        unsafe { libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0 }
+    };
+
+    let Some(dir_fd) = open_evtonly(&config_dir) else {
+        return;
+    };
+
+    // SAFETY: `kqueue()` allocates a new kernel event queue descriptor.
+    let kq_raw = unsafe { libc::kqueue() };
+    if kq_raw < 0 {
+        return;
+    }
+    // SAFETY: `kq_raw >= 0` is a freshly created owned kqueue descriptor.
+    let kq_fd = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+    // SAFETY: set `FD_CLOEXEC` and `O_NONBLOCK` on our owned kqueue descriptor.
+    unsafe {
+        let flags = libc::fcntl(kq_fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(kq_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        libc::fcntl(kq_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    let dir_flags = libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME | libc::NOTE_ATTRIB;
+    let file_flags = dir_flags | libc::NOTE_DELETE;
+    if !register_vnode(kq_fd.as_raw_fd(), &dir_fd, dir_flags) {
+        return;
+    }
+    let mut file_fd = open_evtonly(config_store.path());
+    if let Some(ref f) = file_fd {
+        let _ = register_vnode(kq_fd.as_raw_fd(), f, file_flags);
+    }
+
+    // SAFETY: `kq_fd` is an exclusively owned `OwnedFd` that remains valid for the lifetime of `async_kq`.
+    let Ok(async_kq) = (unsafe { AsyncFd::register(kq_fd) }) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _keep_dir = dir_fd;
+        let mut last_ticks = config_store.cached_version();
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let mut guard = tokio::select! {
+                res = async_kq.readable() => match res {
+                    Ok(g) => g,
+                    Err(_) => break,
+                },
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let mut ev = libc::kevent {
+                ident: 0,
+                filter: 0,
+                flags: 0,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let mut got = false;
+            let mut file_touched = false;
+            let mut rebind_file = false;
+            let cur_file_ident = file_fd.as_ref().map(|f| f.as_raw_fd() as usize);
+            loop {
+                // SAFETY: non-blocking poll (`zero` timeout) draining pending vnode events.
+                let n = unsafe {
+                    libc::kevent(
+                        async_kq.get_ref().as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        &mut ev,
+                        1,
+                        &zero,
+                    )
+                };
+                if n > 0 {
+                    got = true;
+                    if Some(ev.ident) == cur_file_ident {
+                        file_touched = true;
+                        if (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME)) != 0 {
+                            rebind_file = true;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            guard.clear_ready();
+            if rebind_file || file_fd.is_none() {
+                file_fd = open_evtonly(config_store.path());
+                if let Some(ref f) = file_fd {
+                    let _ = register_vnode(async_kq.get_ref().as_raw_fd(), f, file_flags);
+                }
+            }
+            if got {
+                let ticks = pb_config::paths::file_mtime_dotnet_ticks(config_store.path());
+                if file_touched || ticks != last_ticks {
+                    last_ticks = ticks;
+                    config_store.notify_changed();
+                }
+            }
+        }
+    });
+}
 
 /// Touches `RUST_ANYTHING_FALLBACK_LOG` if set so `rust-anything app replay`
 /// records a 0.0% fallback rate for this standalone Rust binary.
@@ -142,6 +304,12 @@ async fn run_server(
         .persist_generated()
         .map_err(|e| format!("Cannot persist settings: {e}"))?;
     let (live, _) = config_store.get_live();
+    #[cfg(target_os = "macos")]
+    spawn_config_dir_watcher(
+        config_dir.clone(),
+        config_store.clone(),
+        shutdown_rx.clone(),
+    );
 
     let cli_port = args
         .iter()
@@ -184,10 +352,20 @@ async fn run_server(
     let prepare = |socket: std::net::TcpListener| {
         let (cfg, _) = tls.as_ref().map_err(|err| *err)?;
         socket.set_nonblocking(true).map_err(|_| "failed")?;
-        axum_server::from_tcp_rustls(socket, RustlsConfig::from_config(cfg.clone())).map_err(|e| {
-            eprintln!("TLS listener setup failed: {e}");
-            "failed"
-        })
+        let tcp_cfg = TcpSocketConfig::new().nodelay(true).keepalive(
+            TcpKeepaliveConfig::new()
+                .time(Duration::from_secs(30))
+                .interval(Duration::from_secs(10))
+                .retries(3),
+        );
+        let acceptor = RustlsAcceptor::new(RustlsConfig::from_config(cfg.clone()))
+            .acceptor(TcpConfigAcceptor::new(tcp_cfg));
+        axum_server::from_tcp(socket)
+            .map(|srv| srv.acceptor(acceptor))
+            .map_err(|e| {
+                eprintln!("TLS listener setup failed: {e}");
+                "failed"
+            })
     };
     let lan = if !lan_enabled {
         Ok(None)
@@ -299,6 +477,10 @@ async fn run_server(
         media_mon.set_on_change(Arc::new(move || poke.notify_waiters()));
     }
     let privacy_mon = pb_mac::privacy::PrivacyMonitor::new(config_store.clone());
+    {
+        let poke = state_poke.clone();
+        privacy_mon.set_on_change(Arc::new(move || poke.notify_waiters()));
+    }
     let spectrum_mon = pb_mac::spectrum::SpectrumAnalyzer::new(config_store.clone());
     let ping_mon = pb_mac::ping::PingMonitor::new(config_store.clone());
     ping_mon.spawn();
@@ -485,6 +667,7 @@ async fn run_server(
     };
     let on_saved: Option<Arc<dyn Fn() + Send + Sync>> = {
         let clip_w = clipboard_bridge.clone();
+        let bridge_w = bridge_stream.clone();
         let poke_w = state_poke.clone();
         let changed = gate.changed.clone();
         let gh_w = github_monitor.clone();
@@ -498,6 +681,7 @@ async fn run_server(
             if let Some(ref c) = clip_w {
                 c.wake_poll();
             }
+            bridge_w.wake_waiters();
             gh_w.warm_if_enabled();
             q_w.warm_if_enabled();
             photos_w.settings_saved();
@@ -756,10 +940,7 @@ fn main() {
     let restart_requested = Arc::new(AtomicBool::new(false));
 
     if !use_menubar {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("build tokio runtime");
+        let rt = build_tokio_runtime();
         if let Err(error) = rt.block_on(run_server(
             args.clone(),
             shutdown_tx,
@@ -799,10 +980,7 @@ fn main() {
     let server_thread = std::thread::Builder::new()
         .name("phonebox-server".to_string())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("build tokio runtime");
+            let rt = build_tokio_runtime();
             if let Err(error) = rt.block_on(run_server(
                 server_args,
                 shutdown_tx_bg,
@@ -836,7 +1014,7 @@ fn main() {
             config_dir: handles.config_dir,
             listener_status: Arc::new(move || handles.listeners.summary()),
             phone_via: Arc::new(move || {
-                let connected = adb.snapshot().connected || handles.phones.usb_connected();
+                let connected = adb.is_connected() || handles.phones.usb_connected();
                 approvals.link_via(connected).map(str::to_string)
             }),
             on_restart: Arc::new(move || {

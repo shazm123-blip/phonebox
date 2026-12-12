@@ -14,6 +14,7 @@ pub mod github_stars;
 pub mod grok_quota;
 pub mod hooks;
 pub mod http_client;
+pub mod http_pool;
 pub mod quotas;
 pub mod sessions;
 pub mod time_util;

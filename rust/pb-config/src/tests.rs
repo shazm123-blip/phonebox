@@ -100,3 +100,61 @@ fn invalid_json_error_matches_dotnet_system_text_json() {
         "'@' is an invalid start of a value. Path: $ | LineNumber: 1 | BytePositionInLine: 7."
     );
 }
+
+#[test]
+fn rwlock_cache_change_hooks_and_post_save_cache_population() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tmp = std::env::temp_dir().join(format!(
+        "pb-cfg-p3a-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp).expect("mkdir");
+    let path = tmp.join("config.json");
+    fs::write(&path, r#"{"port":8787}"#).expect("seed");
+
+    let store = Arc::new(ConfigStore::new(path.clone()));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let hook: Arc<ChangeHook> = Arc::new(move || {
+        hits_c.fetch_add(1, Ordering::SeqCst);
+    });
+    store.add_change_hook(Arc::downgrade(&hook));
+
+    let (cfg0, ver0) = store.get_cached();
+    assert_eq!(cfg0.get("port").and_then(Value::as_u64), Some(8787));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Concurrent RwLock cache hits return the same Arc pointer
+    let (cfg0_b, ver0_b) = store.get_cached();
+    assert_eq!(ver0, ver0_b);
+    assert!(Arc::ptr_eq(&cfg0, &cfg0_b));
+
+    // save_settings populates cache in place and notifies hooks
+    let seq_before = store.change_seq();
+    let new_ver = store
+        .save_settings(r#"{"port":8790}"#, Some(ver0), &[8787])
+        .expect("save_settings succeeds");
+    assert!(store.change_seq() > seq_before);
+    assert!(hits.load(Ordering::SeqCst) >= 1);
+
+    let (cfg1, ver1) = store.get_cached();
+    assert_eq!(ver1, new_ver);
+    assert_eq!(cfg1.get("port").and_then(Value::as_u64), Some(8790));
+
+    // touch bumps version and notifies hooks
+    let hits_before_touch = hits.load(Ordering::SeqCst);
+    let _ = store.touch();
+    assert!(hits.load(Ordering::SeqCst) > hits_before_touch);
+
+    // Dropped weak hook is pruned cleanly
+    drop(hook);
+    let hits_after_drop = hits.load(Ordering::SeqCst);
+    store.notify_changed();
+    assert_eq!(hits.load(Ordering::SeqCst), hits_after_drop);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

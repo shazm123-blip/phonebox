@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -145,6 +145,7 @@ pub async fn transport_request(serial: &str, sub_cmd: &str) -> Result<String, St
         .await
         .map_err(|_| "adb connect timeout".to_string())?
         .map_err(|e| format!("adb connect: {e}"))?;
+    let _ = stream.set_nodelay(true);
     send_command(&mut stream, &format!("host:transport:{serial}")).await?;
     send_command(&mut stream, sub_cmd).await?;
     let mut out = Vec::new();
@@ -159,6 +160,7 @@ pub async fn set_reverse_forward(serial: &str, usb_port: u16) -> Result<(), Stri
         .await
         .map_err(|_| "adb connect timeout".to_string())?
         .map_err(|e| format!("adb connect: {e}"))?;
+    let _ = stream.set_nodelay(true);
     send_command(&mut stream, &format!("host:transport:{serial}")).await?;
     send_command(
         &mut stream,
@@ -187,9 +189,13 @@ pub struct AdbSnapshot {
     pub app_missing: Vec<String>,
 }
 
+const ADB_CACHE_TTL: Duration = Duration::from_secs(15);
+
 struct CachedAdb {
     configured: Option<String>,
     found: Option<PathBuf>,
+    found_str: Option<String>,
+    checked_at: Option<Instant>,
 }
 
 /// Event-driven ADB tracker maintaining `AdbSnapshot` with zero periodic subprocesses.
@@ -210,6 +216,8 @@ impl AdbTracker {
             cached_adb: Mutex::new(CachedAdb {
                 configured: None,
                 found: None,
+                found_str: None,
+                checked_at: None,
             }),
             recheck: Notify::new(),
         });
@@ -224,23 +232,36 @@ impl AdbTracker {
     }
 
     pub fn resolve_adb(&self) -> Option<String> {
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
         let configured = live
             .get("adbPath")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let mut cache = self.cached_adb.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.configured == configured
-            && let Some(ref p) = cache.found
-            && p.is_file()
+        let now = Instant::now();
         {
-            return Some(p.to_string_lossy().into_owned());
+            let cache = self.cached_adb.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.configured == configured
+                && let Some(at) = cache.checked_at
+                && now.saturating_duration_since(at) < ADB_CACHE_TTL
+            {
+                return cache.found_str.clone();
+            }
         }
         let found = find_adb(configured.as_deref());
         let res = found.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let mut cache = self.cached_adb.lock().unwrap_or_else(|e| e.into_inner());
         cache.configured = configured;
         cache.found = found;
+        cache.found_str = res.clone();
+        cache.checked_at = Some(now);
         res
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connected
     }
 
     pub fn snapshot(&self) -> AdbSnapshot {
@@ -255,6 +276,10 @@ impl AdbTracker {
     }
 
     pub fn trigger_recheck(&self) {
+        self.cached_adb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checked_at = None;
         self.recheck.notify_one();
     }
 
@@ -269,6 +294,7 @@ impl AdbTracker {
                 let addr = adb_server_addr();
                 match TcpStream::connect(&addr).await {
                     Ok(mut stream) => {
+                        let _ = stream.set_nodelay(true);
                         backoff_secs = 2;
                         if send_command(&mut stream, "host:track-devices")
                             .await
@@ -305,19 +331,30 @@ impl AdbTracker {
     }
 
     fn clear_devices(&self) {
-        let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        snap.connected = false;
-        snap.devices.clear();
-        snap.unauthorized.clear();
-        snap.app_missing.clear();
-        let empty = HashSet::new();
-        self.usb.retain(&empty);
-        self.usb.attached(&empty);
+        let had_any = {
+            let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = snap.connected
+                || !snap.devices.is_empty()
+                || !snap.unauthorized.is_empty()
+                || !snap.app_missing.is_empty();
+            if changed {
+                snap.connected = false;
+                snap.devices.clear();
+                snap.unauthorized.clear();
+                snap.app_missing.clear();
+            }
+            changed
+        };
+        if had_any {
+            let empty = HashSet::new();
+            self.usb.retain(&empty);
+            self.usb.attached(&empty);
+        }
     }
 
     async fn handle_device_update(&self, payload: &str) {
         let (all_devices, unauthorized) = parse_devices_payload(payload);
-        let (live, _) = self.config.get_live();
+        let (live, _) = self.config.get_cached();
         let pinned_serial = live
             .get("deviceSerial")
             .and_then(|v| v.as_str())
@@ -405,7 +442,7 @@ impl AdbTracker {
         };
         let devices = {
             let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            let (live, _) = self.config.get_live();
+            let (live, _) = self.config.get_cached();
             let pinned = live
                 .get("deviceSerial")
                 .and_then(|v| v.as_str())

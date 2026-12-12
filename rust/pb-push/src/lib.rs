@@ -153,10 +153,17 @@ pub fn parse_webhook_body(
     }
 }
 
-/// Serializes any `serde::Serialize` value with `.NET`-compatible JSON escaping (UTF-16 astral surrogates & `\u00A0`).
+/// Serializes any `serde::Serialize` value directly to `.NET`-compatible JSON in a single pass
+/// (zero intermediate `serde_json::Value` DOM allocation, matching `to_dotnet_json(val, false, true)` byte-for-byte).
 pub fn to_api_json<T: Serialize>(value: &T) -> String {
-    let val = serde_json::to_value(value).unwrap_or(Value::Null);
-    pb_config::jsonc::to_dotnet_json(&val, false, true)
+    let mut buf = Vec::with_capacity(512);
+    let mut ser =
+        serde_json::Serializer::with_formatter(&mut buf, pb_config::jsonc::DotnetCompactFormatter);
+    if value.serialize(&mut ser).is_ok() {
+        String::from_utf8(buf).unwrap_or_else(|_| "null".to_string())
+    } else {
+        "null".to_string()
+    }
 }
 
 /// Shared by live subscribers only. History retains no encoded copies.
@@ -783,5 +790,46 @@ mod tests {
             seqs.push(next.event.seq);
         }
         assert_eq!(seqs, (1..=50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn dotnet_compact_formatter_matches_legacy_value_encoder_byte_for_byte() {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ParityFixture {
+            ascii: String,
+            html: String,
+            controls: String,
+            unicode_bmp: String,
+            unicode_astral: String,
+            separators: String,
+            nums: Vec<i64>,
+            floats: Vec<f64>,
+            flags: (bool, bool, Option<i32>),
+            nested: serde_json::Value,
+        }
+        let mut controls = String::new();
+        for b in 0u8..=0x1f {
+            controls.push(b as char);
+        }
+        controls.push('\x7f');
+        controls.push('\u{00a0}');
+        controls.push('\u{00ad}');
+        let fixture = ParityFixture {
+            ascii: "plain ASCII 0123456789 _-./:@".to_string(),
+            html: "<script>a & b > c 'quote' + \"dbl\" \\slash\\</script>".to_string(),
+            controls,
+            unicode_bmp: "中文测试 Ελληνικά café".to_string(),
+            unicode_astral: "rocket 🚀 smile 😀 party 🎉".to_string(),
+            separators: "line\u{2028}para\u{2029}end".to_string(),
+            nums: vec![i64::MIN, -1, 0, 1, 42, i64::MAX],
+            floats: vec![0.0, 1.5, -12.25, 99.9],
+            flags: (true, false, None),
+            nested: json!({"k<1>": ["v&2", {"emoji": "🎵"}], "empty": {}}),
+        };
+        let fast = to_api_json(&fixture);
+        let legacy =
+            pb_config::jsonc::to_dotnet_json(&serde_json::to_value(&fixture).unwrap(), false, true);
+        assert_eq!(fast, legacy);
     }
 }

@@ -1458,11 +1458,13 @@ impl MqttService {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             let mut wait = FIRST_WAIT;
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                cfg_wake.mark();
                 let cfg = {
                     let (live, _) = me.cfg.get_cached();
                     read_mqtt_config(&live)
@@ -1476,9 +1478,8 @@ impl MqttService {
                         g.error_kind = None;
                         g.live = None;
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                        _ = shutdown.changed() => { break; }
+                    if !cfg_wake.wait(&mut shutdown).await {
+                        break;
                     }
                     continue;
                 }

@@ -967,7 +967,8 @@ impl UpdateService {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            cleanup_old_updates(&me.updates_dir);
+            let updates_dir = me.updates_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || cleanup_old_updates(&updates_dir)).await;
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(20)) => {}
                 _ = shutdown.changed() => { return; }
@@ -976,7 +977,7 @@ impl UpdateService {
                 if *shutdown.borrow() {
                     break;
                 }
-                let need_check = {
+                let wait_ms = {
                     let g = me.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let now = now_epoch_ms();
                     let interval = if g
@@ -988,9 +989,12 @@ impl UpdateService {
                     } else {
                         CHECK_EVERY_MS
                     };
-                    g.last_check.is_none_or(|t| now - t >= interval)
+                    match g.last_check {
+                        Some(t) if now - t < interval => (interval - (now - t)).max(60_000) as u64,
+                        _ => 0,
+                    }
                 };
-                if need_check {
+                if wait_ms == 0 {
                     let _ = me.check_now().await;
                     let (auto, _) = me.read_update_cfg();
                     if auto {
@@ -999,9 +1003,10 @@ impl UpdateService {
                     if me.status(true).app_update {
                         me.spawn_prefetch_apk();
                     }
+                    continue;
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
                     _ = shutdown.changed() => { break; }
                 }
             }

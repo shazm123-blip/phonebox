@@ -24,7 +24,6 @@ pub const KLIPPER_DEFAULT_PORT: u16 = 7125;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
-const CONFIG_CHECK: Duration = Duration::from_secs(1);
 const POLL_EVERY: Duration = Duration::from_secs(5);
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(60);
@@ -864,14 +863,15 @@ impl KlipperMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                cfg_wake.mark();
                 me.reconcile(&shutdown);
-                tokio::select! {
-                    _ = tokio::time::sleep(CONFIG_CHECK) => {}
-                    _ = shutdown.changed() => { break; }
+                if !cfg_wake.wait(&mut shutdown).await {
+                    break;
                 }
             }
             let mut g = me.links.lock().unwrap_or_else(|e| e.into_inner());

@@ -3,10 +3,11 @@
 use super::{AgentSession, now_epoch_ms, pid_alive, system_time_to_epoch_ms};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -231,80 +232,135 @@ fn progress(root: &Path, id: &str, titles: bool, detail: bool) -> Option<Value> 
     (total > 0).then(|| json!({"done":done,"total":total,"current":current,"steps":steps}))
 }
 
+#[derive(Clone)]
+struct CachedTranscript {
+    mtime_ms: i64,
+    len: u64,
+    titles: bool,
+    found: bool,
+    cwd: Option<String>,
+    title: Option<String>,
+    /// `(timestamp_ms, ok)` from the last terminal event (only applied when `now - written >= 90_000`).
+    terminal: Option<(i64, bool)>,
+    started_at: i64,
+}
+
+fn transcript_cache() -> &'static Mutex<HashMap<PathBuf, CachedTranscript>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTranscript>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn transcript(path: &Path, now: i64, titles: bool) -> Option<AgentSession> {
     let id = path.file_stem()?.to_str()?;
     if !usable(id) || path.extension()? != "jsonl" {
         return None;
     }
-    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() {
         return None;
     }
-    let mut file = fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
     let written = system_time_to_epoch_ms(meta.modified().ok()?);
     if !(0..10_800_000).contains(&(now - written)) {
         return None;
     }
-    let offset = meta.len().saturating_sub(512 * 1024);
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut data = Vec::new();
-    file.take(512 * 1024).read_to_end(&mut data).ok()?;
-    let mut cwd = None;
-    let mut title = None;
-    let mut end = None;
-    let mut turn = false;
-    let mut found = false;
-    for line in data.rsplit(|&b| b == b'\n') {
-        if offset > 0 && line.as_ptr() == data.as_ptr() {
-            break;
-        }
-        let Ok(v) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        let Some(kind) = v["type"].as_str() else {
-            continue;
-        };
-        found = true;
-        if cwd.is_none() {
-            cwd = v["cwd"]
-                .as_str()
-                .map(leaf)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-        }
-        if titles && kind == "ai-title" && title.is_none() {
-            title = super::clean_title(v["aiTitle"].as_str());
-        }
-        if !turn
-            && matches!(
-                kind,
-                "acp-terminal-state" | "message" | "function_call" | "function_call_result"
-            )
-        {
-            turn = true;
-            if now - written >= 90_000
-                && let Some(at) = v["timestamp"].as_i64()
-            {
-                let at = if (1..100_000_000_000).contains(&at) {
-                    at * 1000
-                } else {
-                    at
+    let file_len = meta.len();
+
+    let parsed = {
+        let hit = transcript_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(path).cloned())
+            .filter(|c| c.mtime_ms == written && c.len == file_len && c.titles == titles);
+        if let Some(c) = hit {
+            c
+        } else {
+            let mut file = fs::File::open(path).ok()?;
+            let offset = file_len.saturating_sub(512 * 1024);
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut data = Vec::new();
+            file.take(512 * 1024).read_to_end(&mut data).ok()?;
+            let mut cwd = None;
+            let mut title = None;
+            let mut terminal = None;
+            let mut turn = false;
+            let mut found = false;
+            for line in data.rsplit(|&b| b == b'\n') {
+                if offset > 0 && line.as_ptr() == data.as_ptr() {
+                    break;
+                }
+                let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                    continue;
                 };
-                if kind == "acp-terminal-state" {
-                    end = Some((at, v["stopReason"] != "error"))
-                } else if kind == "message"
-                    && v["role"] == "assistant"
-                    && v["status"] == "incomplete"
+                let Some(kind) = v["type"].as_str() else {
+                    continue;
+                };
+                found = true;
+                if cwd.is_none() {
+                    cwd = v["cwd"]
+                        .as_str()
+                        .map(leaf)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+                if titles && kind == "ai-title" && title.is_none() {
+                    title = super::clean_title(v["aiTitle"].as_str());
+                }
+                if !turn
+                    && matches!(
+                        kind,
+                        "acp-terminal-state" | "message" | "function_call" | "function_call_result"
+                    )
                 {
-                    end = Some((at, false))
+                    turn = true;
+                    if let Some(at) = v["timestamp"].as_i64() {
+                        let at = if (1..100_000_000_000).contains(&at) {
+                            at * 1000
+                        } else {
+                            at
+                        };
+                        if kind == "acp-terminal-state" {
+                            terminal = Some((at, v["stopReason"] != "error"))
+                        } else if kind == "message"
+                            && v["role"] == "assistant"
+                            && v["status"] == "incomplete"
+                        {
+                            terminal = Some((at, false))
+                        }
+                    }
                 }
             }
+            let entry = CachedTranscript {
+                mtime_ms: written,
+                len: file_len,
+                titles,
+                found,
+                cwd,
+                title,
+                terminal,
+                started_at: meta
+                    .created()
+                    .map(system_time_to_epoch_ms)
+                    .unwrap_or(written),
+            };
+            if let Ok(mut g) = transcript_cache().lock() {
+                if g.len() >= 128 && !g.contains_key(path) {
+                    g.clear();
+                }
+                g.insert(path.to_path_buf(), entry.clone());
+            }
+            entry
         }
-    }
-    if !found {
+    };
+
+    if !parsed.found {
         return None;
     }
-    let project = title.or(cwd).unwrap_or_else(|| {
+    let end = if now - written >= 90_000 {
+        parsed.terminal
+    } else {
+        None
+    };
+    let project = parsed.title.or(parsed.cwd).unwrap_or_else(|| {
         path.parent()
             .and_then(Path::file_name)
             .unwrap_or_default()
@@ -320,10 +376,7 @@ fn transcript(path: &Path, now: i64, titles: bool) -> Option<AgentSession> {
         name: project.clone(),
         project,
         status: status.into(),
-        started_at: meta
-            .created()
-            .map(system_time_to_epoch_ms)
-            .unwrap_or(written),
+        started_at: parsed.started_at,
         since: end
             .map(|e| e.0)
             .filter(|t| *t <= written && *t > now - 10_800_000)

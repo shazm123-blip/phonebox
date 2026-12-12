@@ -445,22 +445,46 @@ pub fn wanted(cfg: &Map<String, Value>) -> (bool, bool) {
 struct PrivacyCache {
     snap: Option<PrivacySnapshot>,
     at: i64,
+    want_mic: bool,
+    want_cam: bool,
+    refreshing: bool,
 }
 
-/// Demand-cached privacy monitor (2 s TTL when wanted, zero work when unneeded).
+type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Non-blocking demand-cached privacy monitor (2 s TTL when wanted, zero work when unneeded).
+///
+/// Never blocks `/api/state` or Tokio worker threads on CoreAudio / CoreMediaIO IPC; only probes
+/// the specific sensor(s) (`mic` and/or `camera`) currently requested by enabled widgets or rules.
 pub struct PrivacyMonitor {
     config: Arc<pb_config::ConfigStore>,
-    cache: Mutex<PrivacyCache>,
+    cache: Arc<Mutex<PrivacyCache>>,
+    on_change: Arc<Mutex<Option<ChangeCallback>>>,
 }
 
 impl PrivacyMonitor {
     pub fn new(config: Arc<pb_config::ConfigStore>) -> Arc<Self> {
         Arc::new(Self {
             config,
-            cache: Mutex::new(PrivacyCache { snap: None, at: 0 }),
+            cache: Arc::new(Mutex::new(PrivacyCache {
+                snap: None,
+                at: 0,
+                want_mic: false,
+                want_cam: false,
+                refreshing: false,
+            })),
+            on_change: Arc::new(Mutex::new(None)),
         })
     }
 
+    pub fn set_on_change(&self, cb: ChangeCallback) {
+        if let Ok(mut slot) = self.on_change.lock() {
+            *slot = Some(cb);
+        }
+    }
+
+    /// Returns the last cached privacy reading immediately (never blocks) and kicks off a
+    /// single-flight background probe when stale.
     pub fn snapshot(&self) -> Option<PrivacySnapshot> {
         let (cfg, _) = self.config.get_cached();
         let (want_mic, want_cam) = wanted(&cfg);
@@ -468,26 +492,66 @@ impl PrivacyMonitor {
             let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             st.snap = None;
             st.at = 0;
+            st.want_mic = false;
+            st.want_cam = false;
             return None;
         }
         let now = monotonic_ms();
-        {
-            let st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if st.at != 0 && now - st.at < 2_000 {
+        let cached = {
+            let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let same_scope = st.want_mic == want_mic && st.want_cam == want_cam;
+            if st.refreshing || (same_scope && st.at != 0 && now - st.at < 2_000) {
                 return st.snap.clone();
             }
-        }
-        let (mic_apps, camera_apps) = probe_privacy();
-        let snap = PrivacySnapshot {
-            mic: Some(!mic_apps.is_empty()),
-            camera: Some(!camera_apps.is_empty()),
-            mic_apps,
-            camera_apps,
+            st.refreshing = true;
+            st.snap.clone()
         };
-        let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        st.snap = Some(snap.clone());
-        st.at = monotonic_ms();
-        Some(snap)
+
+        let cache = Arc::clone(&self.cache);
+        let on_change = Arc::clone(&self.on_change);
+        let probe_job = move || {
+            let mic_apps = if want_mic {
+                probe_microphone()
+            } else {
+                Vec::new()
+            };
+            let camera_apps = if want_cam { probe_camera() } else { Vec::new() };
+            let snap = PrivacySnapshot {
+                mic: Some(!mic_apps.is_empty()),
+                camera: Some(!camera_apps.is_empty()),
+                mic_apps,
+                camera_apps,
+            };
+            let changed = {
+                let mut st = cache.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = st.snap.as_ref();
+                let diff = prev.is_none_or(|p| {
+                    p.mic != snap.mic
+                        || p.camera != snap.camera
+                        || p.mic_apps != snap.mic_apps
+                        || p.camera_apps != snap.camera_apps
+                });
+                st.snap = Some(snap);
+                st.at = monotonic_ms();
+                st.want_mic = want_mic;
+                st.want_cam = want_cam;
+                st.refreshing = false;
+                diff
+            };
+            if changed
+                && let Ok(slot) = on_change.lock()
+                && let Some(cb) = slot.as_ref()
+            {
+                cb();
+            }
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(probe_job);
+        } else {
+            std::thread::spawn(probe_job);
+        }
+        cached
     }
 }
 
@@ -525,5 +589,35 @@ mod tests {
     fn live_privacy_probe_runs_without_error() {
         let (mic, cam) = probe_privacy();
         let _ = (mic.len(), cam.len());
+    }
+
+    #[test]
+    fn nonblocking_snapshot_skips_when_unwanted_and_populates_async_when_wanted() {
+        let tmp = std::env::temp_dir().join(format!("pb-priv-cfg-{}.json", std::process::id()));
+        std::fs::write(&tmp, r#"{"pages":[],"rules":[]}"#).unwrap();
+        let cfg = Arc::new(pb_config::ConfigStore::new(tmp.clone()));
+        let mon = PrivacyMonitor::new(cfg.clone());
+        assert!(mon.snapshot().is_none());
+
+        let updated = r#"{"pages":[{"id":"p1","enabled":true,"widgets":[{"id":"oa","type":"onair","options":{"source":"mic"}}]}],"rules":[]}"#;
+        cfg.save_settings(updated, None, &[8765]).unwrap();
+        let poked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p_cb = Arc::clone(&poked);
+        mon.set_on_change(Arc::new(move || {
+            p_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        // First call returns immediately (non-blocking) and launches background probe
+        let _ = mon.snapshot();
+        for _ in 0..100 {
+            if poked.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(poked.load(std::sync::atomic::Ordering::SeqCst));
+        let snap = mon.snapshot().expect("background probe populated cache");
+        assert!(snap.mic.is_some());
+        assert!(snap.camera.is_some());
+        let _ = std::fs::remove_file(tmp);
     }
 }

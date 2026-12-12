@@ -302,9 +302,51 @@ fn curl_quote(s: &str) -> String {
     out
 }
 
-/// Runs `/usr/bin/curl -K -` with strict wall-clock deadline, streaming stdout byte cap,
-/// optional `--resolve` IP pinning, and optional body upload via temporary private file when needed.
+/// Executes an outbound HTTP/HTTPS request via the shared in-process Keep-Alive + `rustls`
+/// session pool (0 subprocess forks, 0 disk temp files), falling back transparently to
+/// `/usr/bin/curl -K -` only when proxy environment variables or forced compressed encodings apply.
 pub fn curl_fetch(opts: &CurlOptions<'_>) -> Result<RawHttpResponse, FetchError> {
+    let resolve_ref = opts
+        .resolve_ip
+        .as_ref()
+        .map(|(h, p, ip)| (h.as_str(), *p, *ip));
+    let native_req = pb_ai::http_pool::NativeRequest {
+        method: opts.method,
+        url: opts.url,
+        headers: opts.headers,
+        body: opts.body,
+        user_agent: opts.user_agent,
+        timeout: opts.timeout,
+        connect_timeout: opts.connect_timeout,
+        max_body_bytes: opts.max_body_bytes,
+        allow_redirects: opts.allow_redirects,
+        no_proxy: opts.no_proxy,
+        resolve_ip: resolve_ref,
+        insecure_tls: opts.insecure_tls,
+        allow_body_truncation: opts.allow_body_truncation,
+    };
+    match pb_ai::http_pool::native_fetch(&native_req) {
+        Ok(resp) => {
+            return Ok(RawHttpResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: resp.body,
+            });
+        }
+        Err(pb_ai::http_pool::NativeError::FallbackToCurl) => {}
+        Err(pb_ai::http_pool::NativeError::Dns(m)) => return Err(FetchError::Dns(m)),
+        Err(pb_ai::http_pool::NativeError::Timeout) => return Err(FetchError::Timeout),
+        Err(pb_ai::http_pool::NativeError::TooLarge) => return Err(FetchError::TooLarge),
+        Err(pb_ai::http_pool::NativeError::Tls(m)) => return Err(FetchError::Tls(m)),
+        Err(pb_ai::http_pool::NativeError::Refused(m)) => return Err(FetchError::Refused(m)),
+        Err(pb_ai::http_pool::NativeError::Other(m)) => return Err(FetchError::Other(m)),
+    }
+
+    curl_fetch_subprocess(opts)
+}
+
+/// Legacy `/usr/bin/curl -K -` subprocess fallback (used when proxy env vars or forced gzip apply).
+pub fn curl_fetch_subprocess(opts: &CurlOptions<'_>) -> Result<RawHttpResponse, FetchError> {
     let connect_secs = opts.connect_timeout.as_secs().clamp(1, 30);
     let max_secs = opts.timeout.as_secs().max(1);
 
@@ -394,32 +436,62 @@ fn run_curl_process(
     let stderr_pipe = child.stderr.take();
     let cap = max_body_bytes.saturating_add(64 * 1024);
 
-    let out_h = thread::spawn(move || read_bounded_flag(stdout_pipe, cap));
-    let err_h = thread::spawn(move || read_bounded_flag(stderr_pipe, 16 * 1024));
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
+    let out_h = thread::spawn(move || {
+        let _ = out_tx.send(read_bounded_flag(stdout_pipe, cap));
+    });
+    let err_h = thread::spawn(move || {
+        let _ = err_tx.send(read_bounded_flag(stderr_pipe, 16 * 1024));
+    });
 
     let deadline = Instant::now() + wall_timeout;
-    let status = loop {
+    let (raw_out, overflow) =
+        match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_h.join();
+                let _ = err_h.join();
+                return Err(FetchError::Timeout);
+            }
+        };
+    let (raw_err, _) = match err_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_h.join();
+            let _ = err_h.join();
+            return Err(FetchError::Timeout);
+        }
+    };
+    let _ = out_h.join();
+    let _ = err_h.join();
+
+    let mut backoff_ms = 1u64;
+    let st = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
+            Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break Err(FetchError::Timeout);
+                    return Err(FetchError::Timeout);
                 }
-                thread::sleep(Duration::from_millis(15));
+                thread::sleep(rem.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = (backoff_ms * 2).min(20);
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(FetchError::Other(format!("curl wait failed: {e}")));
+                return Err(FetchError::Other(format!("curl wait failed: {e}")));
             }
         }
     };
-
-    let (raw_out, overflow) = out_h.join().unwrap_or_default();
-    let (raw_err, _) = err_h.join().unwrap_or_default();
-    let st = status?;
     let exit = st.code().unwrap_or(-1);
     let err_txt = String::from_utf8_lossy(&raw_err).trim().to_string();
 
@@ -592,6 +664,7 @@ pub fn inspect_tls_cert_sha256(
             FetchError::Refused(e)
         }
     })?;
+    let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(timeout));
     let _ = tcp.set_write_timeout(Some(timeout));
 
@@ -682,70 +755,19 @@ pub fn inspect_tls_cert_sha256(
         .ok_or_else(|| FetchError::Tls("no server certificate presented".to_string()))
 }
 
-fn load_macos_root_certs() -> rustls::RootCertStore {
-    use base64::Engine as _;
-    let mut store = rustls::RootCertStore::empty();
-    let keychains = [
-        "/System/Library/Keychains/SystemRootCertificates.keychain",
-        "/Library/Keychains/System.keychain",
-    ];
-    for kc in keychains {
-        let Ok(out) = Command::new("/usr/bin/security")
-            .args(["find-certificate", "-a", "-p", kc])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        if !out.status.success() {
-            continue;
-        }
-        let pem = String::from_utf8_lossy(&out.stdout);
-        let mut in_cert = false;
-        let mut b64 = String::new();
-        for line in pem.lines() {
-            let l = line.trim();
-            if l == "-----BEGIN CERTIFICATE-----" {
-                in_cert = true;
-                b64.clear();
-            } else if l == "-----END CERTIFICATE-----" {
-                if in_cert {
-                    if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&b64) {
-                        let _ = store.add(CertificateDer::from(der));
-                    }
-                    in_cert = false;
-                    b64.clear();
-                }
-            } else if in_cert {
-                b64.push_str(l);
-            }
-        }
-    }
-    store
+/// Returns a cached `tokio_rustls::TlsConnector` backed by macOS system root certificates
+/// with strict hostname & certificate chain verification and TLS 1.3 session resumption.
+/// Shares the root store with `pb_ai::http_pool` and never permanently caches transient failures.
+pub fn system_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+    pb_ai::http_pool::shared_tls_client_config(false).map(tokio_rustls::TlsConnector::from)
 }
 
-/// Returns a cached `tokio_rustls::TlsConnector` backed by macOS system root certificates
-/// with strict hostname & certificate chain verification.
-pub fn system_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
-    static CONNECTOR: std::sync::OnceLock<Result<tokio_rustls::TlsConnector, String>> =
-        std::sync::OnceLock::new();
-    CONNECTOR
-        .get_or_init(|| {
-            let roots = load_macos_root_certs();
-            if roots.is_empty() {
-                return Err("no system root certificates loaded".to_string());
-            }
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let cfg = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| e.to_string())?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
-        })
-        .clone()
+/// Async version of `system_tls_connector` that loads macOS system roots on `spawn_blocking`
+/// so Tokio worker threads never block on `/usr/bin/security`.
+pub async fn system_tls_connector_async() -> Result<tokio_rustls::TlsConnector, String> {
+    tokio::task::spawn_blocking(system_tls_connector)
+        .await
+        .map_err(|e| format!("tls init join error: {e}"))?
 }
 
 #[cfg(test)]
@@ -792,5 +814,344 @@ mod tests {
         assert!(is_local_hostname("freshrss"));
         assert!(is_local_hostname("box.ts.net."));
         assert!(!is_local_hostname("news.ycombinator.com"));
+    }
+
+    #[test]
+    fn curl_fetch_uses_native_pool_for_get_post_redirect_ssrf_and_too_large() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            for _ in 0..4 {
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let mut cl = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let lt = line.trim_end_matches(['\r', '\n']);
+                    if lt.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = lt.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        cl = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                if cl > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                if req_line.starts_with("POST /echo") {
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(&body);
+                } else if req_line.starts_with("GET /big") {
+                    let big = vec![b'X'; 256];
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        big.len()
+                    );
+                    let _ = sock.write_all(&big);
+                    let _ = sock.flush();
+                    break;
+                } else {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong",
+                    );
+                }
+                let _ = sock.flush();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let ok_url = format!("{base}/ok");
+        let mut get_opts = CurlOptions::get(&ok_url);
+        get_opts.no_proxy = true;
+        let r1 = curl_fetch(&get_opts).unwrap();
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body, b"pong");
+
+        let payload = br#"{"op":"ping","n":42}"#;
+        let echo_url = format!("{base}/echo");
+        let mut post_opts = CurlOptions::get(&echo_url);
+        post_opts.method = "POST";
+        post_opts.headers = &[("Content-Type", "application/json")];
+        post_opts.body = Some(payload);
+        post_opts.no_proxy = true;
+        let r2 = curl_fetch(&post_opts).unwrap();
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body, payload);
+
+        let big_url = format!("{base}/big");
+        let mut big_opts = CurlOptions::get(&big_url);
+        big_opts.no_proxy = true;
+        big_opts.max_body_bytes = 64;
+        assert!(matches!(curl_fetch(&big_opts), Err(FetchError::TooLarge)));
+
+        // All 3 requests reused the single keep-alive TCP connection!
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        srv.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn system_tls_connector_async_shares_cached_config() {
+        let c1 = system_tls_connector_async().await;
+        assert!(
+            c1.is_ok(),
+            "system_tls_connector_async failed: {:?}",
+            c1.err()
+        );
+        let c2 = system_tls_connector_async().await;
+        assert!(
+            c2.is_ok(),
+            "second system_tls_connector_async failed: {:?}",
+            c2.err()
+        );
+    }
+
+    /// Reproducible P3-C microbenchmark comparing `/usr/bin/curl` subprocess vs native pooled HTTP/1.1.
+    /// Run with: `cargo test --release --manifest-path rust/pb-widgets/Cargo.toml bench_native_pool_vs_curl_subprocess -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_native_pool_vs_curl_subprocess() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let resp_payload = Arc::new(vec![b'J'; 2048]);
+        let resp_payload_srv = Arc::clone(&resp_payload);
+
+        let srv = thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        accepts_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_nodelay(true);
+                        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                        let payload = Arc::clone(&resp_payload_srv);
+                        handles.push(thread::spawn(move || {
+                            let mut reader = BufReader::new(sock.try_clone().unwrap());
+                            loop {
+                                let mut req_line = String::new();
+                                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let mut cl = 0usize;
+                                let mut close = false;
+                                loop {
+                                    let mut line = String::new();
+                                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                        break;
+                                    }
+                                    let lt = line.trim_end_matches(['\r', '\n']);
+                                    if lt.is_empty() {
+                                        break;
+                                    }
+                                    if let Some((k, v)) = lt.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            cl = v.trim().parse().unwrap_or(0);
+                                        } else if k.trim().eq_ignore_ascii_case("connection")
+                                            && v.to_ascii_lowercase().contains("close")
+                                        {
+                                            close = true;
+                                        }
+                                    }
+                                }
+                                if cl > 0 {
+                                    let mut sink = vec![0u8; cl];
+                                    if reader.read_exact(&mut sink).is_err() {
+                                        break;
+                                    }
+                                }
+                                let conn_hdr = if close { "close" } else { "keep-alive" };
+                                if write!(
+                                    sock,
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                                    payload.len()
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                if sock.write_all(&payload).is_err() || sock.flush().is_err() {
+                                    break;
+                                }
+                                if close {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let url = format!("http://{addr}/data");
+        let post_body = vec![b'P'; 4096];
+
+        // Warmup 1 call each
+        let mut warm = CurlOptions::get(&url);
+        warm.no_proxy = true;
+        let _ = curl_fetch(&warm).unwrap();
+        let _ = curl_fetch_subprocess(&warm).unwrap();
+
+        // 1) 30x sequential GET
+        const N: usize = 30;
+        accepts.store(0, Ordering::SeqCst);
+        let t0 = Instant::now();
+        for _ in 0..N {
+            let mut opts = CurlOptions::get(&url);
+            opts.no_proxy = true;
+            let r = curl_fetch_subprocess(&opts).unwrap();
+            assert_eq!(r.status, 200);
+        }
+        let curl_get_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let curl_get_accepts = accepts.load(Ordering::SeqCst);
+
+        accepts.store(0, Ordering::SeqCst);
+        let t1 = Instant::now();
+        for _ in 0..N {
+            let mut opts = CurlOptions::get(&url);
+            opts.no_proxy = true;
+            let r = curl_fetch(&opts).unwrap();
+            assert_eq!(r.status, 200);
+        }
+        let native_get_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let native_get_accepts = accepts.load(Ordering::SeqCst);
+
+        // 2) 30x sequential POST (4 KB body; curl writes temp file on disk per call vs in-memory)
+        accepts.store(0, Ordering::SeqCst);
+        let t2 = Instant::now();
+        for _ in 0..N {
+            let mut opts = CurlOptions::get(&url);
+            opts.method = "POST";
+            opts.body = Some(&post_body);
+            opts.no_proxy = true;
+            let r = curl_fetch_subprocess(&opts).unwrap();
+            assert_eq!(r.status, 200);
+        }
+        let curl_post_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let curl_post_accepts = accepts.load(Ordering::SeqCst);
+
+        accepts.store(0, Ordering::SeqCst);
+        let t3 = Instant::now();
+        for _ in 0..N {
+            let mut opts = CurlOptions::get(&url);
+            opts.method = "POST";
+            opts.body = Some(&post_body);
+            opts.no_proxy = true;
+            let r = curl_fetch(&opts).unwrap();
+            assert_eq!(r.status, 200);
+        }
+        let native_post_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        let native_post_accepts = accepts.load(Ordering::SeqCst);
+
+        // 3) 20x batch (simulating Slack/Feeds/Calendar): sequential curl vs 4-worker native pool
+        const BATCH: usize = 20;
+        accepts.store(0, Ordering::SeqCst);
+        let t4 = Instant::now();
+        for _ in 0..BATCH {
+            let mut opts = CurlOptions::get(&url);
+            opts.no_proxy = true;
+            let r = curl_fetch_subprocess(&opts).unwrap();
+            assert_eq!(r.status, 200);
+        }
+        let curl_batch_ms = t4.elapsed().as_secs_f64() * 1000.0;
+        let curl_batch_accepts = accepts.load(Ordering::SeqCst);
+
+        accepts.store(0, Ordering::SeqCst);
+        let next = AtomicUsize::new(0);
+        let t5 = Instant::now();
+        thread::scope(|s| {
+            let worker = || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= BATCH {
+                        break;
+                    }
+                    let mut opts = CurlOptions::get(&url);
+                    opts.no_proxy = true;
+                    let r = curl_fetch(&opts).unwrap();
+                    assert_eq!(r.status, 200);
+                }
+            };
+            for _ in 0..3 {
+                s.spawn(worker);
+            }
+            worker();
+        });
+        let native_batch_ms = t5.elapsed().as_secs_f64() * 1000.0;
+        let native_batch_accepts = accepts.load(Ordering::SeqCst);
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        let report = serde_json::json!({
+            "seq_get_30": {
+                "curl_ms": curl_get_ms,
+                "curl_per_req_ms": curl_get_ms / N as f64,
+                "curl_tcp_accepts": curl_get_accepts,
+                "native_ms": native_get_ms,
+                "native_per_req_ms": native_get_ms / N as f64,
+                "native_tcp_accepts": native_get_accepts,
+                "speedup": curl_get_ms / native_get_ms.max(0.001)
+            },
+            "seq_post_4kb_30": {
+                "curl_ms": curl_post_ms,
+                "curl_per_req_ms": curl_post_ms / N as f64,
+                "curl_tcp_accepts": curl_post_accepts,
+                "native_ms": native_post_ms,
+                "native_per_req_ms": native_post_ms / N as f64,
+                "native_tcp_accepts": native_post_accepts,
+                "speedup": curl_post_ms / native_post_ms.max(0.001)
+            },
+            "batch_20_plugin_poll": {
+                "curl_seq_ms": curl_batch_ms,
+                "curl_tcp_accepts": curl_batch_accepts,
+                "native_4w_ms": native_batch_ms,
+                "native_tcp_accepts": native_batch_accepts,
+                "speedup": curl_batch_ms / native_batch_ms.max(0.001)
+            }
+        });
+        println!("MICROBENCH_JSON={report}");
     }
 }

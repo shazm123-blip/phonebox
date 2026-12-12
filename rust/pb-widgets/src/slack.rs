@@ -3,7 +3,7 @@
 //! a `slack` widget. Supports `GET /api/slack`, `GET /api/slack/scopes`, and `POST /api/slack/refresh`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,7 +23,9 @@ const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const SEARCH_COUNT: usize = 50;
 const MAX_ITEMS: usize = 150;
 const MAX_PEOPLE_PER_POLL: usize = 10;
+const MAX_PEOPLE_CACHE: usize = 512;
 const MAX_MARKS_PER_POLL: usize = 20;
+const MAX_CONCURRENT_POLL_WORKERS: usize = 4;
 const MAX_PHONE_ITEMS: usize = 50;
 const MAX_TEXT: usize = 140;
 const MAX_NAME: usize = 60;
@@ -700,21 +702,28 @@ impl SlackMonitor {
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let mut cfg_wake = crate::ConfigWake::new(Arc::clone(&me.cfg));
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
-                me.tick().await;
-                tokio::select! {
-                    _ = tokio::time::sleep(LOOP_TICK) => {}
-                    _ = me.wake.notified() => {}
-                    _ = shutdown.changed() => { break; }
+                cfg_wake.mark();
+                let active = me.tick().await;
+                let (cont, _) = if active {
+                    cfg_wake
+                        .sleep_or_notify(LOOP_TICK, &me.wake, &mut shutdown)
+                        .await
+                } else {
+                    cfg_wake.wait_or_notify(&me.wake, &mut shutdown).await
+                };
+                if !cont {
+                    break;
                 }
             }
         });
     }
 
-    async fn tick(self: &Arc<Self>) {
+    async fn tick(self: &Arc<Self>) -> bool {
         let (live, _) = self.cfg.get_cached();
         let (enabled, token_opt) = read_slack_cfg(&live);
         let (wanted, _, toast_wanted) = slack_widget_flags(&live);
@@ -724,7 +733,7 @@ impl SlackMonitor {
             if g.token.is_some() || g.published.snap.error.is_some() || g.published.snap.connected {
                 g.reset(None, None);
             }
-            return;
+            return false;
         }
 
         let token = token_opt.unwrap_or_default();
@@ -734,7 +743,7 @@ impl SlackMonitor {
                 Some(String::new()),
                 Some("Paste your Slack user token in Settings › General › Slack.".to_string()),
             );
-            return;
+            return false;
         }
         if !token.starts_with("xoxp-") {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -745,10 +754,10 @@ impl SlackMonitor {
                         .to_string(),
                 ),
             );
-            return;
+            return false;
         }
 
-        let should_poll = {
+        let (should_poll, rejected) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if g.token.as_deref() != Some(token.as_str()) {
                 g.reset(Some(token.clone()), None);
@@ -760,19 +769,20 @@ impl SlackMonitor {
             let now = Instant::now();
             let asked = self.asked.swap(false, Ordering::SeqCst);
             if g.rejected {
-                false
+                (false, true)
             } else {
-                now >= g.next_poll || (asked && now >= g.floor)
+                (now >= g.next_poll || (asked && now >= g.floor), false)
             }
         };
 
         if !should_poll {
-            return;
+            return !rejected;
         }
 
         let me = Arc::clone(self);
         let tok_clone = token.clone();
         let _ = tokio::task::spawn_blocking(move || me.poll_sync(&tok_clone)).await;
+        true
     }
 
     fn poll_sync(&self, token: &str) {
@@ -884,35 +894,40 @@ impl SlackMonitor {
             }
         };
 
-        // 2) search.messages for mentions and DMs
+        // 2) search.messages for mentions and DMs concurrently
         let mention_q = format!("<@{me_id}>");
-        let (m_val, _m_resp) = slack_get(
-            token,
-            "search.messages",
-            &[
-                ("query", mention_q.as_str()),
-                ("sort", "timestamp"),
-                ("sort_dir", "desc"),
-                ("count", "50"),
-            ],
-        )?;
+        let (m_res, d_res) = std::thread::scope(|s| {
+            let dm_handle = s.spawn(|| {
+                slack_get(
+                    token,
+                    "search.messages",
+                    &[
+                        ("query", "to:me"),
+                        ("sort", "timestamp"),
+                        ("sort_dir", "desc"),
+                        ("count", "50"),
+                    ],
+                )
+            });
+            let m = slack_get(
+                token,
+                "search.messages",
+                &[
+                    ("query", mention_q.as_str()),
+                    ("sort", "timestamp"),
+                    ("sort_dir", "desc"),
+                    ("count", "50"),
+                ],
+            );
+            let d = dm_handle.join().unwrap_or(Err(SlackApiErr::Network));
+            (m, d)
+        });
+        let (m_val, _m_resp) = m_res?;
+        let (d_val, _d_resp) = d_res?;
         if !self.is_still_active(token) {
             return Err(SlackApiErr::Network);
         }
         let slack_now_ms = now_epoch_ms();
-        let (d_val, _d_resp) = slack_get(
-            token,
-            "search.messages",
-            &[
-                ("query", "to:me"),
-                ("sort", "timestamp"),
-                ("sort_dir", "desc"),
-                ("count", "50"),
-            ],
-        )?;
-        if !self.is_still_active(token) {
-            return Err(SlackApiErr::Network);
-        }
 
         let m_matches = m_val
             .get("messages")
@@ -951,23 +966,79 @@ impl SlackMonitor {
                 }
             }
         }
-        for uid in needed_users.into_iter().take(MAX_PEOPLE_PER_POLL) {
-            let u_opt = slack_get_optional(token, "users.info", &[("user", uid.as_str())])?;
-            if !self.is_still_active(token) {
-                return Err(SlackApiErr::Network);
+        let user_batch: Vec<String> = needed_users.into_iter().take(MAX_PEOPLE_PER_POLL).collect();
+        if !user_batch.is_empty() {
+            let workers = user_batch.len().min(MAX_CONCURRENT_POLL_WORKERS);
+            let next_idx = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let first_err: Mutex<Option<SlackApiErr>> = Mutex::new(None);
+            let run_user_worker = || {
+                loop {
+                    if abort.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(uid) = user_batch.get(idx) else {
+                        break;
+                    };
+                    let u_opt =
+                        match slack_get_optional(token, "users.info", &[("user", uid.as_str())]) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                abort.store(true, Ordering::Relaxed);
+                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() || matches!(err, SlackApiErr::Auth(_)) {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        };
+                    if !self.is_still_active(token) {
+                        abort.store(true, Ordering::Relaxed);
+                        let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(SlackApiErr::Network);
+                        }
+                        break;
+                    }
+                    let display = u_opt.and_then(|v| {
+                        let u = v.get("user")?;
+                        clean_name(
+                            u.get("profile")
+                                .and_then(|p| p.get("display_name"))
+                                .and_then(Value::as_str),
+                        )
+                        .or_else(|| clean_name(u.get("real_name").and_then(Value::as_str)))
+                        .or_else(|| clean_name(u.get("name").and_then(Value::as_str)))
+                    });
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.people.len() >= MAX_PEOPLE_CACHE && !g.people.contains_key(uid) {
+                        let active_users: HashSet<String> = g
+                            .items
+                            .values()
+                            .filter_map(|it| it.user_id.clone())
+                            .collect();
+                        g.people.retain(|k, _| active_users.contains(k));
+                        if g.people.len() >= MAX_PEOPLE_CACHE {
+                            g.people.clear();
+                        }
+                    }
+                    g.people.insert(uid.clone(), display);
+                }
+            };
+            if workers <= 1 {
+                run_user_worker();
+            } else {
+                std::thread::scope(|s| {
+                    for _ in 1..workers {
+                        s.spawn(run_user_worker);
+                    }
+                    run_user_worker();
+                });
             }
-            let display = u_opt.and_then(|v| {
-                let u = v.get("user")?;
-                clean_name(
-                    u.get("profile")
-                        .and_then(|p| p.get("display_name"))
-                        .and_then(Value::as_str),
-                )
-                .or_else(|| clean_name(u.get("real_name").and_then(Value::as_str)))
-                .or_else(|| clean_name(u.get("name").and_then(Value::as_str)))
-            });
-            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.people.insert(uid, display);
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
+            }
         }
 
         // 4) Merge found items and prune deleted ones
@@ -1175,47 +1246,103 @@ impl SlackMonitor {
             (picked, m_last_id, d_last_id)
         };
 
-        // 5) Fetch read marks
-        for key in mark_targets {
-            let mark_res = if let Some((ch, thr)) = key.split_once(':') {
-                let opt = slack_get_optional(
-                    token,
-                    "conversations.replies",
-                    &[("channel", ch), ("ts", thr), ("limit", "1")],
-                )?;
-                opt.and_then(|v| {
-                    v.get("messages")?
-                        .as_array()?
-                        .iter()
-                        .find(|m| m.get("ts").and_then(Value::as_str) == Some(thr))
-                        .and_then(|m| m.get("last_read").and_then(Value::as_str))
-                        .and_then(parse_slack_ts_us)
-                })
-            } else {
-                let opt =
-                    slack_get_optional(token, "conversations.info", &[("channel", key.as_str())])?;
-                opt.and_then(|v| {
-                    v.get("channel")?
-                        .get("last_read")
-                        .and_then(Value::as_str)
-                        .and_then(parse_slack_ts_us)
-                })
+        // 5) Fetch read marks concurrently (bounded to 4 workers)
+        if !mark_targets.is_empty() {
+            let workers = mark_targets.len().min(MAX_CONCURRENT_POLL_WORKERS);
+            let next_idx = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let first_err: Mutex<Option<SlackApiErr>> = Mutex::new(None);
+            let run_mark_worker = || {
+                loop {
+                    if abort.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(key) = mark_targets.get(idx) else {
+                        break;
+                    };
+                    let mark_res = if let Some((ch, thr)) = key.split_once(':') {
+                        let opt = match slack_get_optional(
+                            token,
+                            "conversations.replies",
+                            &[("channel", ch), ("ts", thr), ("limit", "1")],
+                        ) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                abort.store(true, Ordering::Relaxed);
+                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() || matches!(err, SlackApiErr::Auth(_)) {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        };
+                        opt.and_then(|v| {
+                            v.get("messages")?
+                                .as_array()?
+                                .iter()
+                                .find(|m| m.get("ts").and_then(Value::as_str) == Some(thr))
+                                .and_then(|m| m.get("last_read").and_then(Value::as_str))
+                                .and_then(parse_slack_ts_us)
+                        })
+                    } else {
+                        let opt = match slack_get_optional(
+                            token,
+                            "conversations.info",
+                            &[("channel", key.as_str())],
+                        ) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                abort.store(true, Ordering::Relaxed);
+                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() || matches!(err, SlackApiErr::Auth(_)) {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        };
+                        opt.and_then(|v| {
+                            v.get("channel")?
+                                .get("last_read")
+                                .and_then(Value::as_str)
+                                .and_then(parse_slack_ts_us)
+                        })
+                    };
+                    if !self.is_still_active(token) {
+                        abort.store(true, Ordering::Relaxed);
+                        let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(SlackApiErr::Network);
+                        }
+                        break;
+                    }
+                    let checked_now = Instant::now();
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.checked_at.insert(key.clone(), checked_now);
+                    match mark_res {
+                        Some(m_us) => {
+                            g.last_read.insert(key.clone(), m_us);
+                            g.no_mark.remove(key);
+                        }
+                        None => {
+                            g.last_read.remove(key);
+                            g.no_mark.insert(key.clone());
+                        }
+                    }
+                }
             };
-            if !self.is_still_active(token) {
-                return Err(SlackApiErr::Network);
+            if workers <= 1 {
+                run_mark_worker();
+            } else {
+                std::thread::scope(|s| {
+                    for _ in 1..workers {
+                        s.spawn(run_mark_worker);
+                    }
+                    run_mark_worker();
+                });
             }
-            let checked_now = Instant::now();
-            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.checked_at.insert(key.clone(), checked_now);
-            match mark_res {
-                Some(m_us) => {
-                    g.last_read.insert(key.clone(), m_us);
-                    g.no_mark.remove(&key);
-                }
-                None => {
-                    g.last_read.remove(&key);
-                    g.no_mark.insert(key);
-                }
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
             }
         }
 
