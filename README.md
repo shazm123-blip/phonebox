@@ -235,7 +235,7 @@ Read the [security details](docs/GUIDE.md#security--privacy). To report a vulner
 ## Development
 
 The agent uses **.NET 10**; the Android app uses **Kotlin and a WebView** with plain JavaScript widgets. The
-optional iOS app is SwiftUI + `WKWebView` and reuses the Android panel assets; see
+optional iOS app renders the desktop agent’s panel configuration in native **SwiftUI**. See
 [ios/PhoneBox/README.md](ios/PhoneBox/README.md).
 For Android builds, install **JDK 17** and **Android SDK Platform 35** (the SDK the app is built with; the app itself
 runs on Android 5.0, API 21, and later).

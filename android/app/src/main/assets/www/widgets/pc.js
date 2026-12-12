@@ -267,7 +267,7 @@ W.batteries = {
       if (o.phone !== false && bridge) {
         try { const b = JSON.parse(bridge.battery()); if (b.level >= 0) devices.push({ name: tp('This phone'), level: b.level, kind: 'phone', charging: b.plugged }); } catch (_) {}
       }
-      const key = JSON.stringify([devices, box.clientHeight]);
+      const key = JSON.stringify([Boolean(data), devices, box.clientHeight]);
       if (key === lastKey) return;
       lastKey = key;
       if (!data && !devices.length) { list.replaceChildren(h('div', 'empty', t('w.loading'))); return; }

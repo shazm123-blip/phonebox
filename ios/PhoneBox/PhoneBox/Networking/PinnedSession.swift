@@ -8,7 +8,7 @@ import CryptoKit
 /// CA checks can never pass. Identity is the certificate from the pairing link: if the leaf certificate's
 /// SHA-256 does not match the pin, the connection is cancelled. There is no fallback to the system trust store
 /// and no host-name override that would accept another certificate.
-final class PinnedTrustDelegate: NSObject, URLSessionDelegate {
+class PinnedTrustDelegate: NSObject, URLSessionTaskDelegate {
     private let pin: String
     private let lock = NSLock()
     private var mismatched = false
@@ -54,6 +54,17 @@ final class PinnedTrustDelegate: NSObject, URLSessionDelegate {
         completionHandler(.useCredential, URLCredential(trust: trust))
     }
 
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Never let the session redirect or replay a panel command.
+        completionHandler(nil)
+    }
+
     /// SHA-256 over the certificate's DER encoding, lower-case hex — the same value the agent puts in the QR code.
     static func sha256Hex(of certificate: SecCertificate) -> String? {
         let der = SecCertificateCopyData(certificate) as Data
@@ -91,5 +102,52 @@ final class PinnedSession {
 
     func invalidate() {
         session.invalidateAndCancel()
+    }
+}
+
+/// Streaming `URLSessionDataDelegate` reusing the exact SHA-256 leaf certificate pinning of
+/// `PinnedTrustDelegate` while disabling HTTP redirects and exposing raw byte chunks for SSE parsing.
+final class PinnedStreamDelegate: PinnedTrustDelegate, URLSessionDataDelegate {
+    var onResponse: ((URLSessionDataTask, HTTPURLResponse) -> URLSession.ResponseDisposition)?
+    var onData: ((URLSessionDataTask, Data) -> Void)?
+    var onComplete: ((URLSessionTask, Error?) -> Void)?
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        let disposition = onResponse?(dataTask, http) ?? .allow
+        completionHandler(disposition)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        onData?(dataTask, data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        onComplete?(task, error)
+    }
+
+    /// Creates a dedicated ephemeral `URLSession` for long-lived SSE streams (`timeoutIntervalForResource = 0`).
+    static func makeStreamSession(
+        pin: String,
+        delegateQueue: OperationQueue,
+        requestTimeout: TimeInterval = 15
+    ) -> (URLSession, PinnedStreamDelegate) {
+        let delegate = PinnedStreamDelegate(pin: pin)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = requestTimeout
+        configuration.timeoutIntervalForResource = 0
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: delegateQueue)
+        return (session, delegate)
     }
 }

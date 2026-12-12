@@ -1,11 +1,7 @@
 # PhoneBox for iOS (experimental)
 
-An initial iOS companion app for PhoneBox. It pairs with the same desktop agent as the Android app and shows
-the same web panel, inside a SwiftUI shell and a `WKWebView`.
-
-There are no releases for this app; it is built from source. The panel is **not** duplicated: the Xcode build
-copies `android/app/src/main/assets/www` into `PhoneBox.app/www`, so the Android app remains the single source of
-the panel, its widgets and its translations.
+PhoneBox renders the desktop agent's pages and cards in SwiftUI on iOS and iPadOS 15 or later.
+The Xcode project builds from the iOS directory alone. The app has no embedded browser or web assets.
 
 ## Requirements
 
@@ -46,33 +42,32 @@ xcodebuild \
 The app is at `build/Build/Products/Debug-iphonesimulator/PhoneBox.app`.
 
 For a physical device, open the project in Xcode, select your team under **Signing & Capabilities**, pick the
-device and Run. The generated `Info.plist` already carries the camera and local-network usage descriptions.
+device and Run. The generated `Info.plist` includes the camera, local network, microphone and speech recognition usage descriptions.
 
 The Xcode project, the generated `Support/Info.plist` and the build directory are ignored by git; `project.yml`
 is the checked-in definition.
 
 ### Tests without Xcode
 
-`PhoneBoxKit` is a small Swift package with the parsing and proxy rules, so the tests need only a Swift
+`PhoneBoxKit` is a small Swift package for pairing, panel data and scheduling, so the tests need only a Swift
 toolchain (the macOS workflow runs them):
 
 ```sh
 swift test --package-path ios/PhoneBox/PhoneBoxKit
 ```
 
-They cover both pairing-link forms (`https://ersinkoc.github.io/phonebox/pair/#…` and
-`phonebox://pair?…`), the allowed private/Tailscale IPv4 ranges, the check code, the `/agent/*` proxy
-allowlist (panel header, read-only images, methods and traversal attempts), and the USB handshake lines.
+Tests cover pairing links, private addresses, certificate check codes, USB handshakes, event parsing and
+replay, page layout, stacked cards and time calculations.
 
 ## GitHub Actions
 
-[`.github/workflows/ios.yml`](../../.github/workflows/ios.yml) runs on `macos-15` for changes under `ios/`, the
-Android panel assets or the workflow itself, and manually via **workflow_dispatch**:
+[`.github/workflows/ios.yml`](../../.github/workflows/ios.yml) runs on `macos-15` for changes under `ios/`
+or to the workflow itself, and manually via **workflow_dispatch**:
 
 1. `swift test --package-path ios/PhoneBox/PhoneBoxKit`
 2. `xcodegen generate`
 3. `xcodebuild … -destination 'generic/platform=iOS Simulator'`
-4. checks that `www/index.html`, `www/main.js`, a widget module and `PanelShim.js` are in the built app
+4. checks the app bundle for web assets and its binaries for direct WebKit dependencies
 5. uploads `PhoneBox.app` as the `phonebox-ios-simulator` artifact
 
 The simulator app is unsigned (`CODE_SIGNING_ALLOWED=NO`); it is a build check, not a distributable app.
@@ -128,24 +123,33 @@ Device Support on Windows (installed with iTunes or Apple Devices), libimobilede
 daemon on macOS — and retries quietly when no iPhone is attached. The agent reserves a connection attempt
 for each attached USB device when the pool has room, and favors the last working phone for spare connections.
 
-## How the panel is served
+## Native panel
 
-- The panel's files are served from the app bundle under the private origin `phonebox://localhost/www/…` by a
-  `WKURLSchemeHandler`. A custom scheme gives the page a normal-looking origin, so its ES modules load.
-- The panel's `fetch('/agent/api/…')` calls go through a document-start shim (`PanelShim.js`) to a native
-  `WKScriptMessageHandlerWithReply`. WebKit refuses `fetch()` to custom schemes, which is why the shim exists.
-  Only the main frame may call the handler, and only with a per-launch bridge key, so a sandboxed Custom HTML
-  widget iframe cannot use the proxy.
-- A main-frame-only keyed `window.Android` compatibility layer exposes the app version, system clock format,
-  paired-computer selection and trackpad events. The native handler validates computer IDs before changing selection.
-- Images (`/agent/api/art`, icons, covers, wallpaper) are loaded through the scheme handler; they cannot carry
-  the panel header, so GET requests for the same read-only image endpoints the Android shell allows are
-  accepted without it.
-- `AgentClient` tries the USB relay at `127.0.0.1:8767` first, then the paired Wi-Fi/Tailscale addresses,
-  and adds `Authorization: Bearer <token>`, `X-PhoneBox-App`, `X-PhoneBox-Device` and `X-PhoneBox-Model`,
-  keeps query strings and methods, and returns the agent's status, content type and body unchanged. Only
-  `GET` and `POST` are forwarded; redirects are treated as errors, like on Android.
-- The token and certificate pin exist only in native code. The WebView never receives either.
+The paired computer supplies the page layout and widget settings. `PanelView` uses a SwiftUI page view
+and positions cards in a grid sized to the available space. `PanelModel` keeps the page selection, rotation
+and night schedule. Cards subscribe to the feeds they use. A metric update can redraw a chart while other
+cards keep their contents. SwiftUI Canvas draws the charts.
+
+`AgentClient` uses the authenticated USB relay or paired Wi-Fi/Tailscale addresses. The panel uses a
+pinned event stream, polls if updates stop and requests missed events after reconnecting. External public
+feeds use separate requests without the pairing token. The app reports its battery and viewport size to
+the agent. iOS does not expose battery temperature or the physical charger type.
+
+### Integration cards
+
+Each service uses its own response fields and controls. OBS cards share in-flight state requests. Spotify
+has queue controls, a paged library and favorites. Plex and Jellyfin use their own queue and playback
+models. Discord, Steam, Slack, Trello, Gitea, GitHub Stars, mail and Hermes read their respective snapshots.
+Home Assistant entities, MQTT actions and printer cameras use the settings of the current widget.
+Commands go to the paired computer, which checks permissions and platform support.
+
+Dictation and Home Assistant voice input request microphone and speech recognition access on the first tap. Review
+the transcript and tap Send to submit it. With offline recognition enabled, an unsupported language or
+device falls back to typing. Otherwise Apple may process speech. Reply playback follows the TTS setting.
+
+### Live integration checks
+
+See [the native integration audit](INTEGRATION_AUDIT.md) for the read-only check against a running local Agent. The app always requires a real pairing.
 
 ## Security notes
 
@@ -159,7 +163,6 @@ for each attached USB device when the pool has room, and favors the last working
 - Pairing only happens after the user confirms the computer name and check code.
 - The Keychain item uses `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (not migrated by backups) and is
   the only storage for the token. Nothing is logged.
-- The proxy refuses anything that is not `/agent/*` and rejects path traversal and percent-encoded dots/slashes.
 
 ## Current limitations
 
@@ -168,41 +171,28 @@ for each attached USB device when the pool has room, and favors the last working
   nothing for 30 s, the app asks the others on their Wi-Fi/Tailscale addresses (backing off up to a minute while
   nobody answers) and shows the first that answers; while it shows another computer than your pick, it asks the pick
   every 15 s and goes back to it once it answers. A dual-boot PC paired once from each operating system therefore
-  follows whichever one is running. A request is never resent to another computer. The Android page overview is not
-  implemented.
+  follows whichever one is running. A request is never resent to another computer.
 - **USB needs a first pairing over Wi-Fi/Tailscale and the desktop agent.** There is no USB-only pairing. The
   agent must be running with its Wi-Fi listener enabled (for the certificate and token it lends to USB) and
   needs usbmuxd: Apple Mobile Device Support on Windows, libimobiledevice on Linux, built in on macOS. Without
   an iPhone it retries quietly. One iPhone at a time; the agent keeps 12 pipes.
 - **The USB pool is fixed (12 pipes).** Each pipe carries one keep-alive TLS connection; a request waits up to
   3 s for a free pipe, then fails rather than being retried, so a command is never sent twice.
-- **The agent lists a cable connection as Wi-Fi**, because USB reuses its Wi-Fi listener; the iOS app's own
-  options sheet shows the real USB state.
-- **No live event stream.** The panel falls back to polling (`/agent/api/state`), so updates are slower than
-  the Android stream, and features that rely on the stream (some spectrums, push events) update less often.
-- **Android bridge compatibility is selective.** The iOS panel exposes the app version, system 12/24-hour preference,
-  paired-computer switching, trackpad input and the phone's own battery (level and charging; iOS reports no
-  temperature or charger type) through a keyed native bridge. Features without exact public iOS equivalents remain
-  unavailable: light/proximity sensors, screen brightness, dictation, haptics, notification buzz, volume-key page flipping, screen pinning, home-screen role, forced orientation and
-  Wake-on-LAN.
-- **On iOS 15 widgets don't scale fully.** Safari 15 has no container queries or container units (they came in
-  Safari 16), so, as on an Android WebView older than Chrome 105, small widgets keep details they would hide and
-  some sizes don't follow the widget. The panel itself runs: keep its code free of syntax Safari 15 rejects, such
-  as regex lookbehind (`(?<=`, `(?<!`, Safari 16.4), which stops `main.js` from loading at all.
+- Web dashboards with links open in the external browser. The app does not execute embedded HTML or scripts.
+- Local counters and checklists start with fresh app storage. Data from the old web panel stays separate.
+- Timers and alarm notifications run while the panel is in the foreground.
 - The panel does not force landscape on iPhone; every orientation is allowed and the panel lays itself out.
 - The app is a foreground panel. iOS suspends it in the background; polling resumes when it is frontmost.
 - PhoneBox registers the `phonebox://` pairing URL scheme on iOS. The pairing website and apps that pass a
 `phonebox://pair?...` link can open the app and show the check-code confirmation.
 - There is no automatic update mechanism, App Store release or TestFlight build.
-- CI builds the Simulator app. A [manual test on an iPhone 16e](https://github.com/ersinkoc/phonebox/issues/604)
-  confirmed pairing, panel rendering, and USB-to-Wi-Fi failover with a macOS agent.
 
 ## Layout
 
 ```
 ios/PhoneBox/
 ├── project.yml                 XcodeGen definition
-├── PhoneBoxKit/                pairing/proxy rules + tests (Swift package)
+├── PhoneBoxKit/                pairing, layout, scheduling and tests (Swift package)
 └── PhoneBox/
     ├── PhoneBoxApp.swift       app entry point
     ├── RootView.swift          panel shell and computer options
@@ -211,8 +201,7 @@ ios/PhoneBox/
     ├── Pairing/                claim flow, Keychain-backed store, QR scanner
     ├── Networking/             pinned URLSession, agent client, device headers
     ├── USB/                    loopback USB relay (nonce-authenticated pipes)
-    ├── Panel/                  scheme handler, fetch and native bridges, WKWebView host
-    └── Resources/PanelShim.js  routes /agent fetches to native code
+    └── Panel/                  SwiftUI pages, cards, feeds and controls
 ```
 
 The computer side lives in the agent: `agent/PhoneBox.Agent/IosUsbBridge.cs` speaks usbmuxd directly and

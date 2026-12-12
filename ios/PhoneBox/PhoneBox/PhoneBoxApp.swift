@@ -8,8 +8,7 @@ struct PhoneBoxApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(pairing)
-                .preferredColorScheme(.dark)
-                .tint(Color(red: 1.0, green: 0.62, blue: 0.24))
+                .tint(DinggaoStage.adaptiveAccent)
                 .onOpenURL { url in
                     pairing.open(url)
                 }

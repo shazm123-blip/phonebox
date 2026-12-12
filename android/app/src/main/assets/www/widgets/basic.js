@@ -2111,20 +2111,37 @@ W.note = {
       // where the browser makes the visible area shorter for the keyboard, the editor stays inside it
       const vv = window.visualViewport;
       const fit = () => {
-        if (!wrap.isConnected) { vv.removeEventListener('resize', fit); return; } // removed some other way
-        wrap.style.top = vv.offsetTop + 'px';
+        if (!vv || !wrap.isConnected) {
+          vv?.removeEventListener('resize', fit);
+          vv?.removeEventListener('scroll', fit);
+          return;
+        }
+        const top = vv.height >= window.innerHeight - 2
+          ? 0
+          : Math.max(0, Math.min(vv.offsetTop, window.innerHeight - vv.height));
+        wrap.style.top = top + 'px';
         wrap.style.height = vv.height + 'px';
         wrap.style.bottom = 'auto';
+        wrap.classList.toggle('compact', vv.height < 180);
       };
       vv?.addEventListener('resize', fit);
-      // every way out closes through here, so no resize listener outlives the editor
-      const close = () => { vv?.removeEventListener('resize', fit); wrap.remove(); };
+      vv?.addEventListener('scroll', fit);
+      // every way out closes through here, so no resize/scroll listener outlives the editor
+      const close = () => {
+        vv?.removeEventListener('resize', fit);
+        vv?.removeEventListener('scroll', fit);
+        wrap.remove();
+      };
       wrap.close = close; // Escape and Back (main.js) close through it too
       wrap.onclick = (e) => { if (e.target === wrap) close(); };
       const card = h('div', 'note-card');
       const ta = document.createElement('textarea');
       ta.className = 'note-ta';
       ta.value = String(o.text ?? '');
+      ta.addEventListener('blur', () => {
+        requestAnimationFrame(fit);
+        setTimeout(fit, 350);
+      });
       let opened = cfgVersion;
       let unsure = null; // the text of a save that timed out: the agent may have stored it anyway
       ta.maxLength = NOTE_MAX;
@@ -2185,6 +2202,7 @@ W.note = {
       card.append(ta, row);
       wrap.append(card);
       document.body.append(wrap);
+      fit();
       ta.focus();
     });
     return {};

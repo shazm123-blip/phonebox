@@ -10,6 +10,9 @@
   var HANDLER = 'phoneboxProxy';
   var NATIVE_HANDLER = 'phoneboxNative';
   var originalFetch = window.fetch ? window.fetch.bind(window) : null;
+  var sequence = 0;
+  var pageID = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+  var lastRoute = '';
   var bridgeState = window.__phoneboxBridgeState || {};
 
   function bridgeAllowed(key) {
@@ -119,6 +122,9 @@
         if (bridgeAllowed(key) && typeof id === 'string') nativeMessage('selectPc', { id: id });
       },
       trackpad: trackpad,
+      transport: function (key) {
+        return bridgeAllowed(key) ? (window.__phoneboxStreamRoute || lastRoute) : '';
+      },
       // Kept current by PhoneBattery.swift: level and plugged only (iOS has no temperature or charger type).
       battery: function (key) {
         return bridgeAllowed(key) && bridgeState.battery ? JSON.stringify(bridgeState.battery) : '{}';
@@ -183,6 +189,9 @@
     if (!signal) return handler.postMessage(message);
     return new Promise(function (resolve, reject) {
       function onAbort() {
+        try {
+          Promise.resolve(handler.postMessage({ key: message.key, id: message.id, cancel: true })).catch(function () {});
+        } catch (_) {}
         reject(signal.reason !== undefined ? signal.reason : new DOMException('Aborted', 'AbortError'));
       }
       if (signal.aborted) { onAbort(); return; }
@@ -210,32 +219,44 @@
     var headers = {};
     new Headers(headerSource).forEach(function (value, key) { headers[key] = value; });
 
+    var bodyText = null;
     var body = '';
     if (method !== 'GET' && method !== 'HEAD') {
       var payload = (init && init.body !== undefined && init.body !== null)
         ? init.body
         : (isRequest(input) ? await input.clone().arrayBuffer() : null);
-      if (payload !== null && payload !== undefined) body = toBase64(await bodyBytes(payload));
+      if (typeof payload === 'string') {
+        bodyText = payload;
+      } else if (payload !== null && payload !== undefined) {
+        body = toBase64(await bodyBytes(payload));
+      }
     }
 
     var signal = (init && init.signal) || (isRequest(input) ? input.signal : null);
     if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
-    var reply = await postWithSignal(handler, {
+    var message = {
+      id: pageID + '-' + (++sequence),
       key: window.__phoneboxBridgeKey || '',
       method: method,
       path: url.pathname + url.search,
       headers: headers,
       body: body
-    }, signal);
+    };
+    if (bodyText !== null) message.bodyText = bodyText;
+
+    var reply = await postWithSignal(handler, message, signal);
 
     if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
     if (!reply) throw new TypeError('PhoneBox bridge failed');
     if (reply.error) throw new TypeError(String(reply.error));
 
+    if (reply.route === 'usb' || reply.route === 'wifi') lastRoute = reply.route;
     var status = Number(reply.status) || 0;
     if (status < 200 || status > 599) status = 502;
-    var responseBody = status === 204 || status === 304 ? null : fromBase64(reply.body || '');
+    var responseBody = status === 204 || status === 304
+      ? null
+      : (typeof reply.bodyText === 'string' ? reply.bodyText : fromBase64(reply.body || ''));
     return new Response(responseBody, {
       status: status,
       statusText: reply.statusText || '',

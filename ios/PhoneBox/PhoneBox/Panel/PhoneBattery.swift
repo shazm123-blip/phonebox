@@ -1,14 +1,10 @@
 import UIKit
 
-/// The iPhone's own battery for the panel's `Android.battery()`: the clock status line, the Phone battery widget,
-/// the battery list and the agent's charge guard read it there, as they do on Android.
-///
-/// iOS gives the level and whether a charger is attached, nothing more: no temperature, no charger type and no
-/// view of the USB data link, so those fields are left out and the panel shows only what it has.
+/// Battery level and power source for the native panel and the agent charge guard.
 final class PhoneBattery {
     private var observers: [NSObjectProtocol] = []
 
-    /// The fields of the Android bridge that iOS can fill; `level` is -1 when iOS does not know it (the Simulator).
+    /// `level` is -1 when iOS does not know it (the Simulator).
     static func snapshot() -> [String: Any] {
         let level = UIDevice.current.batteryLevel
         let state = UIDevice.current.batteryState
@@ -16,11 +12,6 @@ final class PhoneBattery {
             "level": level < 0 ? -1 : Int((level * 100).rounded()),
             "plugged": state == .charging || state == .full,
         ]
-    }
-
-    static func json() -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: snapshot()) else { return "{}" }
-        return String(decoding: data, as: UTF8.self)
     }
 
     /// Turns battery monitoring on (iOS reports no level without it) and calls `onChange` whenever the level or the

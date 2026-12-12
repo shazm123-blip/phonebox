@@ -159,17 +159,23 @@
     const sizes = new Map();
     const watched = new WeakSet();
     let frame = 0;
-    // Sizes are written on the next frame: writing inside the callback can resize what the observer watches and
-    // raise "ResizeObserver loop completed with undelivered notifications".
+    const applySize = (rect, el) => {
+      const depth = (el.getAttribute('data-pb-cq') || '0')[0];
+      el.style.setProperty('--pb-cw' + depth, rect.width / 100 + 'px');
+      el.style.setProperty('--pb-ch' + depth, rect.height / 100 + 'px');
+    };
     const observer = new ResizeObserver((entries) => {
+      // iOS 15 paints before the next animation frame. A newly rendered card or key would
+      // otherwise flash at its inherited size, once for each level of nested containers.
+      if (window.__phoneboxIOS) {
+        for (const entry of entries) applySize(entry.contentRect, entry.target);
+        return;
+      }
+      // On old Android WebViews defer writes that might resize the observed element.
       for (const entry of entries) sizes.set(entry.target, entry.contentRect);
       if (!frame) frame = requestAnimationFrame(() => {
         frame = 0;
-        sizes.forEach((rect, el) => {
-          const depth = (el.getAttribute('data-pb-cq') || '0')[0];
-          el.style.setProperty('--pb-cw' + depth, rect.width / 100 + 'px');
-          el.style.setProperty('--pb-ch' + depth, rect.height / 100 + 'px');
-        });
+        sizes.forEach(applySize);
         sizes.clear();
       });
     });

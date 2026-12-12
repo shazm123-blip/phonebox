@@ -222,7 +222,7 @@ Citește [detaliile de securitate](GUIDE.md#security--privacy). Pentru a raporta
 ## Dezvoltare
 
 Agentul folosește **.NET 10**; aplicația Android folosește **Kotlin și un WebView** cu widgeturi în JavaScript simplu.
-Aplicația iOS opțională este SwiftUI + `WKWebView` și refolosește resursele panoului Android; vezi
+Aplicația opțională pentru iOS afișează în **SwiftUI** panoul configurat pe computer. Vezi
 [ios/PhoneBox/README.md](../ios/PhoneBox/README.md).
 Pentru build-uri Android, instalează **JDK 17** și **Android SDK Platform 35** (SDK-ul cu care este compilată aplicația; aplicația
 în sine rulează pe Android 5.0, API 21, și mai nou).

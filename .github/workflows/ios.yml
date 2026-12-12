@@ -5,12 +5,10 @@ on:
     branches: [main]
     paths:
       - "ios/**"
-      - "android/app/src/main/assets/www/**"
       - ".github/workflows/ios.yml"
   pull_request:
     paths:
       - "ios/**"
-      - "android/app/src/main/assets/www/**"
       - ".github/workflows/ios.yml"
   workflow_dispatch:
 
@@ -31,7 +29,7 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Pairing and proxy unit tests (no Xcode needed)
+      - name: Pairing and native panel unit tests (no Xcode needed)
         run: swift test --package-path ios/PhoneBox/PhoneBoxKit
 
       - name: Generate the Xcode project
@@ -51,17 +49,21 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Check the bundle (panel assets and shim copied in)
+      - name: Check the native app has no web panel
         working-directory: ios/PhoneBox
         run: |
           set -eu
           app="build/Build/Products/Debug-iphonesimulator/PhoneBox.app"
           test -f "$app/Info.plist"
-          test -f "$app/PanelShim.js"
-          test -f "$app/www/index.html"
-          test -f "$app/www/main.js"
-          test -f "$app/www/widgets/basic.js"
-          test -f "$app/www/style.css"
+          test ! -e "$app/PanelShim.js"
+          test ! -e "$app/www"
+          test -f "$app/PhoneBox"
+          if find "$app" -type f \( -iname '*.html' -o -iname '*.js' -o -iname '*.css' \) | grep .; then exit 1; fi
+          for binary in "$app/PhoneBox" "$app/PhoneBox.debug.dylib"; do
+            test -f "$binary" || continue
+            linked="$(otool -L "$binary")"
+            if grep '/WebKit.framework/' <<< "$linked"; then exit 1; fi
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

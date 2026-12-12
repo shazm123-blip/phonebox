@@ -78,10 +78,17 @@ function config(appearance, only) {
  * The panel on its own page; `old` serves it the way an engine without container units sees it, `noAspectRatio` the
  * way one without aspect-ratio does. `widgets` replaces the first page's widgets.
  */
-async function panel(context, { old, noAspectRatio, appearance, size, widgets }) {
+async function panel(context, { old, noAspectRatio, appearance, size, widgets, ios }) {
   const page = await context.newPage();
   await page.setViewportSize(size);
-  await page.clock.setFixedTime(new Date('2026-11-27T10:42:00'));
+  // Frame-by-frame checks need the engine's own requestAnimationFrame and ResizeObserver ordering.
+  if (ios) {
+    await page.addInitScript(() => {
+      window.__phoneboxIOS = true;
+      window.resizeErrors = [];
+      addEventListener('error', (e) => { if (/ResizeObserver/.test(e.message)) window.resizeErrors.push(e.message); });
+    });
+  } else await page.clock.setFixedTime(new Date('2026-11-27T10:42:00'));
   await page.addInitScript((cfg) => {
     localStorage.setItem('cfg', cfg);
     localStorage.setItem('pb-demo-config', cfg);
@@ -102,6 +109,7 @@ async function panel(context, { old, noAspectRatio, appearance, size, widgets })
     const response = await route.fetch();
     let body = await response.text();
     if (noAspectRatio) body = withoutAspectRatio(body);
+    if (link && ios) body = body.replace(/container-type:[^;}]+/g, ''); // iOS 15 also lacks size containment
     await route.fulfill({ response, body: link ? served(body, !old) : body });
   });
   await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -176,6 +184,42 @@ test('a key that loses its icon size is no longer a container', async ({ context
   // units from the widget again
   for (const page of [native, old]) await page.locator('.key.k-isz-m').evaluate((key) => key.classList.remove('k-isz-m'));
   await expectSameSizes(native, old);
+});
+
+test('iOS without container units paints refreshed cards and resized icons at their final size', async ({ context }) => {
+  const page = await panel(context, { old: true, ios: true, size: { width: 1024, height: 724 }, widgets: [
+    { type: 'quotas', x: 0, y: 0, w: 7, h: 5, options: { pageSize: 1, providers: ['claude', 'grok'] } },
+    { type: 'shortcuts', x: 7, y: 0, w: 5, h: 5, options: { ids: ['s', 'l'] } },
+  ] });
+  await expect(page.locator('.q-dial[data-pb-cq]').first()).toBeVisible();
+  await expect(page.locator('.q-name')).toHaveText('Claude');
+  const samples = await page.evaluate(async () => {
+    const { emit, setKeyFace } = await import('/panel/main.js');
+    const key = document.querySelector('.key[data-id="s"]');
+    const frame = () => new Promise(requestAnimationFrame);
+    const measure = () => [
+      parseFloat(getComputedStyle(key.querySelector('.k-icon')).fontSize),
+      parseFloat(getComputedStyle(document.querySelector('.q-pct')).fontSize),
+      document.querySelector('.q-dial svg').getBoundingClientRect().width,
+    ];
+    const samples = [];
+    for (const change of [
+      () => { setKeyFace(key, { id: 'm', label: 'Medium', icon: '🎵', iconSize: 'm' }); emit('quotas'); },
+      () => document.querySelector('.q-grid').click(),
+    ]) {
+      await frame();
+      change();
+      // Sample the previous paint before any deferred ResizeObserver writes in this frame.
+      const series = [];
+      for (let i = 0; i < 5; i++) { await frame(); series.push(measure()); }
+      samples.push(series);
+    }
+    return samples;
+  });
+  await expect(page.locator('.q-name')).toHaveText('Grok');
+  await expect(page.locator('.key[data-id="s"]')).toHaveClass(/k-isz-m/);
+  expect(await page.evaluate(() => window.resizeErrors)).toEqual([]);
+  for (const series of samples) for (const sizes of series) expect(sizes).toEqual(series.at(-1));
 });
 
 test('the fallbacks for engines without container units are removed once the units are filled in', async ({ context }) => {

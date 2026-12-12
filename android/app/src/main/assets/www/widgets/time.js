@@ -550,15 +550,32 @@ W.checklist = {
       const wrap = h('div', 'note-edit cl-edit'); // .note-edit: Escape and Back close it (main.js)
       const vv = window.visualViewport;
       const fit = () => {
-        if (!wrap.isConnected) { vv.removeEventListener('resize', fit); return; }
-        wrap.style.top = vv.offsetTop + 'px';
+        if (!vv || !wrap.isConnected) {
+          vv?.removeEventListener('resize', fit);
+          vv?.removeEventListener('scroll', fit);
+          return;
+        }
+        const top = vv.height >= window.innerHeight - 2
+          ? 0
+          : Math.max(0, Math.min(vv.offsetTop, window.innerHeight - vv.height));
+        wrap.style.top = top + 'px';
         wrap.style.height = vv.height + 'px';
         wrap.style.bottom = 'auto';
+        wrap.classList.toggle('compact', vv.height < 180);
       };
       vv?.addEventListener('resize', fit);
-      const close = () => { vv?.removeEventListener('resize', fit); wrap.remove(); };
+      vv?.addEventListener('scroll', fit);
+      const close = () => {
+        vv?.removeEventListener('resize', fit);
+        vv?.removeEventListener('scroll', fit);
+        wrap.remove();
+      };
       wrap.close = close;
       wrap.onclick = (e) => { if (e.target === wrap) close(); };
+      wrap.addEventListener('focusout', () => {
+        requestAnimationFrame(fit);
+        setTimeout(fit, 350);
+      });
       const btn = (cls, text) => { const b = h('button', cls, text); b.type = 'button'; return b; };
       const field = (value) => {
         const input = document.createElement('input');
@@ -672,6 +689,7 @@ W.checklist = {
       draw();
       wrap.append(card);
       document.body.append(wrap);
+      fit();
     };
 
     return { update() { if (day() !== lastDay) { lastDay = day(); render(); } } };

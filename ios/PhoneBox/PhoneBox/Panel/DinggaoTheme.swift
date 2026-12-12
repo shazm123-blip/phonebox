@@ -1,0 +1,164 @@
+import PhoneBoxKit
+import SwiftUI
+import UIKit
+
+/// Semantic Dinggao × Apple HIG stage palette resolved from system appearance
+/// and optional desktop theme overrides, with Increase Contrast & Reduce Transparency support.
+struct DinggaoStage: Equatable {
+    let resolution: DinggaoThemeResolution
+    let increasedContrast: Bool
+    let reduceTransparency: Bool
+
+    var isDark: Bool { resolution.isDark }
+    var colorScheme: ColorScheme { isDark ? .dark : .light }
+
+    var background: Color { Color(panelHex: resolution.backgroundHex) }
+    var surface: Color { Color(panelHex: resolution.surfaceHex) }
+    var elevatedSurface: Color { Color(panelHex: resolution.elevatedSurfaceHex) }
+    var insetSurface: Color { Color(panelHex: resolution.insetSurfaceHex) }
+
+    var inkPrimary: Color { Color(panelHex: resolution.inkPrimaryHex) }
+    var inkSecondary: Color {
+        if increasedContrast {
+            return isDark ? Color(panelHex: "CBD5E1") : Color(panelHex: "334155")
+        }
+        return Color(panelHex: resolution.inkSecondaryHex)
+    }
+    var inkTertiary: Color {
+        if increasedContrast { return inkSecondary }
+        return isDark ? Color(panelHex: "94A3B8").opacity(0.78) : Color(panelHex: "475569").opacity(0.82)
+    }
+
+    /// Sole optical focal accent: Ice-Blue (#38BDF8) in Dark, Cobalt (#2563EB / HC #1D4ED8) in Light.
+    var focalAccent: Color {
+        if !isDark && increasedContrast { return Color(panelHex: "1D4ED8") }
+        if isDark && increasedContrast { return Color(panelHex: "7DD3FC") }
+        return Color(panelHex: resolution.focalAccentHex)
+    }
+    var focalGlow: Color { Color(panelHex: resolution.focalGlowHex) }
+    var focalDeep: Color { isDark ? Color(panelHex: "2563EB") : Color(panelHex: "1D4ED8") }
+    var danger: Color { Color(panelHex: resolution.dangerHex) }
+
+    var hairline: Color {
+        let alpha: Double = increasedContrast ? (isDark ? 0.24 : 0.22) : (isDark ? 0.10 : 0.09)
+        return isDark ? .white.opacity(alpha) : Color(panelHex: "0F172A").opacity(alpha)
+    }
+    var specularTop: Color {
+        isDark ? Color(panelHex: "E0F2FE").opacity(increasedContrast ? 0.34 : 0.22) : .white.opacity(0.92)
+    }
+
+    // UIKit bridge colors for CoreGraphics / CADisplayLink high-frequency instruments
+    var uiBackground: UIColor { UIColor(panelHex: resolution.backgroundHex) }
+    var uiSurface: UIColor { UIColor(panelHex: resolution.surfaceHex) }
+    var uiElevatedSurface: UIColor { UIColor(panelHex: resolution.elevatedSurfaceHex) }
+    var uiInsetSurface: UIColor { UIColor(panelHex: resolution.insetSurfaceHex) }
+    var uiInkPrimary: UIColor { UIColor(panelHex: resolution.inkPrimaryHex) }
+    var uiInkSecondary: UIColor {
+        if increasedContrast {
+            return UIColor(panelHex: isDark ? "CBD5E1" : "334155")
+        }
+        return UIColor(panelHex: resolution.inkSecondaryHex)
+    }
+    var uiFocalAccent: UIColor {
+        if !isDark && increasedContrast { return UIColor(panelHex: "1D4ED8") }
+        if isDark && increasedContrast { return UIColor(panelHex: "7DD3FC") }
+        return UIColor(panelHex: resolution.focalAccentHex)
+    }
+    var uiFocalGlow: UIColor { UIColor(panelHex: resolution.focalGlowHex) }
+    var uiFocalDeep: UIColor { UIColor(panelHex: isDark ? "2563EB" : "1D4ED8") }
+    var uiDanger: UIColor { UIColor(panelHex: resolution.dangerHex) }
+
+    static func resolve(
+        themeName: String,
+        systemScheme: ColorScheme,
+        increasedContrast: Bool = false,
+        reduceTransparency: Bool = false
+    ) -> DinggaoStage {
+        DinggaoStage(
+            resolution: DinggaoThemeResolution.resolve(themeName: themeName, systemIsDark: systemScheme == .dark),
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
+    }
+
+    static let adaptiveAccent = Color(
+        UIColor { traits in
+            let hc = traits.accessibilityContrast == .high
+            if traits.userInterfaceStyle == .dark {
+                return UIColor(panelHex: hc ? "7DD3FC" : "38BDF8")
+            }
+            return UIColor(panelHex: hc ? "1D4ED8" : "2563EB")
+        }
+    )
+}
+
+extension UIColor {
+    convenience init(panelHex: String, fallback: UIColor = .systemBlue) {
+        let hex = panelHex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard hex.count == 6, let bits = Int(hex, radix: 16) else {
+            self.init(cgColor: fallback.cgColor)
+            return
+        }
+        self.init(
+            red: CGFloat((bits >> 16) & 0xFF) / 255.0,
+            green: CGFloat((bits >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(bits & 0xFF) / 255.0,
+            alpha: 1.0
+        )
+    }
+}
+
+private struct DinggaoStageKey: EnvironmentKey {
+    static let defaultValue = DinggaoStage.resolve(themeName: "default", systemScheme: .dark)
+}
+
+extension EnvironmentValues {
+    var dinggaoStage: DinggaoStage {
+        get { self[DinggaoStageKey.self] }
+        set { self[DinggaoStageKey.self] = newValue }
+    }
+}
+
+/// Applies Dinggao's dual-layer optical shadow in Light mode and crisp top specular bevel in Dark mode.
+struct DinggaoSurfaceChrome: ViewModifier {
+    @Environment(\.dinggaoStage) private var stage
+    let cornerRadius: CGFloat
+    let elevated: Bool
+    let suppressShadow: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(
+                shape.fill(elevated ? stage.elevatedSurface : stage.surface)
+                    .opacity(stage.reduceTransparency ? 1.0 : (stage.isDark ? 0.96 : 1.0))
+            )
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: stage.isDark
+                            ? [stage.specularTop, stage.hairline, .white.opacity(0.03)]
+                            : [Color(panelHex: "0F172A").opacity(stage.increasedContrast ? 0.22 : 0.08),
+                               Color(panelHex: "0F172A").opacity(stage.increasedContrast ? 0.18 : 0.06)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: stage.increasedContrast ? 1.25 : 0.85
+                )
+            )
+            .shadow(
+                color: (!stage.isDark && !suppressShadow) ? Color(panelHex: "0F172A").opacity(0.055) : .clear,
+                radius: 14, x: 0, y: 6
+            )
+            .shadow(
+                color: (!stage.isDark && !suppressShadow) ? Color(panelHex: "2563EB").opacity(0.06) : .clear,
+                radius: 8, x: 0, y: 2
+            )
+    }
+}
+
+extension View {
+    func dinggaoChrome(cornerRadius: CGFloat, elevated: Bool = false, suppressShadow: Bool = false) -> some View {
+        modifier(DinggaoSurfaceChrome(cornerRadius: cornerRadius, elevated: elevated, suppressShadow: suppressShadow))
+    }
+}

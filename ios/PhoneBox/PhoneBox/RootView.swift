@@ -84,7 +84,7 @@ private struct PanelScreen: View {
     }
 }
 
-/// The part built again with each identity: the WebView, its client and the USB link.
+/// The part built again with each identity: the native panel, its client and the USB link.
 private struct PanelBody: View {
     let computer: PairedComputer
     let others: [PairedComputer]
@@ -198,7 +198,7 @@ private struct ComputerOptionsView: View {
                         if pairing.errorMessage == nil { dismiss() }
                     }
                 } footer: {
-                    Text("Pairings live in the iOS Keychain. Forgetting one removes that computer's agent token from this iPhone.")
+                    Text("Pairings live in the iOS Keychain. Forgetting one removes that computer's agent token from this device.")
                 }
             }
             .navigationTitle("Paired computers")

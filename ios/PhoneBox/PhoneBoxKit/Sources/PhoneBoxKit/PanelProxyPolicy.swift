@@ -12,6 +12,12 @@ import Foundation
 ///
 /// Everything else — other origins, other methods, settings or pairing endpoints — is refused.
 public enum PanelProxyPolicy {
+    /// The panel deadline is expressed in milliseconds.
+    public static func timeoutSeconds(_ header: String?, method: String) -> TimeInterval {
+        guard let ms = header.flatMap(Int.init), ms > 0 else { return method.uppercased() == "POST" ? 30 : 8 }
+        return TimeInterval(min(ms, 30_000)) / 1000
+    }
+
     /// The panel's image endpoints, without the `/agent` prefix. Same list as MainActivity.READ_ONLY_IMAGES.
     public static let readOnlyImagePaths: Set<String> = [
         "/api/art",
@@ -49,5 +55,27 @@ public enum PanelProxyPolicy {
 
         if let query { return agentPath + "?" + query }
         return agentPath
+    }
+
+    /// True when `Content-Type` names a UTF-8 text or JSON media type safe to pass directly across
+    /// `WKScriptMessageHandlerWithReply` without Base64 encoding.
+    public static func isTextContentType(_ contentType: String?) -> Bool {
+        guard let raw = contentType else { return false }
+        let mediaType = raw
+            .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)[0]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !mediaType.isEmpty else { return false }
+        if mediaType.hasPrefix("text/") { return true }
+        switch mediaType {
+        case "application/json",
+             "application/javascript",
+             "application/xml",
+             "application/x-www-form-urlencoded",
+             "image/svg+xml":
+            return true
+        default:
+            return mediaType.hasSuffix("+json") || mediaType.hasSuffix("+xml")
+        }
     }
 }

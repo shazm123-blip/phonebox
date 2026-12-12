@@ -2,6 +2,14 @@ import XCTest
 @testable import PhoneBoxKit
 
 final class PanelProxyPolicyTests: XCTestCase {
+    func testRequestDeadline() {
+        XCTAssertEqual(PanelProxyPolicy.timeoutSeconds("2500", method: "GET"), 2.5)
+        XCTAssertEqual(PanelProxyPolicy.timeoutSeconds("4000", method: "POST"), 4)
+        XCTAssertEqual(PanelProxyPolicy.timeoutSeconds("5000", method: "POST"), 5)
+        XCTAssertEqual(PanelProxyPolicy.timeoutSeconds("-1", method: "GET"), 8)
+        XCTAssertEqual(PanelProxyPolicy.timeoutSeconds("60000", method: "POST"), 30)
+    }
+
     func testPanelRequestsAreForwarded() {
         XCTAssertEqual(
             PanelProxyPolicy.agentRequest(method: "GET", pathAndQuery: "/agent/api/state", hasPanelHeader: true),
@@ -73,5 +81,23 @@ final class PanelProxyPolicyTests: XCTestCase {
 
     func testControlCharactersAreRefused() {
         XCTAssertNil(PanelProxyPolicy.agentRequest(method: "GET", pathAndQuery: "/agent/api/state\r\nX-Bad: 1", hasPanelHeader: true))
+    }
+
+    func testTextContentTypeClassification() {
+        XCTAssertTrue(PanelProxyPolicy.isTextContentType("application/json"))
+        XCTAssertTrue(PanelProxyPolicy.isTextContentType("application/json; charset=utf-8"))
+        XCTAssertTrue(PanelProxyPolicy.isTextContentType("TEXT/PLAIN; charset=UTF-8"))
+        XCTAssertTrue(PanelProxyPolicy.isTextContentType("text/event-stream"))
+        XCTAssertTrue(PanelProxyPolicy.isTextContentType("image/svg+xml"))
+        XCTAssertTrue(PanelProxyPolicy.isTextContentType("application/problem+json"))
+        XCTAssertTrue(PanelProxyPolicy.isTextContentType("application/rss+xml; charset=utf-8"))
+
+        XCTAssertFalse(PanelProxyPolicy.isTextContentType(nil))
+        XCTAssertFalse(PanelProxyPolicy.isTextContentType(""))
+        XCTAssertFalse(PanelProxyPolicy.isTextContentType("image/png"))
+        XCTAssertFalse(PanelProxyPolicy.isTextContentType("image/jpeg"))
+        XCTAssertFalse(PanelProxyPolicy.isTextContentType("image/webp"))
+        XCTAssertFalse(PanelProxyPolicy.isTextContentType("application/octet-stream"))
+        XCTAssertFalse(PanelProxyPolicy.isTextContentType("font/woff2"))
     }
 }

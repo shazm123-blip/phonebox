@@ -5,10 +5,10 @@ struct AgentReply: Equatable {
     let status: Int
     let contentType: String?
     let body: Data
+    var route: String? = nil
 }
 
-/// Talks HTTPS to the paired computer. The Bearer token and the certificate pin live only here: the WebView
-/// never sees either. Hosts are tried in the order the pairing stored them.
+/// Talks HTTPS to the paired computer. The client adds the Bearer token and verifies the certificate pin. Hosts are tried in the order the pairing stored them.
 ///
 /// Several paired computers (two machines, or Windows and macOS on one dual-boot PC, which run different agents with
 /// different certificates, often at the same address): `Failover` decides when to look at the others.
@@ -23,6 +23,7 @@ final class AgentClient {
     private let others: [PairedComputer]
     /// The user's own pick when the panel shows another computer, else nil.
     private let preferred: PairedComputer?
+    private let usbAvailable: () -> Bool
     private let onSwitch: @MainActor (_ from: String, _ to: PairedComputer) -> Void
     private let pinned: PinnedSession
     private let deviceID: String
@@ -34,6 +35,7 @@ final class AgentClient {
     private var probing = false
     private var checkingPreferred = false
     private var invalidated = false
+    private var lastWorkingHost: String?
     /// Counts answers from the computer on screen. A probe started before one of them is stale: the computer is back,
     /// so whatever the probe finds must not take its place.
     private var activeAnswers = 0
@@ -42,11 +44,13 @@ final class AgentClient {
         computer: PairedComputer,
         others: [PairedComputer] = [],
         preferred: PairedComputer? = nil,
+        usbAvailable: @escaping () -> Bool = { true },
         onSwitch: @escaping @MainActor (_ from: String, _ to: PairedComputer) -> Void = { _, _ in }
     ) {
         self.computer = computer
         self.others = others
         self.preferred = preferred.flatMap { pick in others.first { $0.id == pick.id } }
+        self.usbAvailable = usbAvailable
         self.onSwitch = onSwitch
         self.pinned = PinnedSession(pin: computer.fingerprint, timeout: 8)
         self.deviceID = DeviceIdentity.deviceID
@@ -54,36 +58,43 @@ final class AgentClient {
         self.model = DeviceIdentity.model
     }
 
+    var computerPin: String { computer.fingerprint }
+
     /// Forwards one request. Returns nil when no address answered (the caller turns that into the panel's
     /// usual 503 "offline"). Only GET and POST are accepted.
-    func request(method: String, pathAndQuery: String, body: Data? = nil, contentType: String? = nil) async -> AgentReply? {
+    func request(method: String, pathAndQuery: String, body: Data? = nil, contentType: String? = nil, deadline: TimeInterval? = nil) async -> AgentReply? {
         // A request this client never sends is a mistake in the caller, not a computer that doesn't answer: it must
         // not count towards a switch.
         let upper = method.uppercased()
         guard upper == "GET" || upper == "POST", pathAndQuery.hasPrefix("/") else { return nil }
-        let reply = await send(method: upper, pathAndQuery: pathAndQuery, body: body, contentType: contentType)
+        let reply = await send(method: upper, pathAndQuery: pathAndQuery, body: body, contentType: contentType, deadline: deadline)
+        guard !Task.isCancelled else { return nil }
         if reply == nil { activeFailed() } else { activeAnswered() }
         return reply
     }
 
     /// `method` is GET or POST and `pathAndQuery` starts with "/" (checked by `request`).
-    private func send(method upper: String, pathAndQuery: String, body: Data?, contentType: String?) async -> AgentReply? {
+    private func send(method upper: String, pathAndQuery: String, body: Data?, contentType: String?, deadline: TimeInterval?) async -> AgentReply? {
 
-        // The cable first, then the addresses from the pairing link. The relay at 127.0.0.1:8767 only
-        // listens while an authenticated USB pipe exists; otherwise the connection is refused at once and
-        // the Wi-Fi address is tried with no noticeable delay.
-        for endpoint in endpoints {
-            guard let url = URL(string: "https://\(endpoint.host):\(endpoint.port)\(pathAndQuery)") else { continue }
-            var request = URLRequest(url: url)
-            request.httpMethod = upper
-            // A POST can start a macro or toggle a switch: it gets the agent's long timeout, like on Android.
-            request.timeoutInterval = upper == "POST" ? 30 : 8
-            identify(&request, token: computer.token)
+        // The cable first (only when USBLink actually holds an authenticated pipe), then the paired
+        // computer's Wi-Fi/Tailscale addresses with the last reachable host tried first.
+        for endpoint in currentEndpoints() {
+            let remaining = deadline.map { $0 - ProcessInfo.processInfo.systemUptime }
+            guard !Task.isCancelled, (remaining ?? 1) > 0 else { return nil }
+            let cap: TimeInterval = (upper == "POST" || deadline != nil) ? 30 : 8
+            guard var request = makeRequest(
+                method: upper,
+                host: endpoint.host,
+                port: endpoint.port,
+                pathAndQuery: pathAndQuery,
+                timeout: min(remaining ?? cap, cap)
+            ) else { continue }
             if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
             if let body { request.httpBody = body }
 
             do {
                 let (response, data) = try await pinned.data(for: request)
+                if !endpoint.isUSB { rememberWorkingHost(endpoint.host) }
                 let status = response.statusCode
                 if !(100...599).contains(status) || (300..<400).contains(status) {
                     return AgentReply(
@@ -95,7 +106,8 @@ final class AgentClient {
                 return AgentReply(
                     status: status,
                     contentType: response.value(forHTTPHeaderField: "Content-Type"),
-                    body: data
+                    body: data,
+                    route: endpoint.isUSB ? "usb" : "wifi"
                 )
             } catch {
                 // A POST may already have run on the computer even though the answer never arrived: never send
@@ -112,16 +124,63 @@ final class AgentClient {
         return nil
     }
 
-    /// The USB relay's loopback address, then the paired computer's Wi-Fi/Tailscale addresses.
-    private var endpoints: [(host: String, port: Int)] {
-        [(host: "127.0.0.1", port: Int(USBLink.proxyPort))]
-            + computer.hosts.map { (host: $0, port: computer.port) }
+    /// Candidate endpoints in priority order: active USB relay (skipped when no cable pipe exists),
+    /// followed by Wi-Fi/Tailscale hosts with the last reachable host moved first.
+    func currentEndpoints() -> [(host: String, port: Int, isUSB: Bool)] {
+        var list: [(host: String, port: Int, isUSB: Bool)] = []
+        if usbAvailable() {
+            list.append((host: "127.0.0.1", port: Int(USBLink.proxyPort), isUSB: true))
+        }
+        lock.lock()
+        let sticky = lastWorkingHost
+        lock.unlock()
+        if let sticky, computer.hosts.contains(sticky) {
+            list.append((host: sticky, port: computer.port, isUSB: false))
+        }
+        for host in computer.hosts where host != sticky {
+            list.append((host: host, port: computer.port, isUSB: false))
+        }
+        return list
+    }
+
+    func makeRequest(
+        method: String,
+        host: String,
+        port: Int,
+        pathAndQuery: String,
+        timeout: TimeInterval
+    ) -> URLRequest? {
+        guard let url = URL(string: "https://\(host):\(port)\(pathAndQuery)") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        identify(&request, token: computer.token)
+        request.setValue(host == "127.0.0.1" ? "usb" : "wifi", forHTTPHeaderField: "X-PhoneBox-Transport")
+        return request
+    }
+
+    func noteStreamAnswered(host: String?) {
+        if let host, host != "127.0.0.1" {
+            rememberWorkingHost(host)
+        }
+        activeAnswered()
+    }
+
+    func noteStreamFailed() {
+        activeFailed()
+    }
+
+    private func rememberWorkingHost(_ host: String) {
+        lock.lock()
+        lastWorkingHost = host
+        lock.unlock()
     }
 
     private func identify(_ request: inout URLRequest, token: String) {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(appVersion, forHTTPHeaderField: "X-PhoneBox-App")
         request.setValue("ios", forHTTPHeaderField: "X-PhoneBox-Platform")
+        request.setValue("1", forHTTPHeaderField: "X-PhoneBox-Panel")
         request.setValue(deviceID, forHTTPHeaderField: "X-PhoneBox-Device")
         request.setValue(model, forHTTPHeaderField: "X-PhoneBox-Model")
     }

@@ -8,6 +8,8 @@ struct UnpairedView: View {
     @State private var showScanner = false
     @State private var showPaste = false
     @State private var pastedLink = ""
+    private var deviceName: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
+
     /// Shown from the paired computers sheet to add one more computer, with a way back.
     private let addingAnother: Bool
     private let onDone: () -> Void
@@ -81,7 +83,7 @@ struct UnpairedView: View {
                 Text("PhoneBox")
                     .font(.system(size: 34, weight: .bold, design: .rounded))
             }
-            Text(addingAnother ? "Pair another computer." : "This iPhone is not paired with a computer yet.")
+            Text(addingAnother ? "Pair another computer." : "This \(deviceName) is not paired with a computer yet.")
                 .font(.title3.weight(.medium))
             Text(addingAnother
                  ? "Another PC, or the other operating system of a dual-boot PC. The panel switches to whichever paired computer answers."
@@ -94,7 +96,7 @@ struct UnpairedView: View {
         VStack(alignment: .leading, spacing: 12) {
             step(1, "On the computer, open PhoneBox settings → Wi-Fi & Tailscale and switch on “Let the phone connect without the USB cable”.")
             step(2, "Choose “Pair a phone over Wi-Fi”. The settings page shows a QR code and a short check code.")
-            step(3, "Scan the QR code with this iPhone and confirm that the check code matches the one on the computer.")
+            step(3, "Scan the QR code and confirm that the check code matches the one on the computer.")
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -162,8 +164,8 @@ struct UnpairedView: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("The iPhone must be on the same Wi-Fi or Tailscale network as the computer. iOS may ask for Local Network access the first time; allow it.")
-            Text("Pair over Wi-Fi or Tailscale. After pairing, an iPhone can also connect over USB through a desktop agent with iOS USB support. Android-only panel features (light and proximity sensors, phone battery, dictation, haptics, volume-key paging and forced landscape) are not implemented.")
+            Text("Connect this \(deviceName) to the same Wi-Fi or Tailscale network as the computer. Allow Local Network access when prompted.")
+            Text("After pairing, you can also connect over USB if the desktop agent supports it.")
         }
         .font(.footnote)
         .foregroundStyle(.secondary)

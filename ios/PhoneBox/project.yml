@@ -17,10 +17,6 @@ targets:
     platform: iOS
     sources:
       - path: PhoneBox
-        excludes:
-          - "Resources/PanelShim.js"
-      - path: PhoneBox/Resources/PanelShim.js
-        buildPhase: resources
     dependencies:
       - package: PhoneBoxKit
         product: PhoneBoxKit
@@ -49,6 +45,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        NSMicrophoneUsageDescription: PhoneBox uses the microphone when you start dictation or a Home Assistant voice command.
+        NSSpeechRecognitionUsageDescription: PhoneBox transcribes dictation and Home Assistant commands for review. Audio may be processed by Apple unless offline recognition is enabled.
         NSCameraUsageDescription: PhoneBox scans the pairing QR code that your desktop agent shows.
         NSLocalNetworkUsageDescription: PhoneBox connects to your paired computer on the local network or Tailscale.
         ITSAppUsesNonExemptEncryption: false
@@ -63,21 +61,6 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_STYLE: Automatic
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        # The panel is copied from the Android app's assets, outside this project directory.
-        ENABLE_USER_SCRIPT_SANDBOXING: NO
-    postBuildScripts:
-      - name: Copy the PhoneBox web panel
-        basedOnDependencyAnalysis: false
-        script: |
-          set -eu
-          panel_src="${SRCROOT}/../../android/app/src/main/assets/www"
-          resources_dir="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
-          if [ ! -f "${panel_src}/index.html" ]; then
-            echo "error: the PhoneBox panel is missing at ${panel_src}" >&2
-            exit 1
-          fi
-          mkdir -p "${resources_dir}/www"
-          /usr/bin/rsync -a --delete --exclude '.DS_Store' "${panel_src}/" "${resources_dir}/www/"
 
 schemes:
   PhoneBox:

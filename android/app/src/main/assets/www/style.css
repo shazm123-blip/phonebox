@@ -2656,17 +2656,26 @@ body.controls-left #approval.with-always .ap-btn, body.controls-right #approval.
 /* Note editor (tap a Note widget on the phone) */
 /* at the top of the screen: the on-screen keyboard opens over the bottom, and in the app's full screen Android does not
    make the page shorter for it (#1110) */
-.note-edit { position: fixed; inset: 0; z-index: 9999; background: rgba(0, 0, 0, .55); display: flex; align-items: flex-start; justify-content: center; padding: 16px; }
-.note-card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px; width: min(92vw, 560px); display: flex; flex-direction: column; gap: 10px; box-shadow: 0 10px 40px rgba(0, 0, 0, .5); }
+.note-edit { position: fixed; inset: 0; z-index: 9999; box-sizing: border-box; background: rgba(0, 0, 0, .55); display: flex; align-items: flex-start; justify-content: center; padding: 16px; }
+.note-card { box-sizing: border-box; max-height: 100%; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px; width: min(92vw, 560px); display: flex; flex-direction: column; gap: 10px; box-shadow: 0 10px 40px rgba(0, 0, 0, .5); }
 .note-ta { width: 100%; box-sizing: border-box; font: inherit; font-size: 16px; line-height: 1.4; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); resize: vertical; }
 .note-actions { display: flex; gap: 8px; justify-content: flex-end; }
 /* a short screen (a phone in landscape): three lines beside the buttons, so the editor fits above the keyboard */
 @media (max-height: 500px) {
   .note-edit { padding: 8px 16px; }
   .note-card { flex-direction: row; align-items: stretch; gap: 8px; padding: 10px; width: min(96vw, 720px); }
-  .note-ta { flex: 1; min-width: 0; height: calc(3 * 1.4em + 22px); resize: none; }
+  .note-ta { flex: 1; min-width: 0; height: calc(3 * 1.4em + 22px); max-height: 100%; resize: none; }
   .note-actions { flex-direction: column; justify-content: flex-start; }
 }
+/* when the on-screen keyboard leaves a very narrow strip (e.g. iPhone landscape + accessory bar), keep everything inside vv.height */
+.note-edit.compact { padding: 4px 12px; }
+.note-edit.compact .note-card { flex-direction: row; align-items: stretch; gap: 8px; padding: 6px 8px; width: min(96vw, 720px); max-height: 100%; }
+.note-edit.compact .note-ta { flex: 1; min-width: 0; height: auto; min-height: 0; max-height: 100%; padding: 6px 8px; font-size: 15px; line-height: 1.3; resize: none; }
+.note-edit.compact .note-actions { flex-direction: row; align-items: center; gap: 6px; flex-shrink: 0; }
+.note-edit.compact .note-actions .btn { min-height: 32px; padding: 0 10px; }
+.cl-edit.compact .cl-card { padding: 6px 8px; gap: 4px; max-height: 100%; }
+.cl-edit.compact .cl-ed-in, .cl-edit.compact .cl-card .btn { min-height: 32px; }
+.cl-edit.compact .cl-ed-list { min-height: 0; }
 
 /* Checklist editor (the ✎ in a Checklist's header on the phone, #1252): the overlay is a .note-edit, so it sits at the
    top above the keyboard and closes with Escape and Back the same way; the card is its own, a list with an add row */

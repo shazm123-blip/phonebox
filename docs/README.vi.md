@@ -221,7 +221,7 @@ Các nguồn cấp công khai được hỗ trợ có thể dự phòng qua agen
 ## Phát triển
 
 Agent dùng **.NET 10**; ứng dụng Android dùng **Kotlin và WebView** với các widget viết bằng JavaScript thuần. Ứng dụng
-iOS tùy chọn dùng SwiftUI + `WKWebView` và tái sử dụng các tài nguyên bảng điều khiển của Android; xem
+iOS tùy chọn dùng **SwiftUI** để hiển thị bảng điều khiển theo cấu hình từ máy tính. Xem
 [ios/PhoneBox/README.md](../ios/PhoneBox/README.md).
 Để dựng bản Android, cài **JDK 17** và **Android SDK Platform 35** (SDK dùng để dựng ứng dụng; bản thân ứng dụng
 chạy trên Android 5.0, API 21, trở lên).

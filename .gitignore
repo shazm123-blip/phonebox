@@ -25,6 +25,7 @@ dist/
 ios/PhoneBox/PhoneBox.xcodeproj/
 ios/PhoneBox/Support/Info.plist
 ios/PhoneBox/build/
+ios/PhoneBox/PhoneBoxKit/.build/
 DerivedData/
 
 # Local tooling / personal data

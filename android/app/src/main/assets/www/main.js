@@ -115,9 +115,17 @@ export const DEFAULT_CFG = {
   shortcuts: [],
 };
 
+// The iOS shell keeps one WebKit origin across all paired computers. Only their
+// device-specific state is scoped here. Language remains an app-wide preference.
+const storagePC = window.__phoneboxIOS && window.__phoneboxBridgeState?.pcs?.find((p) => p.active)?.id;
+const storagePrefix = storagePC ? 'pc:' + storagePC + ':' : '';
+if (storagePrefix) {
+  // Older agents could include local command details in the shared cache.
+  try { localStorage.removeItem('cfg'); } catch (_) {}
+}
 export const store = {
-  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (_) { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} },
+  get(k, d) { try { const v = localStorage.getItem(storagePrefix + k); return v ? JSON.parse(v) : d; } catch (_) { return d; } },
+  set(k, v) { try { localStorage.setItem(storagePrefix + k, JSON.stringify(v)); } catch (_) {} },
 };
 
 export let cfg = PREVIEW ? { ...DEFAULT_CFG, pages: [] } : { ...DEFAULT_CFG, ...store.get('cfg', {}) };
@@ -140,7 +148,8 @@ let refreshBatteryReminder;
 export let aodOn = !PREVIEW && store.get('aod', false) === true;
 let aodExitTimer = 0;
 export let evSeq = null;          // last event seq the agent reported in a state (notifications, page switches…)
-let evReplay = false;             // the agent restarted: the next poll replays the events it kept (from 0)
+let evReplay = false;             // replay missed events before releasing newer live events
+let evReplayFrom = 0;             // fixed cursor while new state frames continue advancing evSeq
 let evGen = 0;                    // bumped when a restart arms evReplay, so an answer already in flight cannot disarm a newer one
 let stateTs = 0;                  // server ts of the newest state applied (a late response must not reset the events)
 let stateTsAt = 0;                // when (on this phone's clock) the state carrying stateTs arrived
@@ -1385,7 +1394,7 @@ let phoneMedia = null;   // what the phone plays (the app's media object, with p
 let phoneTrack = null;   // smoothed phone track (retains timeline & optimistic play/seek holds)
 let phoneJson = 'null';  // the last message from the phone, to tell a repeat from a change
 let phoneMediaRead = false;
-const MEDIA_CHOICE_KEY = 'pb-media-choice';
+const MEDIA_CHOICE_KEY = storagePrefix + 'pb-media-choice';
 let mediaChoiceMap = null; // widgetKey -> 'phone' | 'mac' (restored from localStorage, kept in memory)
 function loadChoiceMap() {
   if (mediaChoiceMap) return mediaChoiceMap;
@@ -4636,7 +4645,7 @@ export function applyState(s, replayGen = null) {
   if (fresh) {
     if (s.ts != null) { stateTs = s.ts; stateTsAt = Date.now(); }
     // the agent restarted: it counts events from 0 again — forget what was handled and replay its backlog once
-    if (evSeq != null && s.evSeq != null && s.evSeq < evSeq) { evSeen.clear(); evQueue = []; evDrop = 0; evReplay = true; evGen++; evSeq = 0; }
+    if (evSeq != null && s.evSeq != null && s.evSeq < evSeq) { evSeen.clear(); evQueue = []; evDrop = 0; evReplay = true; evReplayFrom = 0; evGen++; evSeq = 0; }
     evSeq = Math.max(evSeq ?? 0, s.evSeq ?? 0);
   }
   // the "back" event can be missed while offline; the list of active rules settles it
@@ -4678,8 +4687,20 @@ export let lastStateAt = 0;
 window.onAgentStream = (event, data) => {
   // the stream can send events before its first state (Program.cs sends the backlog first): an event that is only
   // new to this run would dispatch now and again when the replay delivers it — hold them until the state decides
-  if (event === 'open') { streamOn = true; evPre = []; pollFails = 0; return; } // the agent answers: a later outage starts a fresh back-off
-  if (event === 'close') { streamOn = false; return; }
+  if (event === 'open') {
+    if (window.__phoneboxIOS) {
+      try { window.__phoneboxStreamRoute = JSON.parse(data).route === 'usb' ? 'usb' : 'wifi'; } catch (_) {}
+      // Freeze the last known sequence before the first new state arrives. A poll
+      // that started on an older connection cannot disarm this replay.
+      if (evSeq != null) {
+        if (!evReplay) evReplayFrom = evSeq;
+        evReplay = true;
+        evGen++;
+      }
+    }
+    streamOn = true; evPre = []; pollFails = 0; return;
+  }
+  if (event === 'close') { streamOn = false; if (window.__phoneboxIOS) window.__phoneboxStreamRoute = ''; return; }
   let d;
   try { d = JSON.parse(data); } catch (_) { return; }
   if (event === 'state') { applyState(d); for (const e of evPre || []) evOffer(e); evPre = null; }
@@ -4727,7 +4748,7 @@ export async function poll() {
   if (!streaming() || evReplay) {
     const replay = evReplay, gen = evGen;
     try {
-      const s = await api('/state' + (replay ? '?ev=0' : evSeq != null ? '?ev=' + evSeq : ''));
+      const s = await api('/state' + (replay ? '?ev=' + evReplayFrom : evSeq != null ? '?ev=' + evSeq : ''));
       pollFails = 0;
       // disarm only when this replay's own answer applied: a stale answer or a restart armed meanwhile keeps it
       // on, and so does an answer that ends before the seqs pushed out of the full buffer — the next pass gets them
@@ -4831,7 +4852,8 @@ function reportBattery() {
     const b = JSON.parse(bridge.battery());
     // the phone's view of its USB link lets the agent explain a cable that only charges (see UsbDoctor.cs)
     const usb = b.usb ? ['connected', 'configured', 'adb'].filter((k) => b.usb[k]).join(',') || 'none' : '';
-    if (b.level >= 0) api(`/phone/battery?level=${b.level}&plugged=${!!b.plugged}&temp=${b.temp || 0}&source=${b.source || ''}&usb=${usb}&viewWidth=${window.innerWidth}&viewHeight=${window.innerHeight}`, 'POST', 4000).catch(() => {});
+    const temp = Number.isFinite(b.temp) ? '&temp=' + b.temp : '';
+    if (b.level >= 0) api(`/phone/battery?level=${b.level}&plugged=${!!b.plugged}${temp}&source=${b.source || ''}&usb=${usb}&viewWidth=${window.innerWidth}&viewHeight=${window.innerHeight}`, 'POST', 4000).catch(() => {});
   } catch (_) {}
 }
 let resizeReportTimer;

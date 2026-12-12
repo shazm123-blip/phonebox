@@ -31,6 +31,17 @@ final class USBLink: ObservableObject {
     /// True while at least one authenticated pipe (idle or in use) exists. Shown in the options sheet.
     @Published private(set) var isConnected = false
 
+    private let transportLock = NSLock()
+    private var _hasActiveTransport = false
+
+    /// Thread-safe instant transport check so `AgentClient` and `AgentStream` can skip `127.0.0.1:8767`
+    /// completely when no USB cable pipe is active.
+    var hasActiveTransport: Bool {
+        transportLock.lock()
+        defer { transportLock.unlock() }
+        return _hasActiveTransport
+    }
+
     private let token: String
     private let queue = DispatchQueue(label: "net.oxog.phonebox.usb")
     private enum ListenerRole { case host, proxy }
@@ -54,8 +65,7 @@ final class USBLink: ObservableObject {
     }
 
     func stop() {
-        queue.async { [weak self] in
-            guard let self else { return }
+        queue.async { [self] in
             self.running = false
             for listener in self.listeners.values { listener.cancel() }
             self.listeners.removeAll()
@@ -297,6 +307,9 @@ final class USBLink: ObservableObject {
     // MARK: - Helpers
 
     private func publish(_ connected: Bool) {
+        transportLock.lock()
+        _hasActiveTransport = connected
+        transportLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isConnected != connected else { return }
             self.isConnected = connected
