@@ -1,0 +1,81 @@
+{
+  "name": "dotnet10-macos-arm64",
+  "timestamp": "2026-12-12T10:03:26+0800",
+  "artifact_size_mb": 116.28,
+  "cold_start": {
+    "runs_ms": [
+      2081.0,
+      1140.9,
+      1159.1,
+      1156.6,
+      1189.6
+    ],
+    "median_ms": 1159.1,
+    "min_ms": 1140.9,
+    "max_ms": 2081.0
+  },
+  "idle": {
+    "samples": 30,
+    "cpu_pct": {
+      "avg": 2.61,
+      "max": 9.0,
+      "p50": 1.65
+    },
+    "top_mem_mb": {
+      "avg": 105.03,
+      "max": 114.0,
+      "p50": 103.0
+    },
+    "ps_rss_mb": {
+      "avg": 141.31,
+      "max": 150.36,
+      "p50": 139.7
+    },
+    "idle_wakeups_per_s": {
+      "avg": 10.3,
+      "max": 12,
+      "p50": 11.0
+    },
+    "power_score": {
+      "avg": 2.61,
+      "max": 9.0,
+      "p50": 1.65
+    }
+  },
+  "active": {
+    "samples": 30,
+    "cpu_pct": {
+      "avg": 10.41,
+      "max": 23.7,
+      "p50": 10.95
+    },
+    "top_mem_mb": {
+      "avg": 129.57,
+      "max": 136.0,
+      "p50": 129.0
+    },
+    "ps_rss_mb": {
+      "avg": 168.86,
+      "max": 175.94,
+      "p50": 169.23
+    },
+    "idle_wakeups_per_s": {
+      "avg": 20.03,
+      "max": 26,
+      "p50": 22.0
+    },
+    "power_score": {
+      "avg": 10.43,
+      "max": 23.8,
+      "p50": 10.95
+    }
+  },
+  "workload": {
+    "sse_events_received": 32,
+    "poll_requests": 118,
+    "poll_p50_ms": 1.32,
+    "burst_100_p50_ms": 0.37,
+    "burst_100_p95_ms": 0.68
+  },
+  "post_load_rss_mb": 172.92
+}

@@ -1,0 +1,12 @@
+[package]
+name = "pb-push"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+indexmap = { version = "2", features = ["serde"] }
+pb-config = { path = "../pb-config" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }

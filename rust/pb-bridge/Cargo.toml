@@ -1,0 +1,15 @@
+[package]
+name = "pb-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hmac = "0.12"
+libc = "0.2"
+pb-config = { path = "../pb-config" }
+pb-tls = { path = "../pb-tls" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }

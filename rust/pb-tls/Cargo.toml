@@ -1,0 +1,20 @@
+[package]
+name = "pb-tls"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+libc = "0.2"
+p12-keystore = "0.4"
+pb-config = { path = "../pb-config" }
+pb-gate = { path = "../pb-gate" }
+rcgen = "0.14"
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+time = "0.3"

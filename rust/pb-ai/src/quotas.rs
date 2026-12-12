@@ -1,0 +1,890 @@
+//! AI subscription quota monitor (`agent/PhoneBox.Agent/QuotaMonitor.cs` & `CodexQuota.cs`).
+//!
+//! Demand-cached (30 s TTL, zero idle background wakeups):
+//! - Codex local rollout tail (`~/.codex/sessions/**/rollout-*.jsonl`, last 1 MiB) + window rollover
+//! - Opt-in live Codex CLI JSON-RPC (`codex app-server`, `account/rateLimits/read`)
+//! - Claude Code local cache (`~/Library/Application Support/PhoneBox/claude-quota.json`)
+
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Map, Value, json};
+
+use crate::claude_quota::{ClaudeAccountState, ExtraClaudeTracker, read_claude_cache};
+use crate::codex_quota::{CODEX_LIVE_STALE_MS, CodexLiveState};
+use crate::codexbar::{
+    CodexBarState, FRESH_EXTERNAL_MS, QuotaOverview, antigravity_select, grok_select,
+    select_overview, select_provider,
+};
+use crate::grok_quota::{GrokQuotaState, default_auth_path as default_grok_auth_path};
+use crate::http_client::{show_provider_quota, show_quota_overview};
+use crate::sessions::codex_sessions_root;
+use crate::time_util::{now_epoch_ms, parse_iso_ms, system_time_to_epoch_ms};
+use crate::vibe_quota::VibeQuotaState;
+
+const TAIL_BYTES: u64 = 1 << 20; // 1 MiB
+const REFRESH_TTL: Duration = Duration::from_secs(30);
+
+/// Serializes integer-valued `f64`s without `.0`, matching `.NET System.Text.Json`.
+fn serialize_dotnet_f64<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
+        s.serialize_i64(*v as i64)
+    } else {
+        s.serialize_f64(*v)
+    }
+}
+
+fn serialize_opt_dotnet_f64<S: Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(n) => serialize_dotnet_f64(n, s),
+        None => s.serialize_none(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaLimit {
+    pub label: String,
+    #[serde(serialize_with = "serialize_dotnet_f64")]
+    pub percent: f64,
+    pub resets_at: Option<i64>,
+    pub window_sec: Option<i64>,
+    pub severity: String,
+    pub reset_description: Option<String>,
+    #[serde(serialize_with = "serialize_opt_dotnet_f64")]
+    pub delta_percent: Option<f64>,
+    #[serde(serialize_with = "serialize_opt_dotnet_f64")]
+    pub expected_percent: Option<f64>,
+    pub pace_on_track: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexUsage {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub total_input: Option<i64>,
+    pub total_cached: Option<i64>,
+    pub total_output: Option<i64>,
+    pub total_reasoning: Option<i64>,
+    pub total_tokens: Option<i64>,
+    pub last_input: Option<i64>,
+    pub last_output: Option<i64>,
+    pub context_window: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaProvider {
+    pub id: String,
+    pub name: String,
+    pub plan: String,
+    pub limits: Vec<QuotaLimit>,
+    pub extra: Option<String>,
+    pub updated_at: Option<i64>,
+    pub error: Option<String>,
+    pub codex: Option<CodexUsage>,
+    pub source: String,
+}
+
+fn str_prop<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str)
+}
+
+fn num_prop(v: &Value, k: &str) -> Option<f64> {
+    v.get(k)
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+}
+
+fn i64_prop(v: &Value, k: &str) -> Option<i64> {
+    v.get(k).and_then(Value::as_i64)
+}
+
+/// Formats an integer with ASCII thousands separators (`66312` -> `"66,312"`).
+pub fn format_thousands(n: i64) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn read_tail_lines(path: &Path) -> Option<(String, bool)> {
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let len = file_len.min(TAIL_BYTES);
+    f.seek(SeekFrom::Start(file_len - len)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact(&mut buf).ok()?;
+    let sliced = file_len > len;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if !sliced && text.starts_with('\u{FEFF}') {
+        text.remove(0);
+    }
+    Some((text, sliced))
+}
+
+fn last_line_with(path: &Path, needle: &str) -> Option<String> {
+    let (text, sliced) = read_tail_lines(path)?;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let min_idx = usize::from(sliced);
+    for &line in lines[min_idx..].iter().rev() {
+        if !line.contains(needle) || !line.contains("\"primary\"") {
+            continue;
+        }
+        if serde_json::from_str::<Value>(line).is_ok() {
+            return Some(line.to_string());
+        }
+    }
+    None
+}
+
+fn read_codex_usage(path: &Path, fallback_updated_at: i64) -> Option<CodexUsage> {
+    let (text, sliced) = read_tail_lines(path)?;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let min_idx = usize::from(sliced);
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut info: Option<Value> = None;
+    let mut updated_at = fallback_updated_at;
+
+    for &line in lines[min_idx..].iter().rev() {
+        if info.is_some() && model.is_some() {
+            break;
+        }
+        if !line.contains("\"token_count\"") && !line.contains("\"turn_context\"") {
+            continue;
+        }
+        let Ok(root) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(payload) = root.get("payload") else {
+            continue;
+        };
+        if info.is_none()
+            && str_prop(payload, "type") == Some("token_count")
+            && let Some(ti) = payload.get("info").filter(|v| v.is_object())
+        {
+            info = Some(ti.clone());
+            if let Some(ts) = str_prop(&root, "timestamp").and_then(parse_iso_ms) {
+                updated_at = ts;
+            }
+        }
+        if model.is_none() && str_prop(&root, "type") == Some("turn_context") {
+            model = str_prop(payload, "model").map(str::to_string);
+            effort = str_prop(payload, "effort").map(str::to_string);
+        }
+    }
+
+    if info.is_none() && model.is_none() {
+        return None;
+    }
+    let token = info.as_ref();
+    let total = token.and_then(|t| t.get("total_token_usage"));
+    let last = token.and_then(|t| t.get("last_token_usage"));
+    Some(CodexUsage {
+        model,
+        effort,
+        total_input: total.and_then(|t| i64_prop(t, "input_tokens")),
+        total_cached: total.and_then(|t| i64_prop(t, "cached_input_tokens")),
+        total_output: total.and_then(|t| i64_prop(t, "output_tokens")),
+        total_reasoning: total.and_then(|t| i64_prop(t, "reasoning_output_tokens")),
+        total_tokens: total.and_then(|t| i64_prop(t, "total_tokens")),
+        last_input: last.and_then(|l| i64_prop(l, "input_tokens")),
+        last_output: last.and_then(|l| i64_prop(l, "output_tokens")),
+        context_window: token.and_then(|t| i64_prop(t, "model_context_window")),
+        updated_at,
+    })
+}
+
+fn collect_all_rollouts(dir: &Path, out: &mut Vec<(PathBuf, i64)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_all_rollouts(&p, out);
+        } else if meta.is_file()
+            && let Some(name) = p.file_name().and_then(|s| s.to_str())
+            && name.starts_with("rollout-")
+            && name.ends_with(".jsonl")
+            && let Ok(mtime) = meta.modified()
+        {
+            out.push((p, system_time_to_epoch_ms(mtime)));
+        }
+    }
+}
+
+/// Exact port of `QuotaMonitor.ReadCodex` (`QuotaMonitor.cs:1185-1229`).
+pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut files = Vec::new();
+    collect_all_rollouts(root, &mut files);
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+    for (path, mtime_ms) in files.into_iter().take(5) {
+        let Some(line) = last_line_with(&path, "\"rate_limits\"") else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(rl) = doc
+            .get("payload")
+            .and_then(|p| p.get("rate_limits"))
+            .filter(|v| v.is_object())
+        else {
+            continue;
+        };
+
+        let mut limits = Vec::new();
+        for key in ["primary", "secondary"] {
+            let Some(w) = rl.get(key).filter(|v| v.is_object()) else {
+                continue;
+            };
+            let mins = num_prop(w, "window_minutes").unwrap_or(0.0) as i64;
+            let label = match mins {
+                300 => "5-hour".to_string(),
+                10080 => "Weekly".to_string(),
+                m if m >= 1440 => format!("{}-day", m / 1440),
+                m if m > 0 => format!("{}-hour", m / 60),
+                _ => key.to_string(),
+            };
+            let resets = i64_prop(w, "resets_at")
+                .map(|r| r * 1000)
+                .or_else(|| num_prop(w, "resets_in_seconds").map(|rs| mtime_ms + (rs * 1000.0) as i64));
+            let pct = num_prop(w, "used_percent").unwrap_or(0.0);
+            let severity = if pct >= 95.0 {
+                "critical"
+            } else if pct >= 80.0 {
+                "warning"
+            } else {
+                "normal"
+            };
+            limits.push(QuotaLimit {
+                label,
+                percent: pct,
+                resets_at: resets,
+                window_sec: (mins > 0).then_some(mins * 60),
+                severity: severity.to_string(),
+                reset_description: None,
+                delta_percent: None,
+                expected_percent: None,
+                pace_on_track: None,
+            });
+        }
+
+        let mut extra: Option<String> = None;
+        if let Some(cr) = rl.get("credits").filter(|v| v.is_object()) {
+            if cr.get("unlimited").and_then(Value::as_bool) == Some(true) {
+                extra = Some("Credits: unlimited".to_string());
+            } else if cr.get("has_credits").and_then(Value::as_bool) == Some(true)
+                && let Some(b) = str_prop(cr, "balance")
+                && let Ok(bal) = b.parse::<f64>()
+                && bal.is_finite()
+            {
+                extra = Some(format!("Credits: {}", format_thousands(bal.round() as i64)));
+            } else if cr.get("has_credits").and_then(Value::as_bool) == Some(false) {
+                extra = Some("Credits not enabled".to_string());
+            }
+        }
+        let reached = limits.iter().any(|l| l.percent >= 100.0)
+            || rl.get("rate_limit_reached_type").is_some_and(Value::is_string)
+            || rl.get("spend_control_reached").and_then(Value::as_bool) == Some(true);
+        if reached {
+            extra = Some(match extra {
+                Some(x) if !x.is_empty() => format!("Limit reached · {x}"),
+                _ => "Limit reached".to_string(),
+            });
+        }
+
+        let plan = match str_prop(rl, "plan_type") {
+            Some(pt) if !pt.is_empty() => {
+                let mut chars = pt.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => "Codex".to_string(),
+                }
+            }
+            _ => "Codex".to_string(),
+        };
+
+        return Some(QuotaProvider {
+            id: "codex".to_string(),
+            name: "Codex".to_string(),
+            plan,
+            limits,
+            extra,
+            updated_at: Some(mtime_ms),
+            error: None,
+            codex: read_codex_usage(&path, mtime_ms),
+            source: "local".to_string(),
+        });
+    }
+
+    Some(QuotaProvider {
+        id: "codex".to_string(),
+        name: "Codex".to_string(),
+        plan: "Codex".to_string(),
+        limits: Vec::new(),
+        extra: None,
+        updated_at: None,
+        error: Some("No quota data in recent sessions".to_string()),
+        codex: None,
+        source: "local".to_string(),
+    })
+}
+
+/// Exact port of `QuotaMonitor.Rolled` (`QuotaMonitor.cs:352-362`).
+pub fn rolled(mut p: QuotaProvider, now_ms: i64) -> QuotaProvider {
+    if !p.limits.iter().any(|l| l.resets_at.is_some_and(|r| r <= now_ms)) {
+        return p;
+    }
+    for l in &mut p.limits {
+        if l.resets_at.is_some_and(|r| r <= now_ms) {
+            l.percent = 0.0;
+            l.resets_at = None;
+            l.severity = "normal".to_string();
+            l.reset_description = None;
+            l.delta_percent = None;
+            l.expected_percent = None;
+            l.pace_on_track = None;
+        }
+    }
+    const REACHED: &str = "Limit reached";
+    if p.source != "codex-app-server"
+        && !p.limits.iter().any(|l| l.percent >= 100.0)
+        && let Some(ref x) = p.extra
+        && x.starts_with(REACHED)
+    {
+        // Match C#'s UTF-16 char-offset `x[(reached.Length + 3)..]` safely in UTF-8 (`" · "` is 3 chars / 4 bytes).
+        let rest: String = x.chars().skip(REACHED.chars().count() + 3).collect();
+        p.extra = if rest.is_empty() { None } else { Some(rest) };
+    }
+    p
+}
+
+#[derive(Default)]
+struct PublishedQuotas {
+    codex_local: Option<QuotaProvider>,
+    codex_local_at: Option<Instant>,
+    codex_live: Option<QuotaProvider>,
+    codex_live_error: Option<String>,
+    claude: Option<QuotaProvider>,
+    extra_claude: Vec<QuotaProvider>,
+    antigravity: Option<QuotaProvider>,
+    grok: Option<QuotaProvider>,
+    vibe: Option<QuotaProvider>,
+    external: Vec<QuotaProvider>,
+    overview: Option<QuotaOverview>,
+    claude_cache_loaded: bool,
+    last_bg_check: Option<Instant>,
+}
+
+struct QuotaWorker {
+    claude: ClaudeAccountState,
+    extra_claude: ExtraClaudeTracker,
+    codex_live: CodexLiveState,
+    antigravity: crate::antigravity::AntigravityState,
+    grok: GrokQuotaState,
+    vibe: VibeQuotaState,
+    codexbar: CodexBarState,
+}
+
+/// Demand-cached `QuotaMonitor` (0 idle wakeups/s).
+///
+/// Fast local readers (Codex rollout, Claude cache) run inline in microseconds; network and CLI
+/// providers (Claude OAuth API, Codex `app-server`, Antigravity RPC/CLI, Grok, Mistral Vibe,
+/// CodexBar usage & cost overview) refresh on demand in a single non-blocking background worker.
+pub struct QuotaMonitor {
+    codex_root: PathBuf,
+    claude_cache_path: PathBuf,
+    config: Option<Arc<pb_config::ConfigStore>>,
+    active_refresh: bool,
+    published: Mutex<PublishedQuotas>,
+    worker: Mutex<QuotaWorker>,
+    in_flight: AtomicBool,
+    manual_refresh_pending: AtomicBool,
+    on_update: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+fn is_codex_live_enabled(cfg: &Map<String, Value>) -> bool {
+    let Some(cb) = cfg.get("codexBar").and_then(Value::as_object) else {
+        return false;
+    };
+    let opted_in = cb
+        .get("codexLiveQuota")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !opted_in {
+        return false;
+    }
+    cb.get("providers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("codex")))
+}
+
+impl QuotaMonitor {
+    pub fn new() -> Arc<Self> {
+        Self::with_paths(
+            codex_sessions_root(),
+            pb_config::paths::local_dir().join("claude-quota.json"),
+        )
+    }
+
+    pub fn with_config(config: Arc<pb_config::ConfigStore>) -> Arc<Self> {
+        let local_dir = pb_config::paths::local_dir();
+        let claude_cache_path = local_dir.join("claude-quota.json");
+        let default_claude_creds = pb_config::paths::home_dir()
+            .join(".claude")
+            .join(".credentials.json");
+        let worker = QuotaWorker {
+            claude: ClaudeAccountState::new(
+                default_claude_creds,
+                Some("Claude Code-credentials".to_string()),
+                claude_cache_path.clone(),
+            ),
+            extra_claude: ExtraClaudeTracker::default(),
+            codex_live: CodexLiveState::default(),
+            antigravity: crate::antigravity::AntigravityState::new(),
+            grok: GrokQuotaState::new(default_grok_auth_path()),
+            vibe: VibeQuotaState::default(),
+            codexbar: CodexBarState::default(),
+        };
+        Arc::new(Self {
+            codex_root: codex_sessions_root(),
+            claude_cache_path,
+            config: Some(config),
+            active_refresh: true,
+            published: Mutex::new(PublishedQuotas::default()),
+            worker: Mutex::new(worker),
+            in_flight: AtomicBool::new(false),
+            manual_refresh_pending: AtomicBool::new(false),
+            on_update: Mutex::new(None),
+        })
+    }
+
+    pub fn with_paths(codex_root: PathBuf, claude_cache_path: PathBuf) -> Arc<Self> {
+        let worker = QuotaWorker {
+            claude: ClaudeAccountState::new(
+                PathBuf::new(),
+                None,
+                claude_cache_path.clone(),
+            ),
+            extra_claude: ExtraClaudeTracker::default(),
+            codex_live: CodexLiveState::default(),
+            antigravity: crate::antigravity::AntigravityState::new(),
+            grok: GrokQuotaState::new(PathBuf::new()),
+            vibe: VibeQuotaState::default(),
+            codexbar: CodexBarState::default(),
+        };
+        Arc::new(Self {
+            codex_root,
+            claude_cache_path,
+            config: None,
+            active_refresh: false,
+            published: Mutex::new(PublishedQuotas::default()),
+            worker: Mutex::new(worker),
+            in_flight: AtomicBool::new(false),
+            manual_refresh_pending: AtomicBool::new(false),
+            on_update: Mutex::new(None),
+        })
+    }
+
+    pub fn set_on_update(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut g) = self.on_update.lock() {
+            *g = Some(cb);
+        }
+    }
+
+    /// Kicks off an initial non-blocking refresh at startup so quotas are warm before first poll.
+    pub fn warm_if_enabled(self: &Arc<Self>) {
+        if self.active_refresh {
+            self.maybe_spawn_bg(true);
+        }
+    }
+
+    pub fn on_manual_refresh(self: &Arc<Self>) {
+        if let Ok(mut pub_g) = self.published.lock() {
+            pub_g.codex_local_at = None;
+            pub_g.last_bg_check = None;
+        }
+        self.manual_refresh_pending.store(true, Ordering::SeqCst);
+        if self.active_refresh {
+            self.maybe_spawn_bg(true);
+        }
+    }
+
+    fn maybe_spawn_bg(self: &Arc<Self>, force: bool) {
+        if !self.active_refresh {
+            return;
+        }
+        if !force {
+            let too_soon = self
+                .published
+                .lock()
+                .ok()
+                .is_some_and(|g| g.last_bg_check.is_some_and(|t| t.elapsed() < Duration::from_secs(5)));
+            if too_soon {
+                return;
+            }
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(mut g) = self.published.lock() {
+            g.last_bg_check = Some(Instant::now());
+        }
+        let me = Arc::clone(self);
+        thread::spawn(move || {
+            me.run_bg_pass();
+        });
+    }
+
+    fn run_bg_pass(self: &Arc<Self>) {
+        let Some(ref cfg_store) = self.config else {
+            self.in_flight.store(false, Ordering::SeqCst);
+            return;
+        };
+        let (cfg, _) = cfg_store.get_cached();
+        let manual = self.manual_refresh_pending.swap(false, Ordering::SeqCst);
+        let now_ms = now_epoch_ms();
+
+        let agy_enabled = crate::antigravity::show_antigravity_quota(&cfg);
+        let grok_enabled = show_provider_quota(&cfg, "grok");
+        let vibe_enabled = show_provider_quota(&cfg, "vibe");
+        let codex_live_enabled = is_codex_live_enabled(&cfg);
+        let overview_enabled = show_quota_overview(&cfg);
+        let cache_dir = self
+            .claude_cache_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let (
+            claude_r,
+            extra_claude_r,
+            codex_live_r,
+            codex_live_err,
+            agy_r,
+            grok_r,
+            vibe_r,
+            external_r,
+            overview_r,
+        ) = {
+            let mut w = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if manual {
+                w.antigravity.on_manual_refresh();
+                w.codexbar.force_refresh();
+                w.codex_live.force_refresh();
+                w.grok.force_refresh();
+                w.vibe.force_refresh();
+            }
+
+            // 1. CodexBar CLI (only does work if `codexbar` is installed and due)
+            if w.codexbar.is_usage_due(now_ms) {
+                w.codexbar.tick_usage(now_ms);
+            }
+            if !overview_enabled {
+                w.codexbar.tick_overview(false, now_ms);
+            } else if w.codexbar.is_overview_due(true, now_ms) {
+                w.codexbar.tick_overview(true, now_ms);
+            }
+
+            // 2. Antigravity (local RPC + CLI fallback)
+            let agy_res = if !agy_enabled {
+                w.antigravity.reset();
+                None
+            } else {
+                w.antigravity.get_or_refresh(true)
+            };
+
+            // 3. Claude active OAuth usage + extra credential dirs
+            if w.claude.is_due(now_ms) {
+                w.claude.tick_live(now_ms);
+            }
+            w.extra_claude.tick_live(&cfg, &cache_dir, now_ms);
+
+            // 4. Opt-in Codex live CLI RPC
+            let has_fresh_codex_ext = w.codexbar.external.iter().any(|p| {
+                p.id == "codex"
+                    && p.error.is_none()
+                    && !p.limits.is_empty()
+                    && p.updated_at.is_some_and(|u| now_ms - u <= FRESH_EXTERNAL_MS)
+            });
+            if !codex_live_enabled {
+                w.codex_live.reset();
+            } else if w.codex_live.is_due(now_ms) {
+                w.codex_live.tick_live(now_ms, has_fresh_codex_ext);
+            }
+
+            // 5. Grok CLI quota (gated by enabled widgets)
+            if !grok_enabled {
+                w.grok.reset();
+            } else if w.grok.is_due(now_ms) {
+                w.grok.tick_live(true, now_ms);
+            }
+
+            // 6. Mistral Vibe quota (gated by enabled widgets)
+            if !vibe_enabled {
+                w.vibe.reset();
+            } else if w.vibe.is_due(now_ms) {
+                w.vibe.tick_live(true, now_ms);
+            }
+
+            (
+                w.claude.reading.clone(),
+                w.extra_claude.view.clone(),
+                w.codex_live.live.clone(),
+                w.codex_live.error.clone(),
+                agy_res,
+                w.grok.reading.clone(),
+                w.vibe.reading.clone(),
+                w.codexbar.external.clone(),
+                w.codexbar.overview.clone(),
+            )
+        };
+
+        {
+            let mut pub_g = self.published.lock().unwrap_or_else(|e| e.into_inner());
+            pub_g.claude = claude_r;
+            pub_g.extra_claude = extra_claude_r;
+            pub_g.codex_live = codex_live_r;
+            pub_g.codex_live_error = codex_live_err;
+            pub_g.antigravity = agy_r;
+            pub_g.grok = grok_r;
+            pub_g.vibe = vibe_r;
+            pub_g.external = external_r;
+            pub_g.overview = overview_r;
+            pub_g.last_bg_check = Some(Instant::now());
+        }
+
+        self.in_flight.store(false, Ordering::SeqCst);
+        if let Ok(cb_g) = self.on_update.lock()
+            && let Some(ref cb) = *cb_g
+        {
+            cb();
+        }
+    }
+
+    pub fn snapshot(self: &Arc<Self>) -> Vec<QuotaProvider> {
+        let now_ms = now_epoch_ms();
+        let (cfg_opt, codex_live_enabled) = match self.config {
+            Some(ref cs) => {
+                let (c, _) = cs.get_cached();
+                let live_en = is_codex_live_enabled(&c);
+                (Some(c), live_en)
+            }
+            None => (None, false),
+        };
+
+        // Fast local readers (microseconds): Codex rollout + initial Claude cache load.
+        let (
+            codex_local,
+            codex_live,
+            codex_live_err,
+            claude,
+            extra_claude,
+            antigravity,
+            grok,
+            vibe,
+            external,
+        ) = {
+            let mut pub_g = self.published.lock().unwrap_or_else(|e| e.into_inner());
+            if pub_g
+                .codex_local_at
+                .is_none_or(|t| t.elapsed() >= REFRESH_TTL)
+            {
+                pub_g.codex_local = read_codex_local(&self.codex_root);
+                pub_g.codex_local_at = Some(Instant::now());
+            }
+            if !pub_g.claude_cache_loaded {
+                pub_g.claude_cache_loaded = true;
+                if pub_g.claude.is_none() {
+                    pub_g.claude = read_claude_cache(&self.claude_cache_path, now_ms);
+                }
+            }
+            (
+                pub_g.codex_local.clone(),
+                pub_g.codex_live.clone(),
+                pub_g.codex_live_error.clone(),
+                pub_g.claude.clone(),
+                pub_g.extra_claude.clone(),
+                pub_g.antigravity.clone(),
+                pub_g.grok.clone(),
+                pub_g.vibe.clone(),
+                pub_g.external.clone(),
+            )
+        };
+
+        // Kick off non-blocking background refresh if any active provider is due.
+        self.maybe_spawn_bg(false);
+
+        let agy_enabled = cfg_opt
+            .as_ref()
+            .is_some_and(|c| crate::antigravity::show_antigravity_quota(c));
+        let grok_enabled = cfg_opt
+            .as_ref()
+            .is_some_and(|c| show_provider_quota(c, "grok"));
+        let vibe_enabled = cfg_opt
+            .as_ref()
+            .is_some_and(|c| show_provider_quota(c, "vibe"));
+
+        let ext_by = |id: &str| external.iter().find(|p| p.id == id);
+
+        let mut providers = Vec::new();
+        // Exact .NET core provider order: claude, codex, antigravity, grok, vibe (+ extra Claude + other CodexBar)
+        if let Some(p) = select_provider(claude, ext_by("claude"), now_ms) {
+            providers.push(p);
+        }
+        if let Some(p) = select_codex_snapshot(
+            codex_local,
+            codex_live,
+            codex_live_err.as_deref(),
+            codex_live_enabled,
+            ext_by("codex"),
+            now_ms,
+        ) {
+            providers.push(p);
+        }
+        if let Some(p) = antigravity_select(
+            agy_enabled.then_some(antigravity).flatten(),
+            ext_by("antigravity"),
+            now_ms,
+        ) {
+            providers.push(p);
+        }
+        if let Some(p) = grok_select(
+            grok_enabled.then_some(grok).flatten(),
+            ext_by("grok"),
+            now_ms,
+        ) {
+            providers.push(p);
+        }
+        if let Some(p) = grok_select(
+            vibe_enabled.then_some(vibe).flatten(),
+            ext_by("vibe"),
+            now_ms,
+        ) {
+            providers.push(p);
+        }
+        providers.extend(extra_claude);
+        for ext in &external {
+            if !matches!(
+                ext.id.as_str(),
+                "claude" | "codex" | "antigravity" | "grok" | "vibe"
+            ) && let Some(p) = select_provider(None, Some(ext), now_ms)
+            {
+                providers.push(p);
+            }
+        }
+
+        providers.into_iter().map(|p| rolled(p, now_ms)).collect()
+    }
+
+    pub fn overview(&self) -> Option<QuotaOverview> {
+        let enabled = self
+            .config
+            .as_ref()
+            .is_some_and(|cs| show_quota_overview(&cs.get_cached().0));
+        let now_ms = now_epoch_ms();
+        let pub_g = self.published.lock().unwrap_or_else(|e| e.into_inner());
+        select_overview(pub_g.overview.as_ref(), enabled, now_ms)
+    }
+
+    pub fn api_response(self: &Arc<Self>) -> Value {
+        let providers = self.snapshot();
+        let overview = self.overview();
+        json!({
+            "providers": providers,
+            "overview": overview,
+        })
+    }
+}
+
+fn select_codex_snapshot(
+    local: Option<QuotaProvider>,
+    live: Option<QuotaProvider>,
+    live_error: Option<&str>,
+    live_enabled: bool,
+    external: Option<&QuotaProvider>,
+    now_ms: i64,
+) -> Option<QuotaProvider> {
+    if !live_enabled {
+        return select_provider(local, external, now_ms);
+    }
+    let fresh = live.as_ref().is_some_and(|l| {
+        l.error.is_none()
+            && !l.limits.is_empty()
+            && l.updated_at.is_some_and(|at| now_ms - at <= CODEX_LIVE_STALE_MS)
+    });
+    let local_codex = local.as_ref().and_then(|l| l.codex.clone());
+    let direct = if fresh {
+        live.clone().map(|mut l| {
+            l.codex = local_codex;
+            l
+        })
+    } else {
+        local
+    };
+    let selected = select_provider(direct, external, now_ms);
+    if selected
+        .as_ref()
+        .is_some_and(|p| p.source == "codex-app-server" || p.source == "codexbar")
+    {
+        return selected;
+    }
+    let err = live_error.or_else(|| {
+        (live.is_some() && !fresh).then_some("Live Codex quota is stale")
+    });
+    let Some(err_msg) = err else {
+        return selected;
+    };
+    match selected {
+        Some(mut s) if !s.limits.is_empty() => {
+            s.error = Some(format!("{err_msg}; showing local session snapshot"));
+            Some(s)
+        }
+        Some(mut s) => {
+            s.error = Some(err_msg.to_string());
+            Some(s)
+        }
+        None => Some(QuotaProvider {
+            id: "codex".to_string(),
+            name: "Codex".to_string(),
+            plan: "Codex".to_string(),
+            limits: Vec::new(),
+            extra: None,
+            updated_at: None,
+            error: Some(err_msg.to_string()),
+            codex: None,
+            source: "local".to_string(),
+        }),
+    }
+}

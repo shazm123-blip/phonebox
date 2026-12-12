@@ -1,0 +1,11 @@
+[package]
+name = "pb-config"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hex = "0.4"
+pb-assets = { path = "../pb-assets" }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"

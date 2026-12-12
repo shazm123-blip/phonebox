@@ -1,0 +1,35 @@
+//! Tier 3 optional widget monitors and safe proxies for PhoneBox.
+
+pub mod bambu;
+pub mod calendar;
+pub mod camera;
+pub mod charge;
+pub mod command;
+pub mod computer_time;
+pub mod deck;
+pub mod dictation;
+pub mod discord;
+pub mod docker;
+pub mod feeds;
+pub mod gitea;
+pub mod guba;
+pub mod ha;
+pub mod jellyfin;
+pub mod klipper;
+pub mod llamaswap;
+pub mod mail;
+pub mod mqtt;
+pub mod net;
+pub mod obs;
+pub mod octoprint;
+pub mod pets;
+pub mod photos;
+pub mod plex;
+pub mod proxy;
+pub mod slack;
+pub mod spotify;
+pub mod steam;
+pub mod stocks;
+pub mod trello;
+pub mod update;
+pub mod websites;

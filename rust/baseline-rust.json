@@ -1,0 +1,81 @@
+{
+  "name": "Rust-macOS-arm64",
+  "timestamp": "2026-12-12T11:55:23+0800",
+  "artifact_size_mb": 10.14,
+  "cold_start": {
+    "runs_ms": [
+      19.2,
+      25.5,
+      26.9,
+      24.9,
+      27.1
+    ],
+    "median_ms": 25.5,
+    "min_ms": 19.2,
+    "max_ms": 27.1
+  },
+  "idle": {
+    "samples": 30,
+    "cpu_pct": {
+      "avg": 0.01,
+      "max": 0.1,
+      "p50": 0.0
+    },
+    "top_mem_mb": {
+      "avg": 5.39,
+      "max": 5.39,
+      "p50": 5.39
+    },
+    "ps_rss_mb": {
+      "avg": 14.53,
+      "max": 14.53,
+      "p50": 14.53
+    },
+    "idle_wakeups_per_s": {
+      "avg": 0,
+      "max": 0,
+      "p50": 0.0
+    },
+    "power_score": {
+      "avg": 0.01,
+      "max": 0.1,
+      "p50": 0.0
+    }
+  },
+  "active": {
+    "samples": 30,
+    "cpu_pct": {
+      "avg": 0.64,
+      "max": 2.7,
+      "p50": 0.45
+    },
+    "top_mem_mb": {
+      "avg": 9.5,
+      "max": 10.0,
+      "p50": 9.53
+    },
+    "ps_rss_mb": {
+      "avg": 22.37,
+      "max": 22.89,
+      "p50": 22.67
+    },
+    "idle_wakeups_per_s": {
+      "avg": 0.3,
+      "max": 1,
+      "p50": 0.0
+    },
+    "power_score": {
+      "avg": 0.64,
+      "max": 2.7,
+      "p50": 0.45
+    }
+  },
+  "workload": {
+    "sse_events_received": 30,
+    "poll_requests": 118,
+    "poll_p50_ms": 1.15,
+    "burst_100_p50_ms": 0.34,
+    "burst_100_p95_ms": 0.75
+  },
+  "post_load_rss_mb": 22.89
+}

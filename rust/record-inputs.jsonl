@@ -1,0 +1,46 @@
+{"name": "root_settings_html", "method": "GET", "path": "/"}
+{"name": "panel_index_html", "method": "GET", "path": "/panel/"}
+{"name": "panel_main_js", "method": "GET", "path": "/panel/main.js"}
+{"name": "panel_missing_404", "method": "GET", "path": "/panel/does-not-exist.xyz"}
+{"name": "cast_html", "method": "GET", "path": "/cast"}
+{"name": "favicon_ico", "method": "GET", "path": "/favicon.ico"}
+{"name": "api_catalog", "method": "GET", "path": "/api/catalog"}
+{"name": "api_settings_get", "method": "GET", "path": "/api/settings"}
+{"name": "api_config_get", "method": "GET", "path": "/api/config"}
+{"name": "api_lan_get", "method": "GET", "path": "/api/lan"}
+{"name": "api_phones_get", "method": "GET", "path": "/api/phones"}
+{"name": "api_pair_status", "method": "GET", "path": "/api/pair/status"}
+{"name": "api_approvals_get", "method": "GET", "path": "/api/approvals"}
+{"name": "api_settings_font_get", "method": "GET", "path": "/api/settings/font"}
+{"name": "api_push_empty", "method": "GET", "path": "/api/push"}
+{"name": "api_push_missing_404", "method": "GET", "path": "/api/push/nonexistent-key"}
+{"name": "api_push_post_ascii", "method": "POST", "path": "/api/push/demo-metric", "headers": {"Content-Type": "application/json"}, "body": "{\"value\":\"42\",\"label\":\"CPU\"}"}
+{"name": "api_push_get_ascii", "method": "GET", "path": "/api/push/demo-metric"}
+{"name": "api_push_post_unicode_emoji", "method": "POST", "path": "/api/push/utf8-test", "headers": {"Content-Type": "application/json"}, "body": "{\"value\":\"温度 42.5°C 🚀 Café\",\"note\":\"中文测试👨‍👩‍👧‍👦\"}"}
+{"name": "api_push_get_unicode_emoji", "method": "GET", "path": "/api/push/utf8-test"}
+{"name": "api_push_delete_one", "method": "DELETE", "path": "/api/push/demo-metric"}
+{"name": "api_push_delete_all", "method": "DELETE", "path": "/api/push"}
+{"name": "api_notify_text", "method": "POST", "path": "/api/notify", "headers": {"Content-Type": "text/plain"}, "body": "Hello from PhoneBox test 🚀"}
+{"name": "api_goto_next", "method": "POST", "path": "/api/goto/next"}
+{"name": "api_goto_prev", "method": "POST", "path": "/api/goto/prev"}
+{"name": "api_goto_named", "method": "POST", "path": "/api/goto/home"}
+{"name": "api_refresh", "method": "POST", "path": "/api/refresh"}
+{"name": "api_bridge_forbidden_local", "method": "GET", "path": "/api/bridge/clipboard"}
+{"name": "api_foreign_origin_403", "method": "GET", "path": "/api/settings", "headers": {"Origin": "https://evil.example.com"}}
+{"name": "api_settings_put_invalid_json", "method": "PUT", "path": "/api/settings", "headers": {"Content-Type": "application/json"}, "body": "{not valid json"}
+{"name": "api_settings_put_bad_port", "method": "PUT", "path": "/api/settings", "headers": {"Content-Type": "application/json"}, "body": "{\"port\": 6000}"}
+{"name": "api_claude_hook_get", "method": "GET", "path": "/api/claude/hook"}
+{"name": "api_codex_hook_get", "method": "GET", "path": "/api/codex/hook"}
+{"name": "api_workbuddy_hook_get", "method": "GET", "path": "/api/workbuddy/hook"}
+{"name": "api_cursor_hook_get", "method": "GET", "path": "/api/cursor/hook"}
+{"name": "api_pi_hook_get", "method": "GET", "path": "/api/pi/hook"}
+{"name": "api_computer_time_apps", "method": "GET", "path": "/api/computer-time/apps"}
+{"name": "api_clipboard_get", "method": "GET", "path": "/api/clipboard"}
+{"name": "api_media_get", "method": "GET", "path": "/api/media"}
+{"name": "api_quotas_get", "method": "GET", "path": "/api/quotas"}
+{"name": "api_work_get", "method": "GET", "path": "/api/work"}
+{"name": "api_info_get", "method": "GET", "path": "/api/info"}
+{"name": "api_state_get", "method": "GET", "path": "/api/state"}
+{"name": "api_latency_get", "method": "GET", "path": "/api/latency"}
+{"name": "api_procs_get", "method": "GET", "path": "/api/procs?top=5"}
+{"name": "api_apps_get", "method": "GET", "path": "/api/apps"}

@@ -1,0 +1,20 @@
+[package]
+name = "pb-ai"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hex = "0.4"
+libc = "0.2"
+pb-config = { path = "../pb-config" }
+pb-push = { path = "../pb-push" }
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+time = { version = "0.3", features = ["local-offset", "formatting", "parsing"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time", "process", "io-util"] }
+
+[workspace]
