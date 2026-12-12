@@ -473,7 +473,7 @@ final class PlayPauseMorphUIView: UIView {
 // MARK: - 2B-Aux. Accessible 44x44pt Transport Icon & Mute Slash Buttons
 
 struct DinggaoTransportIconButton: View {
-    let glyph: PanelGlyph
+    let symbolName: String
     let label: String
     let large: Bool
     let action: () -> Void
@@ -483,9 +483,9 @@ struct DinggaoTransportIconButton: View {
 
     var body: some View {
         Button(action: action) {
-            glyph
-                .fill(stage.inkPrimary)
-                .frame(width: large ? 22 : 19, height: large ? 22 : 19)
+            Image(systemName: symbolName)
+                .font(.system(size: large ? 20 : 18, weight: .semibold))
+                .foregroundColor(stage.inkPrimary)
                 .frame(width: large ? 48 : 44, height: 44)
                 .background(
                     Circle()
@@ -508,17 +508,15 @@ struct DinggaoMuteButton: View {
 
     var body: some View {
         Button(action: action) {
-            ZStack {
-                (muted ? PanelGlyph.muted : .speaker)
-                    .fill(muted ? stage.danger : stage.inkPrimary)
-                    .frame(width: 20, height: 20)
-            }
-            .frame(width: 44, height: 44)
-            .background(
-                Circle()
-                    .fill(muted ? stage.danger.opacity(0.12) : stage.inkPrimary.opacity(pressed ? 0.10 : 0.0))
-            )
-            .contentShape(Rectangle())
+            Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(muted ? stage.danger : stage.inkPrimary)
+                .frame(width: 44, height: 44)
+                .background(
+                    Circle()
+                        .fill(muted ? stage.danger.opacity(0.12) : stage.inkPrimary.opacity(pressed ? 0.10 : 0.0))
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(TactilePressButtonStyle(isPressed: $pressed))
         .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.78), value: muted)
@@ -744,27 +742,8 @@ final class VernierSeekUIView: UIView {
         let needleX = padX + usable * currentFraction
         let space = CGColorSpaceCreateDeviceRGB()
 
-        // 1. Subtle Gaussian cold-blue aura strictly behind the active vernier focus peak
-        let auraR = 24.0 + dragBoost * 10.0
-        if let aura = CGGradient(
-            colorsSpace: space,
-            colors: [
-                stage.uiFocalAccent.withAlphaComponent((stage.isDark ? 0.24 : 0.14) * (0.7 + 0.3 * dragBoost)).cgColor,
-                stage.uiFocalAccent.withAlphaComponent(0).cgColor,
-            ] as CFArray,
-            locations: [0, 1]
-        ) {
-            cg.drawRadialGradient(
-                aura,
-                startCenter: CGPoint(x: needleX, y: midY),
-                startRadius: 0,
-                endCenter: CGPoint(x: needleX, y: midY),
-                endRadius: auraR,
-                options: [])
-        }
-
-        // 2. Fine architectural vernier graduation ticks (every 5th tick elongated, faded at edges,
-        //    Gaussian focus elongation & cobalt luminance surge around active playback needle)
+        // 1. Fine architectural vernier graduation ticks (every 5th tick elongated, faded at edges,
+        //    Gaussian focus elongation around active playback needle — zero foggy glow aura)
         let tickSpacing: CGFloat = 6.5
         let tickCount = max(15, Int(usable / tickSpacing))
         let stepX = usable / CGFloat(tickCount)
@@ -1086,9 +1065,11 @@ private enum DinggaoLiquidSliderShader {
             * (u.isDark > 0.5 ? 0.52h : 0.16h);
 
         half causticDist = sdRoundBox(rel - half2(0.0h, 1.5h), halfExt * half2(1.06h, 1.02h), cornerR);
+        half pressMix = clamp(half(u.pressAmount), 0.0h, 1.0h);
+        // Transient Liquid Glass: optical caustic & refraction emerge smoothly during active drag (liquid-glass.md)
         half causticAlpha = exp(-max(causticDist, 0.0h) * 0.16h)
-            * (u.muted > 0.5 ? 0.04h : (u.isDark > 0.5 ? 0.24h : 0.14h))
-            * half(1.0 + u.pressAmount * 0.45);
+            * (u.muted > 0.5 ? 0.04h : (u.isDark > 0.5 ? 0.22h : 0.12h))
+            * pressMix;
 
         half3 causticColor = (u.muted > 0.5)
             ? half3(0.937h, 0.267h, 0.267h)
@@ -1163,11 +1144,16 @@ private enum DinggaoLiquidSliderShader {
             glassBody.b + specEnergy + causticColor.b * bounceEnergy
         );
 
-        half borderAlpha = hairlineRim * half(u.highContrast > 0.5 ? 0.55 : (u.isDark > 0.5 ? 0.28 : 0.18));
-        half3 borderColor = u.isDark > 0.5 ? half3(0.88h, 0.95h, 1.0h) : half3(0.06h, 0.09h, 0.17h);
+        half borderAlpha = hairlineRim * half(u.highContrast > 0.5 ? 0.55 : (u.isDark > 0.5 ? 0.34 : 0.22));
+        half3 borderColor = u.isDark > 0.5 ? half3(0.95h, 0.98h, 1.0h) : half3(0.06h, 0.09h, 0.17h);
         glassRGB = mix(glassRGB, borderColor, borderAlpha * (1.0h - topMask * 0.55h));
 
-        half4 lensColor = half4(clamp(glassRGB, half3(0.0h), half3(1.0h)), 1.0h);
+        // Calm matte tactile knob at rest; full Liquid Glass refraction + chromatic dispersion transiently while dragging
+        half3 restingBody = u.isDark > 0.5 ? half3(0.102h, 0.133h, 0.196h) : half3(1.0h, 1.0h, 1.0h);
+        half3 restingRGB = mix(restingBody, borderColor, borderAlpha);
+        half3 finalRGB = mix(restingRGB, clamp(glassRGB, half3(0.0h), half3(1.0h)), pressMix);
+
+        half4 lensColor = half4(finalRGB, 1.0h);
         return mix(outside, lensColor, lensMask);
     }
     """

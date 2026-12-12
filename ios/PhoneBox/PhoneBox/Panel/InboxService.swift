@@ -3,6 +3,7 @@ import SwiftUI
 
 struct InboxService: View {
     let c: ServiceContext
+    @Environment(\.dinggaoStage) private var stage
     private var d: Value { c.data }
     private var s: Value { c.snapshot }
     private var o: Value { c.o }
@@ -153,7 +154,7 @@ struct InboxService: View {
             ServiceRows(list, "请在电脑上选择仓库") { r in
                 HStack {
                     DetailLine(r["repo"].string, joined(moment(r["updated"]), r.serviceError))
-                    Text(r["stars"].string.or("—")).font(.title2.bold().monospacedDigit()).foregroundColor(.yellow)
+                    Text(r["stars"].string.or("—")).font(.title2.bold().monospacedDigit()).foregroundColor(stage.warning)
                 }
                 if o["changes"].bool(true) {
                     HStack {

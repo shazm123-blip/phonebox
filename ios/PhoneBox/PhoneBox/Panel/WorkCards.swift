@@ -76,7 +76,6 @@ struct WorkCard: View {
                             HStack(spacing: 8) {
                                 Text("近期空闲")
                                     .font(.system(size: 11, weight: .semibold))
-                                    .tracking(0.4)
                                     .foregroundColor(stage.inkTertiary)
                                 Rectangle()
                                     .fill(stage.hairline)
@@ -110,21 +109,8 @@ struct WorkCard: View {
                 }
             }
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 13)
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .overlay(alignment: .top) {
-            if stage.isDark {
-                LinearGradient(
-                    colors: [.clear, stage.specularTop, .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(height: 0.85)
-                .padding(.horizontal, 16)
-                .allowsHitTesting(false)
-            }
-        }
         .sheet(isPresented: Binding(get: { detail != nil }, set: { if !$0 { detail = nil } })) {
             if let item = detail {
                 SessionDetail(original: item, model: model, feed: feed)
@@ -181,21 +167,8 @@ struct WorkCard: View {
                 }
             }
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 13)
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .overlay(alignment: .top) {
-            if stage.isDark {
-                LinearGradient(
-                    colors: [.clear, stage.specularTop, .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(height: 0.85)
-                .padding(.horizontal, 16)
-                .allowsHitTesting(false)
-            }
-        }
     }
 
     @ViewBuilder
@@ -353,9 +326,8 @@ struct ProcessCard: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(stage.focalAccent)
                     Text("进程")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .tracking(0.4)
-                        .foregroundColor(stage.inkSecondary)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(stage.inkPrimary)
                 }
 
                 if !rows.isEmpty {
@@ -402,32 +374,14 @@ struct ProcessCard: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(shape.fill(stage.surface))
         .clipShape(shape)
         .overlay(shape.strokeBorder(stage.hairline, lineWidth: 0.85))
-        .overlay(alignment: .top) {
-            if stage.isDark {
-                LinearGradient(
-                    colors: [.clear, stage.specularTop, .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(height: 0.85)
-                .padding(.horizontal, 18)
-                .allowsHitTesting(false)
-            }
-        }
         .shadow(
             color: (stage.isDark || model.display["noShadows"].bool())
-                ? .clear : Color(panelHex: "0F172A").opacity(0.055),
-            radius: 14, x: 0, y: 6
-        )
-        .shadow(
-            color: (stage.isDark || model.display["noShadows"].bool())
-                ? .clear : Color(panelHex: "2563EB").opacity(0.05),
+                ? .clear : Color(panelHex: "0F172A").opacity(0.045),
             radius: 8, x: 0, y: 2
         )
         .sheet(isPresented: Binding(get: { !group.isEmpty }, set: { if !$0 { group = "" } })) {

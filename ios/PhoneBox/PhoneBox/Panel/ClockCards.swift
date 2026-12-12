@@ -318,14 +318,13 @@ struct WeatherCard: View {
                         .frame(width: 30, height: 30)
 
                     Text(degrees(current["temperature_2m"]))
-                        .kerning(-0.6)
                         .font(.system(size: 32, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .foregroundColor(stage.inkPrimary)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(conditionLine.or("暂无天气"))
-                            .font(.system(size: 13.5, weight: .medium))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundColor(stage.inkPrimary)
                         Text(rangeLine)
                             .font(.system(size: 12, weight: .regular))
@@ -444,19 +443,20 @@ struct WeatherCard: View {
         -> some View
     {
         let label = days ? dayName(row.time, i) : (i == 0 ? "现在" : String(row.time.dropFirst(11).prefix(2)))
-        let title = Text(label).font(.system(size: 11.9)).foregroundColor(.panelMuted)
+        let title = Text(label).font(.system(size: 12)).foregroundColor(stage.inkSecondary)
         let temp =
-            (Text(degrees(row.high)).font(.system(size: 14, weight: .medium))
+            (Text(degrees(row.high)).font(.system(size: 14, weight: .medium)).foregroundColor(stage.inkPrimary)
                 + Text(days && row.low.double != nil ? " " + degrees(row.low) : "").font(.system(size: 11.5))
-                .foregroundColor(.panelMuted))
+                .foregroundColor(stage.inkTertiary))
         let rain = HStack(spacing: 3) {
             if let value = row.rain, value >= 20 {
-                PanelDrop().stroke(
-                    Color(panelHex: "7dd3fc"), style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round)
-                ).frame(width: 11, height: 11)
-                Text(value.formatted() + "%").font(.system(size: 10.92))
+                PanelDrop().fill(stage.focalAccent)
+                    .frame(width: 11, height: 11)
+                    .accessibilityHidden(true)
+                Text(value.formatted() + "%")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
             }
-        }.foregroundColor(Color(panelHex: "7dd3fc")).frame(height: 14)
+        }.foregroundColor(stage.focalAccent).frame(height: 16)
         if vertical {
             HStack(spacing: 4) {
                 title

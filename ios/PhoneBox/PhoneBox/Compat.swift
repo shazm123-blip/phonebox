@@ -45,6 +45,7 @@ extension View {
     func presentationDetentsCompat() -> some View {
         if #available(iOS 16, *) {
             presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         } else {
             self
         }
@@ -55,6 +56,7 @@ extension View {
     func compatMediumLargeDetents() -> some View {
         if #available(iOS 16, *) {
             presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         } else {
             self
         }

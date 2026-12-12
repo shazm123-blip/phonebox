@@ -60,82 +60,87 @@ struct PanelView: View {
     }
 
     var body: some View {
+        let modalOverlayVisible = model.night || !model.approvals.isEmpty
         GeometryReader { geo in
             ZStack {
-                if model.pages.isEmpty {
-                    ZStack(alignment: .topTrailing) {
-                        VStack(spacing: 14) {
-                            Image(systemName: "desktopcomputer")
-                                .font(.system(size: 36, weight: .light))
-                                .foregroundColor(stage.focalAccent)
-                            Text(model.computers[0].name)
-                                .font(.title2.weight(.semibold))
-                                .foregroundColor(stage.inkPrimary)
-                            Text(model.config == .null ? model.connection : "请在电脑上启用一个面板页面")
-                                .font(.callout)
-                                .foregroundColor(stage.inkSecondary)
-                            HStack(spacing: 12) {
-                                Button("重新连接") { model.refresh() }
-                                    .buttonStyle(.bordered)
-                                    .frame(minHeight: 44)
-                                if let onOpenOptions {
-                                    Button("已配对电脑", action: onOpenOptions)
+                Group {
+                    if model.pages.isEmpty {
+                        ZStack(alignment: .topTrailing) {
+                            VStack(spacing: 16) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 36, weight: .light))
+                                    .foregroundColor(stage.focalAccent)
+                                Text(model.computers[0].name)
+                                    .font(.title2.weight(.semibold))
+                                    .foregroundColor(stage.inkPrimary)
+                                Text(model.config == .null ? model.connection : "请在电脑上启用一个面板页面")
+                                    .font(.callout)
+                                    .foregroundColor(stage.inkSecondary)
+                                HStack(spacing: 12) {
+                                    Button("重新连接") { model.refresh() }
                                         .buttonStyle(.bordered)
                                         .frame(minHeight: 44)
+                                    if let onOpenOptions {
+                                        Button("已配对电脑", action: onOpenOptions)
+                                            .buttonStyle(.bordered)
+                                            .frame(minHeight: 44)
+                                    }
                                 }
                             }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        if let onOpenOptions {
-                            DinggaoFloatingOptionsButton(action: onOpenOptions)
-                                .padding(.top, 8)
-                                .padding(.trailing, 10)
+                            if let onOpenOptions {
+                                DinggaoFloatingOptionsButton(action: onOpenOptions)
+                                    .padding(.top, 8)
+                                    .padding(.trailing, 12)
+                            }
                         }
-                    }
-                } else {
-                    let pageBarMode = model.display["pageBar"].string
-                    let controlsTop = model.display["controlsTop"].bool()
-                    let showDock = !["hidden", "bar"].contains(pageBarMode)
+                    } else {
+                        let pageBarMode = model.display["pageBar"].string
+                        let controlsTop = model.display["controlsTop"].bool()
+                        let showDock = !["hidden", "bar"].contains(pageBarMode)
 
-                    VStack(spacing: 0) {
-                        if showDock && controlsTop {
-                            DinggaoMorphPaginationDock(
+                        VStack(spacing: 0) {
+                            if showDock && controlsTop {
+                                DinggaoMorphPaginationDock(
+                                    model: model,
+                                    onOpenOptions: onOpenOptions,
+                                    availableWidth: geo.size.width
+                                )
+                                .padding(.top, 4)
+                            }
+
+                            PanelPager(
                                 model: model,
-                                onOpenOptions: onOpenOptions,
-                                availableWidth: geo.size.width
+                                compactTop: showDock && controlsTop,
+                                compactBottom: (showDock && !controlsTop) || pageBarMode == "bar"
                             )
-                            .padding(.top, 2)
-                        }
 
-                        PanelPager(
-                            model: model,
-                            compactTop: showDock && controlsTop,
-                            compactBottom: (showDock && !controlsTop) || pageBarMode == "bar"
-                        )
-
-                        if pageBarMode == "bar" {
-                            navigation
-                        } else if showDock && !controlsTop {
-                            DinggaoMorphPaginationDock(
-                                model: model,
-                                onOpenOptions: onOpenOptions,
-                                availableWidth: geo.size.width
-                            )
-                            .padding(.bottom, 2)
+                            if pageBarMode == "bar" {
+                                navigation
+                            } else if showDock && !controlsTop {
+                                DinggaoMorphPaginationDock(
+                                    model: model,
+                                    onOpenOptions: onOpenOptions,
+                                    availableWidth: geo.size.width
+                                )
+                                .padding(.bottom, 4)
+                            }
                         }
-                    }
-                    .overlay(alignment: .bottomTrailing) {
-                        if pageBarMode == "hidden", let onOpenOptions {
-                            DinggaoFloatingOptionsButton(action: onOpenOptions)
-                                .opacity((stage.reduceTransparency || stage.increasedContrast) ? 1.0 : 0.75)
-                                .padding(.trailing, 12)
-                                .padding(.bottom, 8)
+                        .overlay(alignment: .bottomTrailing) {
+                            if pageBarMode == "hidden", let onOpenOptions {
+                                DinggaoFloatingOptionsButton(action: onOpenOptions)
+                                    .opacity((stage.reduceTransparency || stage.increasedContrast) ? 1.0 : 0.78)
+                                    .padding(.trailing, 12)
+                                    .padding(.bottom, 8)
+                            }
                         }
+                        .offset(shift)
+                        .simultaneousGesture(TapGesture().onEnded { model.touch() })
                     }
-                    .offset(shift)
-                    .simultaneousGesture(TapGesture().onEnded { model.touch() })
                 }
+                .accessibilityHidden(modalOverlayVisible)
+
                 if model.night {
                     Button {
                         model.wake()
@@ -148,7 +153,11 @@ struct PanelView: View {
                             .white.opacity(min(1, max(0.14, model.config["night"]["brightness"].double ?? 0.2)))
                         )
                         .padding().frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-                    }.buttonStyle(.plain).accessibilityHint("点按唤醒面板")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("夜间时钟")
+                    .accessibilityHint("点按任意处唤醒面板")
+                    .accessibilityAddTraits(.isModal)
                 }
                 VStack {
                     if !model.notice.isEmpty {
@@ -169,7 +178,9 @@ struct PanelView: View {
                 )
                 .allowsHitTesting(false)
                 if let item = model.approvals.first {
-                    DecisionCard(item: item, model: model).id(item["id"].string)
+                    DecisionCard(item: item, model: model)
+                        .id(item["id"].string)
+                        .accessibilityAddTraits(.isModal)
                 }
             }
             .onAppear {
@@ -181,15 +192,11 @@ struct PanelView: View {
                 model.reportBattery()
             }
         }
+        .statusBar(hidden: model.night)
         .background {
             GeometryReader { fullGeo in
                 ZStack {
                     background
-                    PanelGlow(
-                        model: model, media: model.feed("media"), tint: $artworkColor, accent: accent,
-                        background: background
-                    )
-                    .offset(shift)
                     if let page = model.pages.first(where: { $0.id == model.selected }) {
                         let picture = page.raw["photoBg"]["enabled"].bool() && page.raw["pictureRev"] != .null
                         let rev = picture ? page.raw["pictureRev"] : model.config["wallpaperRev"]
@@ -464,9 +471,9 @@ private struct NativePage: View {
                 }
             }.frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }.onPreferenceChange(HiddenPanelCards.self) { if hidden != $0 { hidden = $0 } }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 16)
             .padding(.top, compactTop ? 4 : 12)
-            .padding(.bottom, compactBottom ? 4 : 14)
+            .padding(.bottom, compactBottom ? 4 : 12)
     }
 }
 
@@ -501,69 +508,121 @@ struct CardEmpty: View {
 private struct DecisionCard: View {
     let item: Value
     @ObservedObject var model: PanelModel
+    @Environment(\.dinggaoStage) private var stage
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var confirm = ""
     @State private var answer = ""
     @State private var firstShown = Date()
+
     var body: some View {
+        let highRisk = item["highRisk"].bool()
+        let compact = horizontalSizeClass == .compact
+        let outerShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let innerShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let sourceLine = joined(item["source"].string, item["project"].string)
+        let descriptionText = item.first("description", "question")
+        let detailText = item["detail"].string
+
         ZStack {
-            Color.black.opacity(0.72).ignoresSafeArea()
+            Color.black.opacity(stage.isDark ? 0.68 : 0.45)
+                .ignoresSafeArea()
+
             VStack(alignment: .leading, spacing: 12) {
-                Text(item.first("tool", "title", "project").or("电脑请求")).font(.headline)
-                if item["highRisk"].bool() {
-                    Label("高风险操作", systemImage: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(item.first("tool", "title", "project").or("电脑请求"))
+                        .font(.headline.weight(.semibold))
+                        .foregroundColor(stage.inkPrimary)
+                    Spacer(minLength: 4)
+                    if highRisk {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("高风险")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(stage.danger)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule(style: .continuous).fill(stage.danger.opacity(stage.isDark ? 0.14 : 0.10)))
+                        .overlay(Capsule(style: .continuous).strokeBorder(stage.danger.opacity(stage.isDark ? 0.34 : 0.26), lineWidth: 0.8))
+                    }
                 }
+
+                if !sourceLine.isEmpty {
+                    Text(sourceLine)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(stage.inkSecondary)
+                }
+
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(joined(item["source"].string, item["project"].string)).font(.caption).foregroundStyle(
-                            .secondary)
-                        Text(item.first("description", "question"))
-                        Text(item["detail"].string).font(.body.monospaced()).textSelection(.enabled)
+                        if !descriptionText.isEmpty {
+                            Text(descriptionText)
+                                .font(.subheadline)
+                                .foregroundColor(stage.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !detailText.isEmpty {
+                            Text(detailText)
+                                .font(.system(.footnote, design: .monospaced))
+                                .foregroundColor(stage.inkPrimary)
+                                .textSelection(.enabled)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(innerShape.fill(stage.insetSurface))
+                                .overlay(innerShape.strokeBorder(stage.hairline, lineWidth: 0.8))
+                        }
                         if item["kind"].string == "question" {
                             ForEach(item["options"].list.indices, id: \.self) { i in
                                 let option = item["options"].list[i]
-                                Button(option.first("label", "value").or(option.string)) {
+                                Button {
                                     decide("answer&value=" + option["value"].string.or(option.string).encoded)
+                                } label: {
+                                    Text(option.first("label", "value").or(option.string))
+                                        .frame(maxWidth: .infinity, minHeight: 44)
                                 }
+                                .buttonStyle(.bordered)
                             }
                             if item["reply"].bool() || item["custom"].bool() {
-                                TextField("回复", text: $answer).textFieldStyle(.roundedBorder)
-                                Button("发送") { decide("answer&value=" + answer.encoded) }.disabled(
+                                TextField("回复", text: $answer)
+                                    .textFieldStyle(.roundedBorder)
+                                Button {
+                                    decide("answer&value=" + answer.encoded)
+                                } label: {
+                                    Text("发送")
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(
                                     answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || answer.count > 500
                                 )
-                                if answer.count > 500 { Text("回复最多 500 字").foregroundColor(.orange) }
+                                if answer.count > 500 {
+                                    Text("回复最多 500 字")
+                                        .font(.caption)
+                                        .foregroundColor(stage.warning)
+                                }
                             }
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-                HStack {
-                    if item["kind"].string == "question" {
-                        if item["reply"].bool() || (item["options"].list.isEmpty && !item["custom"].bool()) {
-                            Button(item["reply"].bool() ? "完成" : "知道了") { model.answer(item, "skip") }
-                        }
-                    } else {
-                        Button("拒绝", role: .destructive) { model.answer(item, "deny") }
-                        Spacer()
-                        if item["always"].bool() {
-                            TimelineView(.periodic(from: .now, by: 1)) { time in
-                                let source =
-                                    item["source"].string.lowercased() == "workbuddy" ? "workBuddy" : "opencode"
-                                let delay = min(60, max(0, model.config[source]["alwaysCountdownSec"].int(10)))
-                                let local = firstShown.addingTimeInterval(Double(delay)).timeIntervalSince(time.date)
-                                let server =
-                                    (item["alwaysNotBefore"].double ?? 0) / 1000 - time.date.timeIntervalSince1970
-                                    - model.agentOffset
-                                let wait = max(0, local, server).rounded(.up)
-                                Button(wait > 0 ? "始终允许 · " + wait.formatted() : "始终允许") { confirm = "always" }
-                                    .disabled(wait > 0)
-                            }
-                        }
-                        Button("允许一次") { decide("allow") }.buttonStyle(.borderedProminent)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }.buttonStyle(.bordered).disabled(model.submitting).padding(22)
-                .frame(maxWidth: 520, maxHeight: 430).background(
-                    .regularMaterial, in: RoundedRectangle(cornerRadius: 20)
-                ).padding()
+                .frame(maxHeight: 220)
+
+                actionButtons(compact: compact)
+                    .padding(.top, 4)
+            }
+            .disabled(model.submitting)
+            .padding(16)
+            .frame(maxWidth: 500)
+            .background(outerShape.fill(stage.elevatedSurface))
+            .overlay(
+                outerShape.strokeBorder(
+                    highRisk ? stage.danger.opacity(stage.isDark ? 0.36 : 0.28) : stage.hairlineStrong,
+                    lineWidth: 1
+                )
+            )
+            .shadow(color: .black.opacity(stage.isDark ? 0.55 : 0.16), radius: 24, x: 0, y: 12)
+            .padding(16)
         }
         .alert(
             confirm == "always" ? "确认长期授权？" : "确认执行高风险操作？",
@@ -579,6 +638,97 @@ private struct DecisionCard: View {
                     : item["detail"].string)
         }
     }
+
+    @ViewBuilder
+    private func actionButtons(compact: Bool) -> some View {
+        if item["kind"].string == "question" {
+            if item["reply"].bool() || (item["options"].list.isEmpty && !item["custom"].bool()) {
+                Button {
+                    model.answer(item, "skip")
+                } label: {
+                    Text(item["reply"].bool() ? "完成" : "知道了")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+            }
+        } else if compact {
+            // Stack full-width actions vertically on 375pt iPhone so labels never truncate
+            VStack(spacing: 8) {
+                Button {
+                    decide("allow")
+                } label: {
+                    Text("允许一次")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(stage.isDark ? Color(panelHex: "050608") : .white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(stage.focalAccent)
+
+                if item["always"].bool() {
+                    alwaysButton(fullWidth: true)
+                }
+
+                Button(role: .destructive) {
+                    model.answer(item, "deny")
+                } label: {
+                    Text("拒绝")
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(stage.danger)
+            }
+        } else {
+            HStack(spacing: 12) {
+                Button(role: .destructive) {
+                    model.answer(item, "deny")
+                } label: {
+                    Text("拒绝")
+                        .frame(minWidth: 72, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(stage.danger)
+
+                Spacer()
+
+                if item["always"].bool() {
+                    alwaysButton(fullWidth: false)
+                }
+
+                Button {
+                    decide("allow")
+                } label: {
+                    Text("允许一次")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(stage.isDark ? Color(panelHex: "050608") : .white)
+                        .frame(minWidth: 96, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(stage.focalAccent)
+            }
+        }
+    }
+
+    private func alwaysButton(fullWidth: Bool) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { time in
+            let source = item["source"].string.lowercased() == "workbuddy" ? "workBuddy" : "opencode"
+            let delay = min(60, max(0, model.config[source]["alwaysCountdownSec"].int(10)))
+            let local = firstShown.addingTimeInterval(Double(delay)).timeIntervalSince(time.date)
+            let server = (item["alwaysNotBefore"].double ?? 0) / 1000 - time.date.timeIntervalSince1970 - model.agentOffset
+            let wait = max(0, local, server).rounded(.up)
+            Button {
+                confirm = "always"
+            } label: {
+                Text(wait > 0 ? "始终允许 · \(Int(wait))s" : "始终允许")
+                    .monospacedDigit()
+                    .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .disabled(wait > 0)
+        }
+    }
+
     private func decide(_ decision: String) {
         if item["highRisk"].bool() { confirm = decision } else { model.answer(item, decision) }
     }

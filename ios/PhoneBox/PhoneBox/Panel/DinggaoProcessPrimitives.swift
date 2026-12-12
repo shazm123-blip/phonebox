@@ -41,7 +41,7 @@ struct DinggaoProcessSortSegment: View {
         } label: {
             HStack(spacing: 4.5) {
                 Image(systemName: symbol)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(selected ? stage.focalAccent : stage.inkTertiary)
                 Text(title)
                     .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
@@ -147,11 +147,11 @@ struct DinggaoProcessBreakdownBar: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(stage.insetSurface)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(stage.hairline, lineWidth: 0.75)
             )
             .accessibilityElement(children: .ignore)
@@ -190,19 +190,19 @@ struct DinggaoProcessRowCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
-        let accent = highCPU ? stage.danger : stage.focalAccent
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let accent = highCPU ? stage.danger : stage.accentPillForeground
 
         VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                // Rank index
-                Text(String(format: "%02d", rank))
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            HStack(spacing: 10) {
+                // Rank index (natural numeral without zero-padding cliché)
+                Text("\(rank)")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(rank <= 3 ? accent : stage.inkTertiary)
                     .frame(width: 20, alignment: .leading)
 
-                // Process title + optional instance count & lock badge
+                // Process title + quiet mono instance count & lock badge
                 HStack(spacing: 6) {
                     Text(title)
                         .font(.system(size: 13, weight: .semibold))
@@ -212,19 +212,15 @@ struct DinggaoProcessRowCard: View {
 
                     if count > 1 {
                         Text("×\(count)")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundColor(stage.inkSecondary)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(Capsule(style: .continuous).fill(stage.surface))
-                            .overlay(Capsule(style: .continuous).strokeBorder(stage.hairline, lineWidth: 0.65))
+                            .foregroundColor(stage.inkTertiary)
                             .fixedSize(horizontal: true, vertical: false)
                     }
 
                     if locked {
                         Image(systemName: "lock.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(stage.inkTertiary)
                             .accessibilityLabel("系统受保护")
                     }
@@ -233,32 +229,32 @@ struct DinggaoProcessRowCard: View {
 
                 // Aligned CPU + RAM metrics (active sort dimension highlighted)
                 HStack(spacing: 10) {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 4) {
                         if highCPU {
                             Image(systemName: "flame.fill")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(stage.danger)
                         }
                         Text(DinggaoProcessFormat.cpu(cpu))
                             .font(.system(size: 12.5, weight: byMemory ? .medium : .semibold, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundColor(highCPU ? stage.danger : (byMemory ? stage.inkSecondary : stage.focalAccent))
+                            .foregroundColor(highCPU ? stage.danger : (byMemory ? stage.inkSecondary : stage.accentPillForeground))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .frame(minWidth: 46, alignment: .trailing)
+                    .frame(minWidth: 48, alignment: .trailing)
 
                     Text(DinggaoProcessFormat.memory(mb: memMb))
                         .font(.system(size: 12.5, weight: byMemory ? .semibold : .medium, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundColor(byMemory ? stage.focalAccent : stage.inkSecondary)
+                        .foregroundColor(byMemory ? stage.accentPillForeground : stage.inkSecondary)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .frame(minWidth: 58, alignment: .trailing)
                 }
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(stage.inkTertiary)
                     .accessibilityHidden(true)
             }

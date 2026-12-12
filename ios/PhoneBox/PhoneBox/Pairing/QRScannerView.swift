@@ -16,9 +16,10 @@ struct QRScannerSheet: View {
                     .font(.system(size: 30))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.white)
-                    .padding(16)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .padding(12)
             }
-            .accessibilityLabel("Cancel")
+            .accessibilityLabel("取消扫码")
         }
         .background(Color.black.ignoresSafeArea())
     }
@@ -49,7 +50,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         super.viewDidLoad()
         view.backgroundColor = .black
 
-        hint.text = "Point the camera at the pairing QR code on the computer."
+        hint.text = "将相机对准电脑端显示的配对二维码"
         hint.textColor = .white
         hint.font = .systemFont(ofSize: 15, weight: .medium)
         hint.numberOfLines = 0
@@ -93,12 +94,12 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
                     if granted {
                         self.startSession()
                     } else {
-                        self.showUnavailable("Camera access is off. Allow it in Settings → PhoneBox → Camera, or go back and paste the pairing link.")
+                        self.showUnavailable("未开启相机权限。请在「设置 → PhoneBox → 相机」中允许访问，或返回粘贴配对链接。")
                     }
                 }
             }
         default:
-            showUnavailable("Camera access is off. Allow it in Settings → PhoneBox → Camera, or go back and paste the pairing link.")
+            showUnavailable("未开启相机权限。请在「设置 → PhoneBox → 相机」中允许访问，或返回粘贴配对链接。")
         }
     }
 
@@ -107,7 +108,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
-            showUnavailable("No camera is available here. On the Simulator, go back and paste the pairing link instead.")
+            showUnavailable("当前设备没有可用相机。若在模拟器运行，请返回并选择「粘贴配对链接」。")
             return
         }
 

@@ -101,9 +101,9 @@ struct DinggaoQuotaArcDial: View {
             let footerReserve: CGFloat = canShowDetails ? 38 : 0
             let availDialH = max(24, outer.size.height - footerReserve)
             let d = max(24, min(outer.size.width, availDialH))
-            let heroSize = min(46, max(15, d * 0.235))
-            let unitSize = min(18, max(9.5, heroSize * 0.42))
-            let titleSize = min(13, max(9.5, d * 0.068))
+            let heroSize = min(44, max(16, d * 0.235))
+            let unitSize = min(18, max(11, heroSize * 0.42))
+            let titleSize = min(13, max(11, d * 0.068))
 
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
@@ -118,27 +118,25 @@ struct DinggaoQuotaArcDial: View {
                     )
                     .frame(width: d, height: d)
 
-                    // Centered label + bold tabular readout
+                    // Centered label + bold tabular readout (sentence case, >= 11pt, zero negative tracking on small digits)
                     VStack(spacing: 2) {
                         HStack(spacing: 3) {
                             if d < 115, let sym = severity.symbolName {
                                 Image(systemName: sym)
-                                    .font(.system(size: max(9, titleSize), weight: .semibold))
+                                    .font(.system(size: max(11, titleSize), weight: .semibold))
                                     .foregroundColor(pillTint)
                             }
-                            Text(label.uppercased())
+                            Text(label)
                                 .font(.system(size: titleSize, weight: .semibold))
-                                .tracking(0.8)
                                 .foregroundColor(d < 115 && isAlert ? pillTint : stage.inkSecondary)
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.75)
+                                .minimumScaleFactor(0.8)
                         }
 
-                        HStack(alignment: .firstTextBaseline, spacing: 1.5) {
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
                             Text(percent == nil ? "—" : Self.formatPercent(clampedPct))
                                 .font(.system(size: heroSize, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
-                                .tracking(-0.025 * heroSize)
                                 .foregroundColor(stage.inkPrimary)
                             if percent != nil {
                                 Text("%")
@@ -147,48 +145,44 @@ struct DinggaoQuotaArcDial: View {
                             }
                         }
                         .lineLimit(1)
-                        .minimumScaleFactor(0.65)
+                        .minimumScaleFactor(0.68)
                     }
                     .offset(y: -d * 0.03)
 
-                    // #84 Bottom-notch optical status capsule pill
+                    // Bottom-notch status readout: quiet label when normal, alert badge only when warning/critical
                     if d >= 115 && !statusText.isEmpty {
-                        HStack(spacing: 4) {
-                            if let sym = severity.symbolName {
-                                Image(systemName: sym)
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(pillTint)
+                        Group {
+                            if isAlert {
+                                HStack(spacing: 4) {
+                                    if let sym = severity.symbolName {
+                                        Image(systemName: sym)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(pillTint)
+                                    }
+                                    Text(statusText)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(pillTint)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(pillTint.opacity(stage.isDark ? 0.16 : 0.10))
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(pillTint.opacity(stage.isDark ? 0.40 : 0.28), lineWidth: 0.8)
+                                )
                             } else {
-                                Circle()
-                                    .fill(pillTint)
-                                    .frame(width: 5.5, height: 5.5)
-                                    .shadow(color: pillTint.opacity(0.65), radius: 3, x: 0, y: 0)
+                                Text(statusText)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(stage.inkTertiary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
                             }
-                            Text(statusText)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(isAlert ? pillTint : stage.inkPrimary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(
-                                    isAlert
-                                        ? pillTint.opacity(stage.isDark ? 0.16 : 0.10)
-                                        : (stage.isDark ? stage.insetSurface : stage.surface)
-                                )
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(
-                                    isAlert
-                                        ? pillTint.opacity(stage.isDark ? 0.42 : 0.30)
-                                        : stage.hairline,
-                                    lineWidth: 0.85
-                                )
-                        )
                         .frame(maxWidth: d * 0.84)
                         .offset(y: d * 0.355)
                     }
@@ -410,7 +404,6 @@ final class DinggaoQuotaArcCanvasView: UIView {
         let tickInnerMajorR = tickOuterR - max(6.0, d * 0.048)
         let arcRadius = tickInnerMajorR - arcWidth * 0.85
 
-        let colors = severity.arcGradientColors(in: stage)
         let accent = severity.uiTintColor(in: stage)
 
         // 1. 48-tick Precision Radial Graduation Ring batched into <= 4 CGPaths (#04 / #84)
@@ -460,71 +453,15 @@ final class DinggaoQuotaArcCanvasView: UIView {
         cg.addArc(center: center, radius: arcRadius, startAngle: startAngle, endAngle: endAngle, clockwise: false)
         cg.strokePath()
 
-        // 3. Luminous Multi-Stop Active Sweep Arc (#84)
+        // 3. Clean Precision Active Sweep Arc (zero radial under-bloom or foggy tip halo)
         let frac = min(1.0, max(0.0, currentFraction))
         if frac > 0.003 {
             let sweepEnd = startAngle + totalSweep * frac
-
-            // Soft optical under-bloom (Dark Mode signature sapphire radiance)
-            if stage.isDark {
-                cg.saveGState()
-                cg.setStrokeColor(colors.mid.withAlphaComponent(0.20).cgColor)
-                cg.setLineWidth(arcWidth * 1.95)
-                cg.setLineCap(.round)
-                cg.addArc(center: center, radius: arcRadius, startAngle: startAngle, endAngle: sweepEnd, clockwise: false)
-                cg.strokePath()
-                cg.restoreGState()
-            }
-
-            // Smooth segmented gradient sweep (zero per-segment UIColor allocation)
-            var sr: CGFloat = 0, sg: CGFloat = 0, sb: CGFloat = 0, sa: CGFloat = 0
-            var mr: CGFloat = 0, mg: CGFloat = 0, mb: CGFloat = 0, ma: CGFloat = 0
-            var tr: CGFloat = 0, tg: CGFloat = 0, tb: CGFloat = 0, ta: CGFloat = 0
-            colors.start.getRed(&sr, green: &sg, blue: &sb, alpha: &sa)
-            colors.mid.getRed(&mr, green: &mg, blue: &mb, alpha: &ma)
-            colors.tip.getRed(&tr, green: &tg, blue: &tb, alpha: &ta)
-
-            let steps = max(10, Int((frac * 36).rounded()))
+            cg.setStrokeColor(accent.cgColor)
             cg.setLineWidth(arcWidth)
-            for s in 0..<steps {
-                let u0 = CGFloat(s) / CGFloat(steps)
-                let u1 = CGFloat(s + 1) / CGFloat(steps)
-                let a0 = startAngle + (sweepEnd - startAngle) * u0
-                let a1 = startAngle + (sweepEnd - startAngle) * u1 + 0.012
-                let midU = (u0 + u1) * 0.5
-                if midU < 0.65 {
-                    let k = midU / 0.65
-                    cg.setStrokeColor(red: sr + (mr - sr) * k, green: sg + (mg - sg) * k, blue: sb + (mb - sb) * k, alpha: sa + (ma - sa) * k)
-                } else {
-                    let k = (midU - 0.65) / 0.35
-                    cg.setStrokeColor(red: mr + (tr - mr) * k, green: mg + (tg - mg) * k, blue: mb + (tb - mb) * k, alpha: ma + (ta - ma) * k)
-                }
-                cg.setLineCap(s == 0 || s == steps - 1 ? .round : .butt)
-                cg.addArc(center: center, radius: arcRadius, startAngle: a0, endAngle: min(sweepEnd, a1), clockwise: false)
-                cg.strokePath()
-            }
-
-            // Incandescent tip bead at leading arc edge
-            let tipPt = CGPoint(x: center.x + cos(sweepEnd) * arcRadius, y: center.y + sin(sweepEnd) * arcRadius)
-            let space = DinggaoStage.sharedRGBColorSpace
-            if let halo = CGGradient(
-                colorsSpace: space,
-                colors: [
-                    colors.tip.withAlphaComponent(stage.isDark ? 0.65 : 0.42).cgColor,
-                    colors.mid.withAlphaComponent(0.0).cgColor,
-                ] as CFArray,
-                locations: [0, 1]
-            ) {
-                cg.drawRadialGradient(
-                    halo,
-                    startCenter: tipPt, startRadius: 1,
-                    endCenter: tipPt, endRadius: arcWidth * 1.35,
-                    options: []
-                )
-            }
-            let beadR = arcWidth * 0.36
-            cg.setFillColor(UIColor.white.withAlphaComponent(0.95).cgColor)
-            cg.fillEllipse(in: CGRect(x: tipPt.x - beadR, y: tipPt.y - beadR, width: beadR * 2, height: beadR * 2))
+            cg.setLineCap(.round)
+            cg.addArc(center: center, radius: arcRadius, startAngle: startAngle, endAngle: sweepEnd, clockwise: false)
+            cg.strokePath()
         }
 
         // 4. Precision Time-Elapsed Pace Cursor Pin (`elapsed`)
@@ -581,10 +518,10 @@ struct DinggaoQuotaCapMeterRow: View {
         let clampedPct = min(100, max(0, percent ?? 0))
         let tint = severity.tintColor(in: stage)
         let isAlert = severity != .normal
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
 
-        VStack(alignment: .leading, spacing: 7) {
-            // Top row: Limit name + optional status badge + bold tabular percentage
+        VStack(alignment: .leading, spacing: 8) {
+            // Top row: Limit name + alert-only badge + bold tabular percentage
             HStack(spacing: 8) {
                 Text(label)
                     .font(.system(size: 13, weight: .semibold))
@@ -594,32 +531,32 @@ struct DinggaoQuotaCapMeterRow: View {
 
                 Spacer(minLength: 4)
 
-                if !statusText.isEmpty {
-                    HStack(spacing: 3.5) {
+                if isAlert && !statusText.isEmpty {
+                    HStack(spacing: 4) {
                         if let sym = severity.symbolName {
                             Image(systemName: sym)
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(tint)
                         }
                         Text(statusText)
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(isAlert ? tint : stage.inkSecondary)
+                            .foregroundColor(tint)
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(isAlert ? tint.opacity(stage.isDark ? 0.16 : 0.10) : stage.surface.opacity(0.8))
+                            .fill(tint.opacity(stage.isDark ? 0.16 : 0.10))
                     )
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(isAlert ? tint.opacity(0.35) : stage.hairline, lineWidth: 0.75)
+                            .strokeBorder(tint.opacity(0.35), lineWidth: 0.75)
                     )
                 }
 
                 Text(percent == nil ? "—" : Self.formatPercent(clampedPct) + "%")
-                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(isAlert ? tint : stage.inkPrimary)
                     .frame(minWidth: 44, alignment: .trailing)
@@ -638,7 +575,11 @@ struct DinggaoQuotaCapMeterRow: View {
             // Bottom meta row: Reset schedule + remaining capacity
             HStack(spacing: 8) {
                 let resetDisplay: String = {
+                    if !isAlert && !statusText.isEmpty && !resetLine.isEmpty {
+                        return "\(statusText) · \(resetLine)"
+                    }
                     if !resetLine.isEmpty { return resetLine }
+                    if !isAlert && !statusText.isEmpty { return statusText }
                     if let p = percent, p.isFinite, p > 0.1 { return "无固定重置时间" }
                     return "窗口未开始计时"
                 }()
@@ -660,7 +601,7 @@ struct DinggaoQuotaCapMeterRow: View {
                 }
             }
         }
-        .padding(.horizontal, 13)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(shape.fill(stage.insetSurface))
         .overlay(shape.strokeBorder(isAlert ? tint.opacity(0.32) : stage.hairline, lineWidth: 0.8))
@@ -956,15 +897,9 @@ struct DinggaoCodexSessionFooter: View {
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                 .foregroundColor(stage.inkPrimary)
                             if !effort.isEmpty {
-                                Text(effort.uppercased())
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(stage.focalAccent)
-                                    .padding(.horizontal, 5.5)
-                                    .padding(.vertical, 1.5)
-                                    .background(
-                                        Capsule(style: .continuous)
-                                            .fill(stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.10))
-                                    )
+                                Text(effort)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundColor(stage.inkTertiary)
                             }
                         }
                         .lineLimit(1)

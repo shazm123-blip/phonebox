@@ -41,16 +41,30 @@ final class DinggaoKitTests: XCTestCase {
                 for surface in [t.backgroundHex, t.surfaceHex, t.elevatedSurfaceHex, t.insetSurfaceHex] {
                     let primaryRatio = DinggaoContrast.ratio(foregroundHex: t.inkPrimaryHex, backgroundHex: surface) ?? 0
                     let secondaryRatio = DinggaoContrast.ratio(foregroundHex: t.inkSecondaryHex, backgroundHex: surface) ?? 0
+                    let tertiaryRatio = DinggaoContrast.ratio(foregroundHex: t.inkTertiaryHex, backgroundHex: surface) ?? 0
                     let accentRatio = DinggaoContrast.ratio(foregroundHex: t.focalAccentHex, backgroundHex: surface) ?? 0
+                    let warningRatio = DinggaoContrast.ratio(foregroundHex: t.warningHex, backgroundHex: surface) ?? 0
                     let dangerRatio = DinggaoContrast.ratio(foregroundHex: t.dangerHex, backgroundHex: surface) ?? 0
                     XCTAssertGreaterThanOrEqual(
                         primaryRatio, 7.0, "Primary ink failed on \(name) (\(systemDark)) surface \(surface): \(primaryRatio)")
                     XCTAssertGreaterThanOrEqual(
                         secondaryRatio, 4.5, "Secondary ink failed on \(name) (\(systemDark)) surface \(surface): \(secondaryRatio)")
                     XCTAssertGreaterThanOrEqual(
+                        tertiaryRatio, 4.5, "Tertiary ink failed on \(name) (\(systemDark)) surface \(surface): \(tertiaryRatio)")
+                    XCTAssertGreaterThanOrEqual(
                         accentRatio, 4.5, "Focal accent failed on \(name) (\(systemDark)) surface \(surface): \(accentRatio)")
                     XCTAssertGreaterThanOrEqual(
+                        warningRatio, 4.5, "Warning tint failed on \(name) (\(systemDark)) surface \(surface): \(warningRatio)")
+                    XCTAssertGreaterThanOrEqual(
                         dangerRatio, 4.5, "Danger tint failed on \(name) (\(systemDark)) surface \(surface): \(dangerRatio)")
+
+                    // Verify tinted accent pill composite contrast (10% Light / 14% Dark) meets WCAG AA
+                    let pillAlpha = t.isDark ? 0.14 : 0.10
+                    let pillBg = DinggaoContrast.compositeHex(
+                        foregroundHex: t.focalAccentHex, alpha: pillAlpha, over: surface) ?? surface
+                    let pillRatio = DinggaoContrast.ratio(foregroundHex: t.accentPillForegroundHex, backgroundHex: pillBg) ?? 0
+                    XCTAssertGreaterThanOrEqual(
+                        pillRatio, 4.5, "Accent pill foreground failed on \(name) (\(systemDark)) pill over \(surface): \(pillRatio)")
                 }
             }
         }
@@ -266,6 +280,7 @@ final class DinggaoKitTests: XCTestCase {
         XCTAssertLessThan(shell.sortRank, idle.sortRank)
 
         XCTAssertEqual(busy.tone, .focal)
+        XCTAssertEqual(busy.symbolName, "waveform.path.ecg")
         XCTAssertTrue(busy.usesOpticalShimmer)
         XCTAssertEqual(waiting.tone, .danger)
         XCTAssertTrue(waiting.usesOpticalShimmer)

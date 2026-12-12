@@ -74,7 +74,7 @@ public enum DinggaoSessionStatus: String, Equatable, Sendable {
         switch self {
         case .waiting: return "exclamationmark.bubble.fill"
         case .failed: return "exclamationmark.triangle.fill"
-        case .busy: return "sparkles"
+        case .busy: return "waveform.path.ecg"
         case .shell: return "terminal.fill"
         case .completed: return "checkmark.circle"
         case .stopped: return "stop.circle"

@@ -112,20 +112,20 @@ struct DinggaoOpticalScannerChartCard: View {
         case "ram", "swap", "vram":
             if key == primaryKey, let total = ramTotalGb, total > 0 {
                 let pct = min(100, max(0, safe * 100.0 / total))
-                return String(format: "%.0f%% (%.1fG)", pct.rounded(), safe)
+                return String(format: "%.0f%% (%.1f GB)", pct.rounded(), safe)
             }
-            return String(format: "%.1fGB", safe)
+            return String(format: "%.1f GB", safe)
         case "down", "up", "net":
             let base = DinggaoChartStats.compactRate(safe, bits: bits)
             return includeRateSuffix ? "\(base)/s" : base
         case "cputemp", "gputemp", "hotspot":
             return String(format: "%.0f°C", floor(safe + 0.5))
         case "cpupower", "gpupower":
-            return String(format: "%.0fW", safe.rounded())
+            return String(format: "%.0f W", safe.rounded())
         case "ping":
-            return String(format: "%.0fms", safe.rounded())
+            return String(format: "%.0f ms", safe.rounded())
         case "gpuclock":
-            return String(format: "%.0fMHz", safe.rounded())
+            return String(format: "%.0f MHz", safe.rounded())
         default:
             return String(format: "%.1f", safe)
         }
@@ -220,7 +220,6 @@ struct DinggaoOpticalScannerChartCard: View {
         let isAlert = activeAlert.isAlert
         let liveIsAlert = alert.isAlert
         let tint = isAlert ? stage.danger : stage.focalAccent
-        let liveTint = liveIsAlert ? stage.danger : stage.focalAccent
         let yLabels = axisLabels
 
         VStack(alignment: .leading, spacing: 0) {
@@ -232,7 +231,6 @@ struct DinggaoOpticalScannerChartCard: View {
                         .foregroundColor(isAlert ? stage.danger : stage.focalAccent)
                     Text(title)
                         .font(.system(size: 12, weight: .semibold))
-                        .tracking(0.4)
                         .foregroundColor(isAlert ? stage.danger : stage.inkSecondary)
                 }
 
@@ -303,11 +301,10 @@ struct DinggaoOpticalScannerChartCard: View {
                             .lineLimit(1)
                     }
                 } else {
-                    HStack(alignment: .firstTextBaseline, spacing: 2.5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(liveValue)
                             .font(.system(size: 28, weight: .semibold, design: .rounded))
                             .monospacedDigit()
-                            .tracking(-0.6)
                             .foregroundColor(stage.inkPrimary)
                         if !liveUnit.isEmpty {
                             Text(liveUnit)
@@ -329,28 +326,36 @@ struct DinggaoOpticalScannerChartCard: View {
                     Spacer(minLength: 4)
 
                     if !livePillText.isEmpty {
-                        HStack(spacing: 3.5) {
-                            if alert == .highTemp || alert == .critical {
-                                Image(systemName: "flame.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                        if liveIsAlert {
+                            HStack(spacing: 4) {
+                                if alert == .highTemp || alert == .critical {
+                                    Image(systemName: "flame.fill")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(stage.danger)
+                                }
+                                Text(livePillText)
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .monospacedDigit()
                                     .foregroundColor(stage.danger)
                             }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(stage.danger.opacity(stage.isDark ? 0.14 : 0.10))
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(stage.danger.opacity(stage.isDark ? 0.34 : 0.24), lineWidth: 0.75)
+                            )
+                            .lineLimit(1)
+                        } else {
                             Text(livePillText)
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundColor(liveTint)
+                                .foregroundColor(stage.inkSecondary)
+                                .lineLimit(1)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(liveTint.opacity(stage.isDark ? 0.14 : 0.10))
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(liveTint.opacity(stage.isDark ? 0.30 : 0.22), lineWidth: 0.75)
-                        )
-                        .lineLimit(1)
                     }
                 }
             }
@@ -399,20 +404,19 @@ struct DinggaoOpticalScannerChartCard: View {
                         let rawY = plotTop + plotH * (1 - CGFloat(norm))
                         let pillY = min(h - 22, max(20, rawY - 20))
 
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             Circle()
                                 .fill(tint)
                                 .frame(width: 6, height: 6)
-                                .shadow(color: tint.opacity(0.75), radius: 3, x: 0, y: 0)
                             Text(pillText)
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundColor(stage.inkPrimary)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 9)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .dinggaoChrome(cornerRadius: 10, elevated: true)
+                        .dinggaoChrome(cornerRadius: 8, elevated: true)
                         .shadow(
                             color: stage.isDark ? .black.opacity(0.5) : Color(panelHex: "0F172A").opacity(0.10),
                             radius: 10, x: 0, y: 3
@@ -441,21 +445,9 @@ struct DinggaoOpticalScannerChartCard: View {
             }
             .frame(minHeight: 36, maxHeight: .infinity)
         }
-        .padding(.horizontal, 15)
+        .padding(.horizontal, 16)
         .padding(.top, 12)
-        .padding(.bottom, 10)
-        .overlay(alignment: .top) {
-            if stage.isDark {
-                LinearGradient(
-                    colors: [.clear, stage.specularTop, .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(height: 0.85)
-                .padding(.horizontal, 16)
-                .allowsHitTesting(false)
-            }
-        }
+        .padding(.bottom, 12)
         .onChange(of: dragProbe?.index) { next in
             if next != nil { DinggaoChartHaptics.stepSelection() }
         }
@@ -964,7 +956,8 @@ final class DinggaoOpticalScannerCanvasView: UIView {
 
             pulseRingLayer.position = end
             pulseRingLayer.strokeColor = accent.withAlphaComponent(stage.isDark ? 0.85 : 0.72).cgColor
-            if !reduceMotion && liveVis > 0.15 {
+            // Reserve #168 pulsing beacon strictly for alert states
+            if isAlert && !reduceMotion && liveVis > 0.15 {
                 pulseRingLayer.opacity = liveVis
                 if !pulseAnimating { startPulseAnimation() }
             } else {
@@ -1014,10 +1007,10 @@ final class DinggaoOpticalScannerCanvasView: UIView {
         // 1. Blit cached static dot-matrix + guides (UIImage cached directly; zero per-scale bitmap rebuild)
         backdropUIImage?.draw(in: bounds)
 
-        // 1b. Crisp right-gutter dynamic Y-axis labels drawn directly (cheap 3-text draw)
+        // 1b. Crisp right-gutter dynamic Y-axis labels (>= 11pt, opaque WCAG AA inkTertiary >= 5.5:1)
         let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
-            .foregroundColor: stage.uiInkSecondary.withAlphaComponent(stage.increasedContrast ? 0.92 : 0.68),
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .medium),
+            .foregroundColor: stage.uiInkTertiary,
         ]
         let entries: [(CGFloat, String)] = [
             (0.0, yTopLabel),
@@ -1085,31 +1078,11 @@ final class DinggaoOpticalScannerCanvasView: UIView {
 
         cg.setLineCap(.round)
         cg.setLineJoin(.round)
-        if stage.isDark {
-            // Pass 1: Soft optical sapphire outer bloom (#304 fiber-optic signature)
-            cg.addPath(strokePath)
-            cg.setStrokeColor(accent.withAlphaComponent(0.24).cgColor)
-            cg.setLineWidth(6.5)
-            cg.strokePath()
-
-            // Pass 2: Electric Ice-Blue main body
-            cg.addPath(strokePath)
-            cg.setStrokeColor(accent.cgColor)
-            cg.setLineWidth(2.4)
-            cg.strokePath()
-
-            // Pass 3: Razor-crisp specular ice-white core
-            let coreTint = isAlert ? UIColor(panelHex: "FEE2E2") : UIColor(panelHex: "E0F2FE")
-            cg.addPath(strokePath)
-            cg.setStrokeColor(coreTint.withAlphaComponent(0.92).cgColor)
-            cg.setLineWidth(1.0)
-            cg.strokePath()
-        } else {
-            cg.addPath(strokePath)
-            cg.setStrokeColor(accent.cgColor)
-            cg.setLineWidth(2.25)
-            cg.strokePath()
-        }
+        // Clean single-pass precision spline (zero neon outer bloom)
+        cg.addPath(strokePath)
+        cg.setStrokeColor(accent.cgColor)
+        cg.setLineWidth(2.2)
+        cg.strokePath()
 
         // 4. Gliding Optical Scanner Beam (#304 vertical light ribbon + glowing intersection orb)
         if beamMix > 0.005 {

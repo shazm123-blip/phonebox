@@ -270,10 +270,10 @@ struct MetricCard: View {
         let pillText: String = {
             if net {
                 let upRaw = Metric.reading("up", feed.value, bits: bits)
-                return upRaw == "—" ? "" : "↑ " + upRaw.replacingOccurrences(of: " ", with: "")
+                return upRaw == "—" ? "" : "↑ " + upRaw
             }
             if ["ram", "swap", "vram"].contains(key), let used = Metric.value(key, feed.value), let total = ramTotal, total > 0 {
-                return "\(number(used))/\(number(total))G"
+                return "\(number(used)) / \(number(total)) GB"
             }
             return parts.2
         }()
@@ -331,7 +331,7 @@ struct MetricCard: View {
     private var networkInfo: String {
         let ping = feed.value["ping"]
         let loss = ping["lossPct"].double.map { "丢包 \(number($0))%" } ?? ""
-        return joined(ping["ms"].double.map { String(format: "Ping %.0f 毫秒", $0) } ?? "", loss)
+        return joined(ping["ms"].double.map { String(format: "Ping %.0f ms", $0) } ?? "", loss)
     }
     private func number(_ value: Double) -> String {
         String(format: "%.1f", value).replacingOccurrences(of: ".0", with: "", options: .anchored.union(.backwards))
@@ -554,18 +554,8 @@ private struct QuotaProvider: View {
                     let plan = p["plan"].string
                     if !plan.isEmpty && plan.lowercased() != p["name"].string.lowercased() {
                         Text(plan)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(stage.focalAccent)
-                            .padding(.horizontal, 7.5)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.10))
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(stage.focalAccent.opacity(stage.isDark ? 0.30 : 0.22), lineWidth: 0.75)
-                            )
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(stage.inkTertiary)
                             .lineLimit(1)
                     }
 
@@ -603,7 +593,7 @@ private struct QuotaProvider: View {
                     HStack(spacing: 6) {
                         if hasCriticalExtra {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(stage.danger)
                         }
                         if !p["extra"].string.isEmpty {
@@ -630,24 +620,8 @@ private struct QuotaProvider: View {
         .background(shape.fill(stage.surface))
         .clipShape(shape)
         .overlay(shape.strokeBorder(stage.hairline, lineWidth: 0.85))
-        .overlay(alignment: .top) {
-            if stage.isDark {
-                LinearGradient(
-                    colors: [.clear, stage.specularTop, .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(height: 0.85)
-                .padding(.horizontal, 18)
-                .allowsHitTesting(false)
-            }
-        }
         .shadow(
-            color: (stage.isDark || stage.noShadows) ? .clear : Color(panelHex: "0F172A").opacity(0.055),
-            radius: 14, x: 0, y: 6
-        )
-        .shadow(
-            color: (stage.isDark || stage.noShadows) ? .clear : Color(panelHex: "2563EB").opacity(0.05),
+            color: (stage.isDark || stage.noShadows) ? .clear : Color(panelHex: "0F172A").opacity(0.045),
             radius: 8, x: 0, y: 2
         )
     }

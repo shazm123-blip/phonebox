@@ -25,7 +25,7 @@ struct DinggaoSessionRowCard: View {
 
     private var accentColor: Color {
         switch status.tone {
-        case .focal: return stage.focalAccent
+        case .focal: return stage.accentPillForeground
         case .danger: return stage.danger
         case .neutral: return stage.inkSecondary
         }
@@ -80,7 +80,7 @@ struct DinggaoSessionRowCard: View {
 
     var body: some View {
         let active = status.isActive
-        let cornerRadius: CGFloat = active ? 15 : 13
+        let cornerRadius: CGFloat = 8
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
         VStack(spacing: 0) {
@@ -127,11 +127,11 @@ struct DinggaoSessionRowCard: View {
                         HStack(spacing: 3) {
                             if fill >= 0.90 {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundColor(stage.danger)
                             }
                             Text("CTX \(Int((fill * 100).rounded()))%")
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundColor(
                                     fill >= 0.90
@@ -145,7 +145,7 @@ struct DinggaoSessionRowCard: View {
                 }
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(stage.inkTertiary)
                     .accessibilityHidden(true)
             }
@@ -253,32 +253,32 @@ struct DinggaoSessionRowCard: View {
         .overlay(alignment: .bottomTrailing) {
             if !active {
                 Image(systemName: status.symbolName)
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(stage.inkSecondary)
-                    .padding(2)
+                    .padding(1.5)
                     .background(Circle().fill(stage.insetSurface))
-                    .offset(x: 3, y: 3)
+                    .offset(x: 4, y: 4)
             }
         }
     }
 
     private var statusPill: some View {
-        HStack(spacing: 3.5) {
+        HStack(spacing: 4) {
             Image(systemName: status.symbolName)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
             Text(status.chineseLabel)
                 .font(.system(size: 11, weight: .semibold))
         }
         .foregroundColor(accentColor)
-        .padding(.horizontal, 6.5)
+        .padding(.horizontal, 7)
         .padding(.vertical, 2)
         .background(
             Capsule(style: .continuous)
-                .fill(accentColor.opacity(stage.isDark ? 0.16 : 0.10))
+                .fill((status.tone == .focal ? stage.focalAccent : accentColor).opacity(stage.isDark ? 0.14 : 0.095))
         )
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(accentColor.opacity(stage.isDark ? 0.36 : 0.25), lineWidth: 0.7)
+                .strokeBorder((status.tone == .focal ? stage.focalAccent : accentColor).opacity(stage.isDark ? 0.34 : 0.24), lineWidth: 0.75)
         )
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -309,86 +309,65 @@ struct DinggaoSessionsHeader: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(stage.focalAccent)
                 Text("AI 会话")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .tracking(0.4)
-                    .foregroundColor(stage.inkSecondary)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(stage.inkPrimary)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 4)
 
             if waitingCount > 0 {
-                HStack(spacing: 3.5) {
+                HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.bubble.fill")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                     Text("\(waitingCount) 待审批")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
                 }
                 .foregroundColor(stage.danger)
-                .padding(.horizontal, 7.5)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 2.5)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(stage.danger.opacity(stage.isDark ? 0.16 : 0.10))
+                        .fill(stage.danger.opacity(stage.isDark ? 0.14 : 0.095))
                 )
                 .overlay(
                     Capsule(style: .continuous)
-                        .strokeBorder(stage.danger.opacity(0.35), lineWidth: 0.75)
+                        .strokeBorder(stage.danger.opacity(0.34), lineWidth: 0.75)
                 )
                 .fixedSize(horizontal: true, vertical: false)
             }
 
             if failedCount > 0 {
-                HStack(spacing: 3.5) {
+                HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                     Text("\(failedCount) 失败")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
                         .lineLimit(1)
                 }
                 .foregroundColor(stage.danger)
-                .padding(.horizontal, 7.5)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 2.5)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(stage.danger.opacity(stage.isDark ? 0.16 : 0.10))
+                        .fill(stage.danger.opacity(stage.isDark ? 0.14 : 0.095))
                 )
                 .overlay(
                     Capsule(style: .continuous)
-                        .strokeBorder(stage.danger.opacity(0.35), lineWidth: 0.75)
+                        .strokeBorder(stage.danger.opacity(0.34), lineWidth: 0.75)
                 )
                 .fixedSize(horizontal: true, vertical: false)
             }
 
-            if activeCount > 0 {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(stage.focalAccent)
-                        .frame(width: 5.5, height: 5.5)
-                    Text("\(activeCount) 进行中")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundColor(stage.focalAccent)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 2.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.095))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(stage.focalAccent.opacity(0.28), lineWidth: 0.75)
-                )
-                .fixedSize(horizontal: true, vertical: false)
-            }
-
-            if idleCount > 0 || (activeCount == 0 && waitingCount == 0 && failedCount == 0) {
-                Text("\(idleCount) 空闲")
+            let summaryParts = [
+                activeCount > 0 ? "\(activeCount) 进行中" : nil,
+                (idleCount > 0 || (activeCount == 0 && waitingCount == 0 && failedCount == 0)) ? "\(idleCount) 空闲" : nil,
+            ].compactMap { $0 }
+            if !summaryParts.isEmpty {
+                Text(summaryParts.joined(separator: " · "))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(stage.inkTertiary)

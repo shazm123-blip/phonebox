@@ -29,7 +29,7 @@ struct DinggaoStage: Equatable {
     }
     var inkTertiary: Color {
         if increasedContrast { return inkSecondary }
-        return isDark ? Color(panelHex: "94A3B8").opacity(0.78) : Color(panelHex: "475569").opacity(0.82)
+        return Color(panelHex: resolution.inkTertiaryHex)
     }
 
     /// Sole optical focal accent: Ice-Blue (#38BDF8) in Dark, Cobalt (#2563EB / HC #1D4ED8) in Light.
@@ -38,8 +38,18 @@ struct DinggaoStage: Equatable {
         if isDark && increasedContrast { return Color(panelHex: "7DD3FC") }
         return Color(panelHex: resolution.focalAccentHex)
     }
+    /// High-contrast accent foreground for tinted capsule pills (Light #1D4ED8 = 5.83:1 on 10% Cobalt tint).
+    var accentPillForeground: Color {
+        if isDark && increasedContrast { return Color(panelHex: "7DD3FC") }
+        return Color(panelHex: resolution.accentPillForegroundHex)
+    }
     var focalGlow: Color { Color(panelHex: resolution.focalGlowHex) }
     var focalDeep: Color { isDark ? Color(panelHex: "2563EB") : Color(panelHex: "1D4ED8") }
+    var warning: Color {
+        if !isDark && increasedContrast { return Color(panelHex: "78350F") }
+        if isDark && increasedContrast { return Color(panelHex: "FDE68A") }
+        return Color(panelHex: resolution.warningHex)
+    }
     var danger: Color {
         if !isDark && increasedContrast { return Color(panelHex: "991B1B") }
         if isDark && increasedContrast { return Color(panelHex: "FECACA") }
@@ -47,11 +57,15 @@ struct DinggaoStage: Equatable {
     }
 
     var hairline: Color {
-        let alpha: Double = increasedContrast ? (isDark ? 0.24 : 0.22) : (isDark ? 0.10 : 0.09)
+        let alpha: Double = increasedContrast ? (isDark ? 0.24 : 0.22) : (isDark ? 0.09 : 0.09)
+        return isDark ? .white.opacity(alpha) : Color(panelHex: "0F172A").opacity(alpha)
+    }
+    var hairlineStrong: Color {
+        let alpha: Double = increasedContrast ? (isDark ? 0.34 : 0.30) : (isDark ? 0.15 : 0.16)
         return isDark ? .white.opacity(alpha) : Color(panelHex: "0F172A").opacity(alpha)
     }
     var specularTop: Color {
-        isDark ? Color(panelHex: "E0F2FE").opacity(increasedContrast ? 0.34 : 0.22) : .white.opacity(0.92)
+        isDark ? Color(panelHex: "E0F2FE").opacity(increasedContrast ? 0.32 : 0.20) : .white.opacity(0.92)
     }
 
     // UIKit bridge colors for CoreGraphics / CADisplayLink high-frequency instruments
@@ -66,6 +80,10 @@ struct DinggaoStage: Equatable {
         }
         return UIColor(panelHex: resolution.inkSecondaryHex)
     }
+    var uiInkTertiary: UIColor {
+        if increasedContrast { return uiInkSecondary }
+        return UIColor(panelHex: resolution.inkTertiaryHex)
+    }
     var uiFocalAccent: UIColor {
         if !isDark && increasedContrast { return UIColor(panelHex: "1D4ED8") }
         if isDark && increasedContrast { return UIColor(panelHex: "7DD3FC") }
@@ -73,6 +91,11 @@ struct DinggaoStage: Equatable {
     }
     var uiFocalGlow: UIColor { UIColor(panelHex: resolution.focalGlowHex) }
     var uiFocalDeep: UIColor { UIColor(panelHex: isDark ? "2563EB" : "1D4ED8") }
+    var uiWarning: UIColor {
+        if !isDark && increasedContrast { return UIColor(panelHex: "78350F") }
+        if isDark && increasedContrast { return UIColor(panelHex: "FDE68A") }
+        return UIColor(panelHex: resolution.warningHex)
+    }
     var uiDanger: UIColor {
         if !isDark && increasedContrast { return UIColor(panelHex: "991B1B") }
         if isDark && increasedContrast { return UIColor(panelHex: "FECACA") }
@@ -160,12 +183,12 @@ struct DinggaoSurfaceChrome: ViewModifier {
                 )
             )
             .shadow(
-                color: (!stage.isDark && !suppressShadow && !stage.noShadows) ? Color(panelHex: "0F172A").opacity(0.055) : .clear,
-                radius: 14, x: 0, y: 6
+                color: (!stage.isDark && !suppressShadow && !stage.noShadows) ? Color(panelHex: "0F172A").opacity(0.045) : .clear,
+                radius: 8, x: 0, y: 2
             )
             .shadow(
-                color: (!stage.isDark && !suppressShadow && !stage.noShadows) ? Color(panelHex: "2563EB").opacity(0.06) : .clear,
-                radius: 8, x: 0, y: 2
+                color: (!stage.isDark && !suppressShadow && !stage.noShadows) ? Color(panelHex: "0F172A").opacity(0.03) : .clear,
+                radius: 2, x: 0, y: 1
             )
     }
 }

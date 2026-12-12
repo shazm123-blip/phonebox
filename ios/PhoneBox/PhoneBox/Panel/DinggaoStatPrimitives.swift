@@ -65,7 +65,7 @@ struct DinggaoStatCardView: View {
                 return (
                     String(format: "%.0f", pct),
                     "%",
-                    "\(Self.compactNumber(sample))/\(Self.compactNumber(total))G",
+                    "\(Self.compactNumber(sample)) / \(Self.compactNumber(total)) GB",
                     tag
                 )
             }
@@ -128,98 +128,103 @@ struct DinggaoStatCardView: View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            let hPad = min(15, max(10, w * 0.058))
-            let topPad = min(13, max(9, h * 0.062))
-            let bottomPad = min(11, max(7, h * 0.05))
-            let heroSize = min(34, max(20, h * 0.165))
-            let unitSize = min(15, max(11.5, heroSize * 0.44))
+            let hPad: CGFloat = w >= 200 ? 16 : 12
+            let topPad: CGFloat = h >= 130 ? 16 : 12
+            let bottomPad: CGFloat = h >= 130 ? 12 : 8
+            let heroSize = min(32, max(20, h * 0.165))
+            let unitSize = min(14, max(12, heroSize * 0.44))
             let readout = displayedReadout
             let isAlertState = activeAlert.isAlert
-            let pillTint = isAlertState ? stage.danger : stage.focalAccent
 
             VStack(alignment: .leading, spacing: 0) {
-                // Row 1: Architectural header (Left restrained label + Right temporal / ping tag)
+                // Row 1: Quiet architectural header (Right side shows calm secondary reading or alert crimson badge)
                 HStack(spacing: 6) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         if let sym = activeAlert.symbolName {
                             Image(systemName: sym)
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(stage.danger)
-                        } else {
-                            Circle()
-                                .fill(isScrubbing ? stage.focalAccent : stage.inkSecondary.opacity(0.65))
-                                .frame(width: 5, height: 5)
                         }
                         Text(title)
                             .font(.system(size: 12, weight: .semibold))
-                            .tracking(0.35)
                             .foregroundColor(isAlertState ? stage.danger : stage.inkSecondary)
                             .lineLimit(1)
                     }
 
                     Spacer(minLength: 4)
 
-                    if !readout.tag.isEmpty {
+                    if isScrubbing, !readout.tag.isEmpty {
                         Text(readout.tag)
-                            .font(.system(size: 11, weight: isScrubbing ? .semibold : .medium, design: .monospaced))
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundColor(isScrubbing ? stage.focalAccent : stage.inkTertiary)
+                            .foregroundColor(stage.accentPillForeground)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                    } else if isAlertState && !readout.pill.isEmpty {
+                        Text(readout.pill)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(stage.danger)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(stage.danger.opacity(stage.isDark ? 0.14 : 0.095))
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(stage.danger.opacity(stage.isDark ? 0.34 : 0.24), lineWidth: 0.75)
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                    } else {
+                        let metaText: String = {
+                            if !readout.pill.isEmpty && !readout.tag.isEmpty && readout.tag != "实时" {
+                                return "\(readout.pill) · \(readout.tag)"
+                            }
+                            if !readout.pill.isEmpty { return readout.pill }
+                            return readout.tag == "实时" ? "" : readout.tag
+                        }()
+                        if !metaText.isEmpty {
+                            Text(metaText)
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(stage.inkTertiary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
                     }
                 }
-                .padding(.bottom, max(2, h * 0.015))
+                .padding(.bottom, 6)
 
-                // Row 2: Hero tabular numeral + Right soft sapphire telemetry pill (#231 exact silhouette)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text(readout.value)
-                            .font(.system(size: heroSize, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .tracking(-0.025 * heroSize)
-                            .foregroundColor(stage.inkPrimary)
+                // Row 2: Clean Hero tabular numeral
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(readout.value)
+                        .font(.system(size: heroSize, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(stage.inkPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.62)
+
+                    if !readout.unit.isEmpty {
+                        Text(readout.unit)
+                            .font(.system(size: unitSize, weight: .medium))
+                            .foregroundColor(stage.inkSecondary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.62)
-
-                        if !readout.unit.isEmpty {
-                            Text(readout.unit)
-                                .font(.system(size: unitSize, weight: .medium))
-                                .foregroundColor(stage.inkSecondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                        }
+                            .minimumScaleFactor(0.75)
                     }
 
                     Spacer(minLength: 4)
 
-                    if !readout.pill.isEmpty {
-                        HStack(spacing: 3) {
-                            if activeAlert == .highTemp || activeAlert == .critical {
-                                Image(systemName: "flame.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(stage.danger)
-                            }
-                            Text(readout.pill)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundColor(pillTint)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                        }
-                        .padding(.horizontal, 7.5)
-                        .padding(.vertical, 3.5)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(pillTint.opacity(stage.isDark ? 0.14 : 0.095))
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(pillTint.opacity(stage.isDark ? 0.30 : 0.22), lineWidth: 0.75)
-                        )
-                        .alignmentGuide(.firstTextBaseline) { d in d[VerticalAlignment.center] + 3 }
+                    if isScrubbing && !readout.pill.isEmpty {
+                        Text(readout.pill)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(isAlertState ? stage.danger : stage.inkSecondary)
+                            .lineLimit(1)
                     }
                 }
-                .padding(.bottom, max(4, h * 0.032))
+                .padding(.bottom, 8)
 
                 // Row 3: Lower interactive Fritsch-Carlson sparkline scrub zone (#231 + #168)
                 // Only this band reserves panel drag; upper half preserves horizontal page swipe.
@@ -263,18 +268,14 @@ struct DinggaoStatCardView: View {
             .padding(.horizontal, hPad)
             .padding(.top, topPad)
             .padding(.bottom, bottomPad)
-            .overlay(alignment: .top) {
-                if stage.isDark {
-                    LinearGradient(
-                        colors: [.clear, stage.specularTop, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(
+                        isAlertState ? stage.danger.opacity(stage.isDark ? 0.34 : 0.28) : Color.clear,
+                        lineWidth: 1.0
                     )
-                    .frame(height: 0.85)
-                    .padding(.horizontal, 14)
                     .allowsHitTesting(false)
-                }
-            }
+            )
             .onChange(of: dragScrub?.index) { next in
                 if next != nil { DinggaoStatHaptics.stepSelection() }
             }
@@ -698,7 +699,8 @@ final class DinggaoSparklineCanvasView: UIView {
 
             pulseRingLayer.position = end
             pulseRingLayer.strokeColor = accent.withAlphaComponent(stage.isDark ? 0.85 : 0.72).cgColor
-            if !reduceMotion && liveVisibility > 0.15 {
+            // Reserve #168 pulse animation strictly for alert states (>= 90% load or >= 90°C)
+            if isAlert && !reduceMotion && liveVisibility > 0.15 {
                 pulseRingLayer.opacity = liveVisibility
                 if !pulseAnimating {
                     startPulseAnimation()

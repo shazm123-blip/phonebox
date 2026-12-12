@@ -118,7 +118,8 @@ private struct ComputerOptionsView: View {
     @ObservedObject var usb: USBStatus
     @EnvironmentObject private var pairing: PairingStore
     @Environment(\.dismiss) private var dismiss
-    @State private var addingComputer = false
+    @State private var confirmForgetCurrent = false
+    @State private var pendingForgetSwipe: PairedComputer?
 
     var body: some View {
         CompatNavigation {
@@ -143,75 +144,112 @@ private struct ComputerOptionsView: View {
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name).foregroundStyle(.primary)
+                                    Text(item.name)
+                                        .foregroundStyle(Color.primary)
                                     Text(item.hosts.joined(separator: ", "))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(Color.secondary)
                                     if item.id == pairing.preferredID, item.id != computer.id {
-                                        Text("Your pick: shown again once it answers")
+                                        Text("首选电脑：恢复响应后将自动切回")
                                             .font(.caption)
-                                            .foregroundStyle(.orange)
+                                            .foregroundStyle(Color.orange)
                                     }
                                 }
                                 Spacer()
                                 if item.id == computer.id {
-                                    Image(systemName: "checkmark").foregroundStyle(.tint)
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.tint)
+                                        .accessibilityLabel("当前选中")
                                 }
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                     }
                     .onDelete { offsets in
-                        // offsets point into the list as it is now: turn them into ids before anything is removed
-                        pairing.forget(Set(offsets.map { pairing.computers[$0].id }))
+                        if let first = offsets.first, pairing.computers.indices.contains(first) {
+                            pendingForgetSwipe = pairing.computers[first]
+                        }
                     }
-                    Button {
-                        addingComputer = true
+                    NavigationLink {
+                        UnpairedView(addingAnother: true) {
+                            dismiss()
+                        }
+                        .environmentObject(pairing)
                     } label: {
-                        Label("Pair another computer", systemImage: "plus.circle")
+                        Label("配对另一台电脑", systemImage: "plus.circle")
+                            .frame(minHeight: 44)
                     }
                 } header: {
-                    Text("Computers")
+                    Text("已配对列表")
                 } footer: {
-                    Text("Tap a computer to show it. When it hasn't answered for 30 seconds, PhoneBox shows another paired computer that answers, and goes back to yours once it answers again. Pair each operating system of a dual-boot PC once (Windows and macOS run separate agents), and the panel follows whichever is running.")
+                    Text("点按可切换显示的电脑。若 30 秒无响应将自动切换到其他在线电脑，恢复后自动切回。双系统电脑只需分别配对一次即可自动跟随。")
                 }
-                Section("This computer") {
-                    InfoRow("Name", value: computer.name)
-                    InfoRow("Addresses", value: computer.hosts.joined(separator: ", "))
-                    InfoRow("Port", value: String(computer.port))
+                Section("当前电脑") {
+                    InfoRow("名称", value: computer.name)
+                    InfoRow("地址", value: computer.hosts.joined(separator: ", "))
+                    InfoRow("端口", value: String(computer.port))
                 }
-                Section("Certificate") {
+                Section("安全证书") {
                     Text(computer.fingerprint)
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
-                    InfoRow("Check code", value: computer.checkCode)
+                    InfoRow("核对码", value: computer.checkCode)
                         .font(.system(.body, design: .monospaced))
                 }
                 Section {
-                    InfoRow("USB cable", value: usb.isConnected ? "Connected" : "Not connected")
+                    InfoRow("USB 数据线", value: usb.isConnected ? "已连接" : "未连接")
                 } footer: {
-                    Text("The desktop agent carries the cable link automatically; keep it running. USB reuses this pairing's certificate and token, so no Wi-Fi network is needed once the app is paired.")
+                    Text("保持电脑端运行即可自动建立 USB 连接；USB 复用已有证书与令牌，无需依赖 Wi-Fi。")
                 }
                 Section {
-                    Button("Forget this computer", role: .destructive) {
-                        pairing.forget(computer.id)
-                        if pairing.errorMessage == nil { dismiss() }
+                    Button("忘记此电脑", role: .destructive) {
+                        confirmForgetCurrent = true
                     }
+                    .frame(minHeight: 44)
                 } footer: {
-                    Text("Pairings live in the iOS Keychain. Forgetting one removes that computer's agent token from this device.")
+                    Text("配对凭证保存在 iOS 钥匙串中，忘记后将清除该电脑的访问令牌。")
                 }
             }
-            .navigationTitle("Paired computers")
+            .navigationTitle("已配对电脑")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
                 }
+            }
+            .confirmationDialog(
+                "忘记「\(computer.name)」？",
+                isPresented: $confirmForgetCurrent,
+                titleVisibility: .visible
+            ) {
+                Button("忘记此电脑", role: .destructive) {
+                    pairing.forget(computer.id)
+                    if pairing.errorMessage == nil { dismiss() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将从钥匙串删除此电脑的访问令牌，后续需要重新扫码配对。")
+            }
+            .confirmationDialog(
+                "忘记「\(pendingForgetSwipe?.name ?? "")」？",
+                isPresented: Binding(
+                    get: { pendingForgetSwipe != nil },
+                    set: { if !$0 { pendingForgetSwipe = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingForgetSwipe
+            ) { target in
+                Button("忘记此电脑", role: .destructive) {
+                    pairing.forget(target.id)
+                    pendingForgetSwipe = nil
+                    if pairing.computer == nil && pairing.errorMessage == nil { dismiss() }
+                }
+                Button("取消", role: .cancel) { pendingForgetSwipe = nil }
+            } message: { _ in
+                Text("将从钥匙串删除此电脑的访问令牌。")
             }
         }
         .compatMediumLargeDetents()
-        .sheet(isPresented: $addingComputer) {
-            UnpairedView(addingAnother: true) { addingComputer = false }
-                .environmentObject(pairing)
-        }
     }
 }

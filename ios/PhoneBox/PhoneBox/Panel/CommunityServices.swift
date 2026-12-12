@@ -401,6 +401,7 @@ struct DiscordService: View {
 
 struct SteamService: View {
     let c: ServiceContext
+    @Environment(\.dinggaoStage) private var stage
     @State private var selected: Value = .null
     private var favorites: [String] { c.o["favorites"].names }
     var body: some View {
@@ -483,7 +484,7 @@ struct SteamService: View {
                 symbol: "gamecontroller"
             ).frame(height: 118).cornerRadius(10)
                 .overlay(alignment: .topTrailing) {
-                    if favorites.contains(id) { Image(systemName: "star.fill").foregroundColor(.yellow).padding(5) }
+                    if favorites.contains(id) { Image(systemName: "star.fill").foregroundColor(stage.warning).padding(5) }
                 }
             DetailLine(
                 game["name"].string,

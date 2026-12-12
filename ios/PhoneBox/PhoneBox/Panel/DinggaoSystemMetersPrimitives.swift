@@ -41,7 +41,6 @@ struct DinggaoSystemMetersCard: View {
                         .foregroundColor(stage.focalAccent)
                     Text("系统资源")
                         .font(.system(size: 12, weight: .semibold))
-                        .tracking(0.4)
                         .foregroundColor(stage.inkSecondary)
                 }
 
@@ -124,22 +123,8 @@ struct DinggaoSystemMetersCard: View {
                 }
             }
         }
-        .padding(.horizontal, 15)
-        .padding(.top, 12)
-        .padding(.bottom, 12)
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .overlay(alignment: .top) {
-            if stage.isDark {
-                LinearGradient(
-                    colors: [.clear, stage.specularTop, .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(height: 0.85)
-                .padding(.horizontal, 16)
-                .allowsHitTesting(false)
-            }
-        }
     }
 }
 
@@ -203,27 +188,25 @@ struct DinggaoResourceMeterRow: View {
                     .fixedSize(horizontal: true, vertical: false)
 
                 if unit != "%", hasData {
-                    HStack(spacing: 3) {
-                        if let sym = severity.symbolName {
-                            Image(systemName: sym)
-                                .font(.system(size: 9.5, weight: .semibold))
+                    if isAlert {
+                        HStack(spacing: 4) {
+                            if let sym = severity.symbolName {
+                                Image(systemName: sym)
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text("\(pctInt)%")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
                         }
+                        .foregroundColor(tint)
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else {
                         Text("\(pctInt)%")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
+                            .foregroundColor(stage.inkPrimary)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .foregroundColor(isAlert ? tint : stage.focalAccent)
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(tint.opacity(stage.isDark ? 0.14 : 0.10))
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(tint.opacity(stage.isDark ? 0.30 : 0.22), lineWidth: 0.7)
-                    )
-                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
 
@@ -275,7 +258,7 @@ private struct DinggaoDiskStorageTile: View {
         let pct = Int((ratio * 100.0).rounded())
         let tint = severity.tintColor(in: stage)
         let isAlert = hasData && severity != .normal
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
@@ -294,7 +277,7 @@ private struct DinggaoDiskStorageTile: View {
                 Text(hasData ? "\(pct)%" : "—")
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundColor(hasData ? (isAlert ? tint : stage.focalAccent) : stage.inkTertiary)
+                    .foregroundColor(hasData ? (isAlert ? tint : stage.inkSecondary) : stage.inkTertiary)
             }
 
             GeometryReader { geo in

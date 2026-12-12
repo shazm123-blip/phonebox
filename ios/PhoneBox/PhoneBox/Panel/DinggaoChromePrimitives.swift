@@ -44,12 +44,16 @@ struct DinggaoMorphPaginationDock: View {
                     maxWidth: maxTrackWidth,
                     stage: stage,
                     reduceMotion: reduceMotion
-                ) { targetIndex in
+                ) { targetIndex, animated in
                     guard model.pages.indices.contains(targetIndex) else { return }
                     let targetID = model.pages[targetIndex].id
                     if targetID != model.selected {
                         DinggaoChromeHaptics.pageStep()
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                        if animated && !reduceMotion {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                model.select(targetID)
+                            }
+                        } else {
                             model.select(targetID)
                         }
                     }
@@ -127,11 +131,7 @@ struct DinggaoMorphPaginationDock: View {
                 if stage.reduceTransparency {
                     capsuleShape.fill(stage.elevatedSurface)
                 } else {
-                    capsuleShape.fill(
-                        stage.isDark
-                            ? stage.elevatedSurface.opacity(0.86)
-                            : stage.surface.opacity(0.92)
-                    )
+                    capsuleShape.fill(.ultraThinMaterial)
                 }
             }
             .overlay(
@@ -140,22 +140,11 @@ struct DinggaoMorphPaginationDock: View {
                     lineWidth: isPaused ? 1.0 : 0.85
                 )
             )
-            .overlay(alignment: .top) {
-                if stage.isDark {
-                    LinearGradient(
-                        colors: [.clear, stage.specularTop, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(height: 0.75)
-                    .padding(.horizontal, 14)
-                }
-            }
             .shadow(
                 color: model.display["noShadows"].bool()
                     ? .clear
-                    : (stage.isDark ? .black.opacity(0.45) : Color(panelHex: "0F172A").opacity(0.08)),
-                radius: 12, x: 0, y: 4
+                    : (stage.isDark ? .black.opacity(0.38) : Color(panelHex: "0F172A").opacity(0.06)),
+                radius: 10, x: 0, y: 3
             )
             .frame(height: 32)
             .allowsHitTesting(false)
@@ -181,7 +170,8 @@ private struct DinggaoLiquidDotsTrack: View {
     let maxWidth: CGFloat
     let stage: DinggaoStage
     let reduceMotion: Bool
-    let onSelect: (Int) -> Void
+    let onSelect: (Int, Bool) -> Void
+    @State private var isScrubbing = false
 
     private var dotPitch: CGFloat {
         let preferred: CGFloat = count > 9 ? 13 : 16
@@ -210,9 +200,16 @@ private struct DinggaoLiquidDotsTrack: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
-                    selectForX(value.location.x)
+                    let dragged = abs(value.translation.width) > 4
+                    if dragged { isScrubbing = true }
+                    selectForX(value.location.x, animated: !isScrubbing)
+                }
+                .onEnded { value in
+                    selectForX(value.location.x, animated: !isScrubbing)
+                    isScrubbing = false
                 }
         )
+        .reservesPanelDrag()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("页面切换")
         .accessibilityValue(
@@ -223,16 +220,16 @@ private struct DinggaoLiquidDotsTrack: View {
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment:
-                if activeIndex + 1 < count { onSelect(activeIndex + 1) }
+                if activeIndex + 1 < count { onSelect(activeIndex + 1, true) }
             case .decrement:
-                if activeIndex > 0 { onSelect(activeIndex - 1) }
+                if activeIndex > 0 { onSelect(activeIndex - 1, true) }
             @unknown default:
                 break
             }
         }
     }
 
-    private func selectForX(_ x: CGFloat) {
+    private func selectForX(_ x: CGFloat, animated: Bool) {
         guard count > 1 else { return }
         let span = CGFloat(count - 1) * dotPitch
         let startX = (trackWidth - span) / 2.0
@@ -259,7 +256,7 @@ private struct DinggaoLiquidDotsTrack: View {
                 bestIdx = i
             }
         }
-        onSelect(bestIdx)
+        onSelect(bestIdx, animated)
     }
 }
 
@@ -470,56 +467,13 @@ final class DinggaoLiquidDotsCanvasView: UIView {
         let pillRect = CGRect(x: leftX, y: cy - pillH * 0.5, width: max(restingPillW, rightX - leftX), height: pillH)
         let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5).cgPath
 
-        // Soft sapphire optical glow underneath active pill
-        if !stage.noShadows {
-            cg.saveGState()
-            let glowColor = stage.isDark
-                ? stage.uiFocalAccent.withAlphaComponent(0.45)
-                : stage.uiFocalAccent.withAlphaComponent(0.28)
-            cg.setShadow(offset: CGSize(width: 0, height: 1), blur: 6, color: glowColor.cgColor)
-            cg.addPath(pillPath)
-            cg.setFillColor(stage.uiFocalAccent.cgColor)
-            cg.fillPath()
-            cg.restoreGState()
-        }
-
-        // Crisp cobalt -> ice-blue horizontal optical gradient fill (#239 signature)
-        let space = DinggaoStage.sharedRGBColorSpace
-        let gradColors: [CGColor]
-        if paused {
-            gradColors = [
-                stage.uiFocalAccent.withAlphaComponent(0.62).cgColor,
-                stage.uiFocalAccent.withAlphaComponent(0.88).cgColor,
-            ]
-        } else if stage.isDark {
-            gradColors = [
-                stage.uiFocalDeep.cgColor,
-                stage.uiFocalAccent.cgColor,
-                stage.uiFocalGlow.cgColor,
-            ]
-        } else {
-            gradColors = [
-                UIColor(panelHex: "1D4ED8").cgColor,
-                UIColor(panelHex: "2563EB").cgColor,
-                UIColor(panelHex: "38BDF8").cgColor,
-            ]
-        }
-        if let grad = CGGradient(
-            colorsSpace: space,
-            colors: gradColors as CFArray,
-            locations: gradColors.count == 3 ? [0, 0.58, 1] : [0, 1]
-        ) {
-            cg.saveGState()
-            cg.addPath(pillPath)
-            cg.clip()
-            cg.drawLinearGradient(
-                grad,
-                start: CGPoint(x: pillRect.minX, y: cy),
-                end: CGPoint(x: pillRect.maxX, y: cy),
-                options: []
-            )
-            cg.restoreGState()
-        }
+        // Crisp cobalt / ice-blue active pill fill (clean, zero foggy drop glow)
+        let pillColor = paused
+            ? stage.uiFocalAccent.withAlphaComponent(0.65)
+            : stage.uiFocalAccent
+        cg.addPath(pillPath)
+        cg.setFillColor(pillColor.cgColor)
+        cg.fillPath()
     }
 }
 
@@ -555,7 +509,6 @@ struct DinggaoNoticeToast: View {
             Circle()
                 .fill(stage.focalAccent)
                 .frame(width: 7, height: 7)
-                .shadow(color: stage.noShadows ? .clear : stage.focalAccent.opacity(0.65), radius: 4, x: 0, y: 0)
 
             Text(message)
                 .font(.system(size: 13, weight: .medium))

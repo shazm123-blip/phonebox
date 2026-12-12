@@ -79,7 +79,7 @@ struct DinggaoStatusPill: View {
                 HStack(spacing: 3) {
                     if item.isCritical {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(stage.danger)
                     }
                     Text(item.name)
@@ -101,24 +101,20 @@ struct DinggaoStatusPill: View {
                         .font(.system(size: 12, weight: .semibold))
                         .monospacedDigit()
                 }
-                .foregroundColor(stage.focalAccent)
+                .foregroundColor(stage.accentPillForeground)
                 .fixedSize(horizontal: true, vertical: false)
             }
         }
         .lineLimit(1)
         .minimumScaleFactor(0.75)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .frame(minHeight: 30)
+        .frame(minHeight: 32)
         .background(pillBackground)
         .overlay(pillRimAndSyncTrack)
         .shadow(
-            color: (!stage.isDark && !suppressShadow) ? Color(panelHex: "0F172A").opacity(0.055) : .clear,
-            radius: 10, x: 0, y: 4
-        )
-        .shadow(
-            color: (!stage.isDark && !suppressShadow) ? Color(panelHex: "2563EB").opacity(0.06) : .clear,
-            radius: 6, x: 0, y: 2
+            color: (!stage.isDark && !suppressShadow) ? Color(panelHex: "0F172A").opacity(0.045) : .clear,
+            radius: 8, x: 0, y: 2
         )
         .animation(
             reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.80),
@@ -210,7 +206,7 @@ private struct StatusOrbitalBeacon: View {
         switch phase {
         case .offline:
             Image(systemName: "wifi.slash")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(stage.danger)
         case .syncing:
             if reduceMotion {
@@ -491,17 +487,22 @@ final class DrumClockCanvasUIView: UIView {
         syncDisplayLinkState()
     }
 
+    private var hasRollingReels: Bool {
+        let activeCount = showSeconds ? 6 : 4
+        for i in 0..<activeCount {
+            if abs(reels[i].offset) > 0.0008 || abs(reels[i].velocity) > 0.002 {
+                return true
+            }
+        }
+        return false
+    }
+
     private func syncDisplayLinkState() {
-        guard window != nil else {
+        guard window != nil, !reduceMotion, hasRollingReels else {
             stopDisplayLink()
             return
         }
-        if reduceMotion {
-            stopDisplayLink()
-            return
-        }
-        // Keep a single ultra-light 60fps CADisplayLink active while visible so drum springs,
-        // colon breath, and the bottom 60-second sapphire progress hairline glide seamlessly.
+        // Only run 60fps CADisplayLink during the ~340ms mechanical drum roll; drop to 0fps at rest.
         if displayLink == nil {
             let proxy = DisplayLinkProxy(target: self, selector: #selector(handleFrame(_:)))
             let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
@@ -532,10 +533,17 @@ final class DrumClockCanvasUIView: UIView {
         }
         lastFrameTime = now
 
-        for i in 0..<6 {
-            _ = reels[i].step(dt: dt)
+        var stillRolling = false
+        let activeCount = showSeconds ? 6 : 4
+        for i in 0..<activeCount {
+            if reels[i].step(dt: dt) {
+                stillRolling = true
+            }
         }
         setNeedsDisplay()
+        if !stillRolling {
+            stopDisplayLink()
+        }
     }
 
     // MARK: - Static Geometry & Offscreen Bezel / Vignette Caching
@@ -566,10 +574,10 @@ final class DrumClockCanvasUIView: UIView {
         )
         cachedChassisRect = chassisRect
 
-        let outerRadius = min(28, max(14, chassisRect.height * 0.24))
-        let pad = max(7, min(14, chassisRect.height * 0.105))
-        let bottomReserve: CGFloat = max(8, min(12, chassisRect.height * 0.085))
-        let innerRadius = max(8, outerRadius - pad)
+        let outerRadius: CGFloat = 20
+        let pad: CGFloat = 12
+        let bottomReserve: CGFloat = 12
+        let innerRadius: CGFloat = max(8, outerRadius - pad)
         cachedOuterRadius = outerRadius
         cachedInnerRadius = innerRadius
 
@@ -626,23 +634,13 @@ final class DrumClockCanvasUIView: UIView {
         let space = CGColorSpaceCreateDeviceRGB()
         let outerPath = UIBezierPath(roundedRect: chassisRect, cornerRadius: outerRadius).cgPath
 
-        // 1. Light-mode Dinggao dual-layer shadow (baked once, zero per-frame shadow cost)
+        // 1. Neutral Light-mode shadow (baked once, zero per-frame shadow cost, zero blue tint)
         if !stage.isDark && !suppressShadow {
-            cg.saveGState()
-            cg.setShadow(
-                offset: CGSize(width: 0, height: 6),
-                blur: 14,
-                color: UIColor(panelHex: "0F172A").withAlphaComponent(0.06).cgColor)
-            cg.addPath(outerPath)
-            cg.setFillColor(stage.uiSurface.cgColor)
-            cg.fillPath()
-            cg.restoreGState()
-
             cg.saveGState()
             cg.setShadow(
                 offset: CGSize(width: 0, height: 2),
                 blur: 8,
-                color: UIColor(panelHex: "2563EB").withAlphaComponent(0.06).cgColor)
+                color: UIColor(panelHex: "0F172A").withAlphaComponent(0.045).cgColor)
             cg.addPath(outerPath)
             cg.setFillColor(stage.uiSurface.cgColor)
             cg.fillPath()
@@ -789,8 +787,6 @@ final class DrumClockCanvasUIView: UIView {
         // 1. Blit pre-rendered machined chassis
         chassisImage.draw(in: bounds)
 
-        let elapsedInSecond = reduceMotion ? 0.0 : min(0.999, max(0.0, CACurrentMediaTime() - lastTickWallTime))
-
         // 2. Render each drum cavity's twin digit reels with cylindrical foreshortening
         let groupCount = showSeconds ? 3 : 2
         let textColor = stage.uiInkPrimary
@@ -869,9 +865,8 @@ final class DrumClockCanvasUIView: UIView {
             cg.restoreGState()
         }
 
-        // 3. Softly pulsing sapphire colons (Dinggao #234)
-        let colonPulse: CGFloat = reduceMotion ? 0.86 : (0.64 + 0.34 * CGFloat(cos(elapsedInSecond * 2.0 * .pi)))
-        drawColons(in: cg, pulse: colonPulse)
+        // 3. Quiet sapphire colons (calm at rest, zero radial halo glow)
+        drawColons(in: cg)
 
         // 4. Optional 12-hour meridiem micro-label (top-trailing corner of last cavity)
         if hour12 && !meridiem.isEmpty, let lastCavity = cachedCavityRects.last {
@@ -886,62 +881,36 @@ final class DrumClockCanvasUIView: UIView {
                 withAttributes: attrs)
         }
 
-        // 5. Embedded bottom-edge sapphire 60-second optical progress hairline + glass bead tip
+        // 5. Embedded bottom-edge precision 60-second hairline (discrete second step, zero radial bloom)
         let progress: CGFloat
         if showSeconds {
-            let smoothSecond = CGFloat(currentSecond) + CGFloat(elapsedInSecond)
-            progress = min(1.0, max(0.0, smoothSecond / 60.0))
+            progress = min(1.0, max(0.0, CGFloat(currentSecond) / 60.0))
         } else {
             progress = min(1.0, max(0.0, (CGFloat(currentMinute) + CGFloat(currentSecond) / 60.0) / 60.0))
         }
         drawBottomProgressHairline(in: cg, progress: progress)
     }
 
-    private func drawColons(in cg: CGContext, pulse: CGFloat) {
+    private func drawColons(in cg: CGContext) {
         guard let cavityH = cachedCavityRects.first?.height else { return }
-        let dotR = max(2.3, min(4.8, cavityH * 0.046))
+        let dotR = max(2.4, min(4.2, cavityH * 0.042))
         let spread = cavityH * 0.165
-        let space = CGColorSpaceCreateDeviceRGB()
 
+        cg.setFillColor(stage.uiFocalAccent.cgColor)
         for center in cachedColonCenters {
             for sign: CGFloat in [-1, 1] {
                 let pt = CGPoint(x: center.x, y: center.y + sign * spread)
-
-                // Subtle cold-blue optical halo in Dark mode
-                if stage.isDark {
-                    let haloR = dotR * 3.1
-                    if let glow = CGGradient(
-                        colorsSpace: space,
-                        colors: [
-                            stage.uiFocalAccent.withAlphaComponent(0.36 * pulse).cgColor,
-                            stage.uiFocalAccent.withAlphaComponent(0).cgColor,
-                        ] as CFArray,
-                        locations: [0, 1]
-                    ) {
-                        cg.drawRadialGradient(
-                            glow, startCenter: pt, startRadius: 0, endCenter: pt, endRadius: haloR, options: [])
-                    }
-                }
-
-                // Sapphire dot body
-                cg.setFillColor(stage.uiFocalAccent.withAlphaComponent(pulse).cgColor)
                 cg.fillEllipse(in: CGRect(x: pt.x - dotR, y: pt.y - dotR, width: dotR * 2, height: dotR * 2))
-
-                // Specular cool-white center glint
-                let coreR = dotR * 0.44
-                cg.setFillColor(stage.uiFocalGlow.withAlphaComponent(0.92 * pulse).cgColor)
-                cg.fillEllipse(in: CGRect(x: pt.x - coreR, y: pt.y - coreR - dotR * 0.15, width: coreR * 2, height: coreR * 2))
             }
         }
     }
 
     private func drawBottomProgressHairline(in cg: CGContext, progress: CGFloat) {
-        let insetX = max(16, cachedOuterRadius * 0.85)
+        let insetX: CGFloat = 16
         let trackWidth = max(12, cachedChassisRect.width - insetX * 2)
-        let trackH: CGFloat = stage.increasedContrast ? 2.4 : 2.0
-        let trackY = cachedChassisRect.maxY - trackH - 1.5
+        let trackH: CGFloat = stage.increasedContrast ? 2.8 : 2.4
+        let trackY = cachedChassisRect.maxY - trackH - 3.0
         let trackRect = CGRect(x: cachedChassisRect.minX + insetX, y: trackY, width: trackWidth, height: trackH)
-        let space = CGColorSpaceCreateDeviceRGB()
 
         // Subtle recessed track
         let trackPath = UIBezierPath(roundedRect: trackRect, cornerRadius: trackH / 2).cgPath
@@ -949,7 +918,7 @@ final class DrumClockCanvasUIView: UIView {
         cg.addPath(trackPath)
         let trackColor = stage.isDark
             ? UIColor.white.withAlphaComponent(0.08)
-            : UIColor(panelHex: "0F172A").withAlphaComponent(0.09)
+            : UIColor(panelHex: "0F172A").withAlphaComponent(0.08)
         cg.setFillColor(trackColor.cgColor)
         cg.fillPath()
         cg.restoreGState()
@@ -957,48 +926,11 @@ final class DrumClockCanvasUIView: UIView {
         let fillW = max(trackH, trackWidth * progress)
         let fillRect = CGRect(x: trackRect.minX, y: trackRect.minY, width: fillW, height: trackH)
         let fillPath = UIBezierPath(roundedRect: fillRect, cornerRadius: trackH / 2).cgPath
-
-        // Illuminated ice-blue -> cobalt gradient progress bar
         cg.saveGState()
         cg.addPath(fillPath)
-        cg.clip()
-        let barColors: [CGColor] = stage.isDark
-            ? [
-                stage.uiFocalDeep.withAlphaComponent(0.65).cgColor,
-                stage.uiFocalAccent.cgColor,
-                stage.uiFocalGlow.cgColor,
-            ]
-            : [
-                stage.uiFocalAccent.withAlphaComponent(0.55).cgColor,
-                stage.uiFocalAccent.cgColor,
-                UIColor(panelHex: "38BDF8").cgColor,
-            ]
-        if let barGrad = CGGradient(colorsSpace: space, colors: barColors as CFArray, locations: [0, 0.72, 1]) {
-            cg.drawLinearGradient(
-                barGrad,
-                start: CGPoint(x: fillRect.minX, y: fillRect.midY),
-                end: CGPoint(x: fillRect.maxX, y: fillRect.midY),
-                options: [])
-        }
+        cg.setFillColor(stage.uiFocalAccent.cgColor)
+        cg.fillPath()
         cg.restoreGState()
-
-        // Leading optical bead + soft caustic glow (sole focal tip!)
-        let tipCenter = CGPoint(x: fillRect.maxX - trackH / 2, y: fillRect.midY)
-        let haloR: CGFloat = stage.isDark ? 12.0 : 8.0
-        if let tipGlow = CGGradient(
-            colorsSpace: space,
-            colors: [
-                stage.uiFocalAccent.withAlphaComponent(stage.isDark ? 0.52 : 0.30).cgColor,
-                stage.uiFocalAccent.withAlphaComponent(0).cgColor,
-            ] as CFArray,
-            locations: [0, 1]
-        ) {
-            cg.drawRadialGradient(
-                tipGlow, startCenter: tipCenter, startRadius: 0, endCenter: tipCenter, endRadius: haloR, options: [])
-        }
-        let beadR: CGFloat = trackH * 0.95
-        cg.setFillColor(stage.isDark ? stage.uiFocalGlow.cgColor : stage.uiFocalAccent.cgColor)
-        cg.fillEllipse(in: CGRect(x: tipCenter.x - beadR, y: tipCenter.y - beadR, width: beadR * 2, height: beadR * 2))
     }
 }
 
@@ -1122,23 +1054,10 @@ struct DinggaoMicroSolarArc: View {
                         with: .color(stage.focalAccent.opacity(0.18)),
                         style: StrokeStyle(lineWidth: 0.75, dash: [2, 2]))
 
-                    // Cool-white solar orb + soft sapphire corona
-                    let coronaR: CGFloat = 7.5
-                    let coronaRect = CGRect(
-                        x: sunPt.x - coronaR, y: sunPt.y - coronaR, width: coronaR * 2, height: coronaR * 2)
-                    ctx.fill(
-                        Path(ellipseIn: coronaRect),
-                        with: .radialGradient(
-                            Gradient(colors: [
-                                stage.focalAccent.opacity(0.42),
-                                stage.focalAccent.opacity(0),
-                            ]),
-                            center: sunPt, startRadius: 1, endRadius: coronaR))
-
-                    let orbR: CGFloat = 3.0
+                    // Crisp solar orb (zero radial corona glow)
+                    let orbR: CGFloat = 3.2
                     let orbRect = CGRect(x: sunPt.x - orbR, y: sunPt.y - orbR, width: orbR * 2, height: orbR * 2)
                     ctx.fill(Path(ellipseIn: orbRect), with: .color(stage.isDark ? stage.focalGlow : stage.focalAccent))
-                    ctx.stroke(Path(ellipseIn: orbRect), with: .color(stage.focalAccent), lineWidth: 1.0)
                 } else {
                     // Calm night indicator resting quietly at horizon end
                     let nightPt = CGPoint(

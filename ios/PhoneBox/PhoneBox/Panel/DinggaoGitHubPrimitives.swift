@@ -17,9 +17,8 @@ struct DinggaoGitHubHeader: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(stage.focalAccent)
                 Text("GitHub")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .tracking(0.4)
-                    .foregroundColor(stage.inkSecondary)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(stage.inkPrimary)
             }
 
             if !username.isEmpty {
@@ -34,33 +33,11 @@ struct DinggaoGitHubHeader: View {
 
             if let count = notifications {
                 let unread = count > 0
-                HStack(spacing: 4) {
-                    Image(systemName: unread ? "bell.badge.fill" : "bell")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("\(count)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                }
-                .foregroundColor(unread ? stage.focalAccent : stage.inkSecondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(
-                            unread
-                                ? stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.10)
-                                : stage.insetSurface
-                        )
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            unread ? stage.focalAccent.opacity(0.30) : stage.hairline,
-                            lineWidth: 0.75
-                        )
-                )
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("GitHub 通知 \(count) 条")
+                Text(unread ? "\(count) 未读" : "无未读")
+                    .font(.system(size: 11.5, weight: unread ? .semibold : .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(unread ? stage.accentPillForeground : stage.inkTertiary)
+                    .accessibilityLabel("GitHub 通知 \(count) 条")
             }
         }
     }
@@ -77,25 +54,14 @@ struct DinggaoGitHubSectionHeader: View {
     var body: some View {
         HStack(spacing: 8) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(0.45)
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundColor(stage.inkSecondary)
 
             Text("\(count)")
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .monospacedDigit()
                 .foregroundColor(
-                    (highlightWhenNonEmpty && count > 0) ? stage.focalAccent : stage.inkTertiary
-                )
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(
-                            (highlightWhenNonEmpty && count > 0)
-                                ? stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.10)
-                                : stage.insetSurface
-                        )
+                    (highlightWhenNonEmpty && count > 0) ? stage.accentPillForeground : stage.inkTertiary
                 )
 
             Rectangle()
@@ -111,7 +77,7 @@ struct DinggaoGitHubEmptyRow: View {
     @Environment(\.dinggaoStage) private var stage
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         HStack(spacing: 8) {
             Image(systemName: "checkmark.circle")
                 .font(.system(size: 12, weight: .medium))
@@ -157,7 +123,7 @@ struct DinggaoGitHubPRRow: View {
 
     private var rowAccent: Color {
         if isAttentionState { return stage.danger }
-        if emphasizesReview || review == .pending || review == .approved { return stage.focalAccent }
+        if emphasizesReview || review == .pending || review == .approved { return stage.accentPillForeground }
         return stage.inkSecondary
     }
 
@@ -197,7 +163,7 @@ struct DinggaoGitHubPRRow: View {
     }
 
     private var rowContent: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let elevated = emphasizesReview || isAttentionState
 
         return HStack(alignment: .top, spacing: 10) {
@@ -210,11 +176,11 @@ struct DinggaoGitHubPRRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     if isDraft {
                         Text("草稿")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(stage.inkSecondary)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 5.5)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
                             .background(Capsule(style: .continuous).fill(stage.surface))
                             .overlay(Capsule(style: .continuous).strokeBorder(stage.hairline, lineWidth: 0.7))
@@ -266,7 +232,7 @@ struct DinggaoGitHubPRRow: View {
 
             if linkURL != nil {
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(stage.inkTertiary)
                     .padding(.top, 4)
                     .accessibilityHidden(true)
@@ -323,16 +289,16 @@ struct DinggaoGitHubPRRow: View {
 
     private var ciColor: Color {
         switch ci {
-        case .passed: return stage.focalAccent
+        case .passed: return stage.accentPillForeground
         case .failed: return stage.danger
-        case .pending: return stage.isDark ? Color(panelHex: "F59E0B") : Color(panelHex: "B45309")
+        case .pending: return stage.warning
         case .none: return stage.inkSecondary
         }
     }
 
     private var reviewColor: Color {
         switch review {
-        case .approved: return stage.focalAccent
+        case .approved: return stage.accentPillForeground
         case .changesRequested: return stage.danger
         case .pending: return stage.inkSecondary
         case .none: return stage.inkSecondary
@@ -340,22 +306,22 @@ struct DinggaoGitHubPRRow: View {
     }
 
     private func badgePill(text: String, symbol: String, color: Color) -> some View {
-        HStack(spacing: 3.5) {
+        HStack(spacing: 4) {
             Image(systemName: symbol)
-                .font(.system(size: 9.5, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
             Text(text)
                 .font(.system(size: 11, weight: .semibold))
         }
         .foregroundColor(color)
-        .padding(.horizontal, 6.5)
+        .padding(.horizontal, 7)
         .padding(.vertical, 2)
         .background(
             Capsule(style: .continuous)
-                .fill(color.opacity(stage.isDark ? 0.15 : 0.095))
+                .fill(color.opacity(stage.isDark ? 0.14 : 0.095))
         )
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(color.opacity(stage.isDark ? 0.32 : 0.22), lineWidth: 0.7)
+                .strokeBorder(color.opacity(stage.isDark ? 0.30 : 0.22), lineWidth: 0.75)
         )
         .lineLimit(1)
     }

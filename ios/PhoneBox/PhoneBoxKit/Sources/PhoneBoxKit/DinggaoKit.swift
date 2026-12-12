@@ -12,8 +12,11 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
     public let insetSurfaceHex: String
     public let inkPrimaryHex: String
     public let inkSecondaryHex: String
+    public let inkTertiaryHex: String
     public let focalAccentHex: String
+    public let accentPillForegroundHex: String
     public let focalGlowHex: String
+    public let warningHex: String
     public let dangerHex: String
 
     public static func resolve(themeName: String, systemIsDark: Bool) -> DinggaoThemeResolution {
@@ -31,8 +34,11 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
                 insetSurfaceHex: "F1F3F7",
                 inkPrimaryHex: "0F172A",
                 inkSecondaryHex: "475569",
+                inkTertiaryHex: "526071",
                 focalAccentHex: "2563EB",
+                accentPillForegroundHex: "1D4ED8",
                 focalGlowHex: "38BDF8",
+                warningHex: "92400E",
                 dangerHex: "B91C1C"
             )
         case "amoled":
@@ -42,7 +48,9 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
         case "warm":
             return .legacyDark(stageKey: "warm", bg: "0E0907", surface: "17110E", elevated: "211915", inset: "110C09")
         case "graphite":
-            return .legacyDark(stageKey: "graphite", bg: "16181C", surface: "1E2229", elevated: "272C36", inset: "13161B")
+            return .legacyDark(
+                stageKey: "graphite", bg: "16181C", surface: "1E2229", elevated: "272C36", inset: "13161B",
+                inkTertiary: "9BA9BC")
         case "terminal":
             return .legacyDark(stageKey: "terminal", bg: "020A05", surface: "08130C", elevated: "0E1E14", inset: "050E08")
         case "instrument":
@@ -50,7 +58,7 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
         case "neumorphism":
             return .legacyDark(
                 stageKey: "neumorphism", bg: "222A34", surface: "293340", elevated: "323E4E", inset: "1C232C",
-                inkSecondary: "B4C2D3")
+                inkSecondary: "B4C2D3", inkTertiary: "A6B5C8", accentPillForeground: "7DD3FC")
         default:
             return systemIsDark ? .dinggaoDark : .dinggaoLight
         }
@@ -65,8 +73,11 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
         insetSurfaceHex: "080A0F",
         inkPrimaryHex: "F8FAFC",
         inkSecondaryHex: "94A3B8",
+        inkTertiaryHex: "8B9BB0",
         focalAccentHex: "38BDF8",
+        accentPillForegroundHex: "38BDF8",
         focalGlowHex: "E0F2FE",
+        warningHex: "FBBF24",
         dangerHex: "FCA5A5"
     )
 
@@ -79,14 +90,17 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
         insetSurfaceHex: "F1F3F7",
         inkPrimaryHex: "0F172A",
         inkSecondaryHex: "475569",
+        inkTertiaryHex: "526071",
         focalAccentHex: "2563EB",
+        accentPillForegroundHex: "1D4ED8",
         focalGlowHex: "38BDF8",
+        warningHex: "92400E",
         dangerHex: "B91C1C"
     )
 
     private static func legacyDark(
         stageKey: String, bg: String, surface: String, elevated: String, inset: String,
-        inkSecondary: String = "94A3B8"
+        inkSecondary: String = "94A3B8", inkTertiary: String = "8B9BB0", accentPillForeground: String = "38BDF8"
     ) -> DinggaoThemeResolution {
         DinggaoThemeResolution(
             isDark: true,
@@ -97,8 +111,11 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
             insetSurfaceHex: inset,
             inkPrimaryHex: "F8FAFC",
             inkSecondaryHex: inkSecondary,
+            inkTertiaryHex: inkTertiary,
             focalAccentHex: "38BDF8",
+            accentPillForegroundHex: accentPillForeground,
             focalGlowHex: "E0F2FE",
+            warningHex: "FBBF24",
             dangerHex: "FCA5A5"
         )
     }
@@ -126,6 +143,24 @@ public enum DinggaoContrast {
         let hi = max(l1, l2)
         let lo = min(l1, l2)
         return (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Alpha-composites a semi-transparent foreground hex over an opaque background hex
+    /// so WCAG contrast tests can verify tinted pill surfaces accurately.
+    public static func compositeHex(foregroundHex: String, alpha: Double, over backgroundHex: String) -> String? {
+        let fgClean = foregroundHex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        let bgClean = backgroundHex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard fgClean.count == 6, bgClean.count == 6,
+            let fg = Int(fgClean, radix: 16), let bg = Int(bgClean, radix: 16)
+        else { return nil }
+        let a = min(1.0, max(0.0, alpha))
+        func mix(_ f: Int, _ b: Int) -> Int {
+            min(255, max(0, Int((Double(f) * a + Double(b) * (1.0 - a)).rounded())))
+        }
+        let r = mix((fg >> 16) & 0xFF, (bg >> 16) & 0xFF)
+        let g = mix((fg >> 8) & 0xFF, (bg >> 8) & 0xFF)
+        let b = mix(fg & 0xFF, bg & 0xFF)
+        return String(format: "%02X%02X%02X", r, g, b)
     }
 }
 

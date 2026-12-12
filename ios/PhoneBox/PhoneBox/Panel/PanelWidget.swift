@@ -224,18 +224,26 @@ private struct NativeStack: View {
                 PanelWidget(widget: items[index % items.count], pageID: pageID, model: model, depth: depth + 1)
                     .id(index % items.count)
                 if items.count > 1 && options["showDots"].bool(true) {
-                    HStack {
+                    HStack(spacing: 0) {
                         Button {
                             paused.toggle()
                         } label: {
                             Image(systemName: paused ? "play.fill" : "pause.fill")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel(paused ? "继续轮播卡片" : "暂停轮播卡片")
+
                         ForEach(items.indices, id: \.self) { i in
                             Button {
                                 index = i
                             } label: {
                                 Image(systemName: i == index ? "circle.fill" : "circle")
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .accessibilityLabel("第 \(i + 1) 张卡片，共 \(items.count) 张")
+                            .accessibilityAddTraits(i == index ? .isSelected : [])
                         }
                     }.font(.caption)
                 }
@@ -395,13 +403,19 @@ struct PersonalCard: View {
                             count = count &- step
                         } label: {
                             Image(systemName: "minus.circle")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("减少 \(step)")
                         Text("\(count)").monospacedDigit().minimumScaleFactor(0.5)
                         Button {
                             count = count &+ step
                         } label: {
                             Image(systemName: "plus.circle")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("增加 \(step)")
                     }.font(.largeTitle)
                 }.onAppear { count = UserDefaults.standard.integer(forKey: storageKey) }
                     .onChange(of: count) { UserDefaults.standard.set($0, forKey: storageKey) }

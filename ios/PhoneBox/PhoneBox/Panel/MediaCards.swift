@@ -145,8 +145,8 @@ struct MediaCard: View {
 
     var body: some View {
         GeometryReader { geo in
-            let hPad = min(20, max(12, geo.size.width * 0.04))
-            let vPad = min(18, max(10, geo.size.height * 0.045))
+            let hPad: CGFloat = 16
+            let vPad: CGFloat = 16
             let w = max(1, geo.size.width - hPad * 2)
             let h = max(1, geo.size.height - vPad * 2)
             let large = w >= 420 && h >= 260
@@ -176,8 +176,8 @@ struct MediaCard: View {
                 }
 
                 HStack(spacing: large ? 8 : 4) {
-                    HStack(spacing: large ? 6 : 2) {
-                        DinggaoTransportIconButton(glyph: .previous, label: "上一首", large: large) {
+                    HStack(spacing: large ? 8 : 4) {
+                        DinggaoTransportIconButton(symbolName: "backward.end.fill", label: "上一首", large: large) {
                             model.send("media/prev")
                         }
 
@@ -185,7 +185,7 @@ struct MediaCard: View {
                             let frac = duration > 0 ? min(1, max(0, position(clock.date) / duration)) : 0
                             DinggaoPlayPauseMorphButton(
                                 playing: playing,
-                                size: large ? 60 : 52,
+                                size: large ? 56 : 52,
                                 progress: frac,
                                 suppressShadow: model.display["noShadows"].bool()
                             ) {
@@ -193,7 +193,7 @@ struct MediaCard: View {
                             }
                         }
 
-                        DinggaoTransportIconButton(glyph: .next, label: "下一首", large: large) {
+                        DinggaoTransportIconButton(symbolName: "forward.end.fill", label: "下一首", large: large) {
                             model.send("media/next")
                         }
                     }
@@ -226,18 +226,6 @@ struct MediaCard: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.horizontal, hPad)
             .padding(.vertical, vPad)
-            .overlay(alignment: .top) {
-                if stage.isDark {
-                    LinearGradient(
-                        colors: [.clear, stage.specularTop, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(height: 0.85)
-                    .padding(.horizontal, 18)
-                    .allowsHitTesting(false)
-                }
-            }
         }
         .buttonStyle(.plain)
     }
@@ -257,7 +245,7 @@ struct MediaCard: View {
         let art = m["artId"].string
         let controlsReserve: CGFloat = (large ? 64 : 56) + (showSeek ? 66 : 8) + 24
         let artSize = max(54, min(width * 0.34, height * 0.56, max(54, height - controlsReserve)))
-        let artRadius = max(10, min(18, artSize * 0.12))
+        let artRadius: CGFloat = 12
         let centered = options["align"].string == "center"
         let spacing = max(12, min(20, width * 0.036))
         let textWidth = max(1, width - artSize - spacing)
@@ -321,28 +309,27 @@ struct MediaCard: View {
 
     @ViewBuilder
     private func sourcePill(appName: String, multiplePlayers: Bool) -> some View {
-        let label = HStack(spacing: 5) {
-            Text(appName.uppercased())
-                .tracking(1.1)
-                .font(.system(size: 11, weight: .semibold))
+        let label = HStack(spacing: 4) {
+            Text(appName)
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(stage.inkSecondary)
                 .lineLimit(1)
             if multiplePlayers {
                 Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(stage.focalAccent)
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(Capsule(style: .continuous).fill(stage.insetSurface))
-        .overlay(Capsule(style: .continuous).strokeBorder(stage.hairline, lineWidth: 0.75))
 
         if multiplePlayers {
             Button {
                 model.send("media/select?step=1")
             } label: {
                 label
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule(style: .continuous).fill(stage.insetSurface))
+                    .overlay(Capsule(style: .continuous).strokeBorder(stage.hairline, lineWidth: 0.75))
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }

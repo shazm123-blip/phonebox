@@ -10,38 +10,102 @@ struct HoldControl: View {
     let label: String
     let power: Bool
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dinggaoStage) private var stage
     @GestureState private var down = false
+    @State private var pttActive = false
+    @State private var confirmPower = false
     @State private var hold: Task<Void, Never>?
     @State private var token = UUID()
+
+    private var active: Bool { down || pttActive }
+
     var body: some View {
-        Text(down ? (power ? "继续按住…" : "松开结束") : label)
-            .font(.headline).frame(maxWidth: .infinity, minHeight: 52)
-            .background(
-                (power ? Color.red : .accentColor).opacity(down ? 0.6 : 0.18), in: RoundedRectangle(cornerRadius: 12)
-            )
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0).updating($down) { value, state, _ in
-                    state = abs(value.translation.width) < 32 && abs(value.translation.height) < 32
-                }
-            )
-            .reservesPanelDrag()
-            .onChange(of: down) { pressed in
-                if !pressed { cancel() } else { begin() }
+        let tint = power ? stage.danger : stage.focalAccent
+        VStack(spacing: 4) {
+            Text(active ? (power ? "继续按住…" : "松开或轻点结束") : label)
+                .font(.headline)
+                .foregroundColor(stage.inkPrimary)
+            if power {
+                Text("长按两秒确认")
+                    .font(.caption)
+                    .foregroundColor(stage.inkSecondary)
             }
-            .onChange(of: phase) { _ in cancel() }
-            .onDisappear { cancel() }
-            .overlay(alignment: .bottom) {
-                if power { Text("长按两秒确认").font(.caption2) }
+        }
+        .frame(maxWidth: .infinity, minHeight: 52)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(tint.opacity(active ? 0.34 : 0.14))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(tint.opacity(active ? 0.55 : 0.28), lineWidth: 0.9)
+        )
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0).updating($down) { value, state, _ in
+                state = abs(value.translation.width) < 32 && abs(value.translation.height) < 32
             }
+        )
+        .reservesPanelDrag()
+        .onChange(of: down) { pressed in
+            if !pressed {
+                if !pttActive { cancel() }
+            } else {
+                begin(fromGesture: true)
+            }
+        }
+        .onChange(of: phase) { _ in cancel() }
+        .onDisappear { cancel() }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(label)
+        .accessibilityValue(active ? (power ? "准备执行" : "通话中") : "待命")
+        .accessibilityHint(power ? "双击打开电源操作确认对话框" : "双击开始或结束按住说话")
+        .accessibilityAction {
+            if power {
+                confirmPower = true
+            } else if pttActive {
+                cancel()
+            } else {
+                pttActive = true
+                begin(fromGesture: false)
+            }
+        }
+        .confirmationDialog("确认执行「\(label)」？", isPresented: $confirmPower, titleVisibility: .visible) {
+            Button(label, role: .destructive) { executePowerNow() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("此操作将立即向已配对电脑发送电源指令。")
+        }
     }
+
     private func cancel() {
+        pttActive = false
         hold?.cancel()
         hold = nil
         token = UUID()
     }
-    private func begin() {
-        cancel()
+
+    private func executePowerNow() {
+        let key = id.encoded
+        Task { [client = model.client] in
+            let reply = await client.request(method: "POST", pathAndQuery: "/api/controls/command/power-arm?op=begin&id=" + key)
+            let lease = reply.map { Value.parse($0.body)["lease"].string.encoded } ?? ""
+            guard !lease.isEmpty else {
+                await MainActor.run { model.show("电脑未允许此操作") }
+                return
+            }
+            await MainActor.run {
+                model.send("controls/command/power?id=" + key + "&lease=" + lease)
+            }
+        }
+    }
+
+    private func begin(fromGesture: Bool) {
+        hold?.cancel()
+        hold = nil
+        token = UUID()
         let attempt = token
         let key = id.encoded
         let base = "/api/controls/command/"
@@ -51,7 +115,12 @@ struct HoldControl: View {
             let reply = await client.request(method: "POST", pathAndQuery: base + kind + "?op=begin&id=" + key)
             let lease = reply.map { Value.parse($0.body)["lease"].string.encoded } ?? ""
             guard !lease.isEmpty else {
-                if !Task.isCancelled { model.show("电脑未允许此操作") }
+                if !Task.isCancelled {
+                    await MainActor.run {
+                        pttActive = false
+                        model.show("电脑未允许此操作")
+                    }
+                }
                 return
             }
             if power {
@@ -59,13 +128,18 @@ struct HoldControl: View {
                 guard !Task.isCancelled, attempt == token, down, phase == .active else { return }
                 model.send("controls/command/power?id=" + key + "&lease=" + lease)
             } else {
-                while !Task.isCancelled && down && phase == .active {
+                while !Task.isCancelled && (fromGesture ? down : pttActive) && phase == .active {
                     try? await Task.sleep(nanoseconds: 900_000_000)
-                    guard !Task.isCancelled, attempt == token, down else { break }
+                    guard !Task.isCancelled, attempt == token, (fromGesture ? down : pttActive) else { break }
                     let renewed = await client.request(
                         method: "POST", pathAndQuery: base + "ptt?op=renew&lease=" + lease)
                     guard let renewed, renewed.status == 200, Value.parse(renewed.body)["ok"].bool() else {
-                        if !Task.isCancelled { model.show("麦克风控制已中断") }
+                        if !Task.isCancelled {
+                            await MainActor.run {
+                                pttActive = false
+                                model.show("麦克风控制已中断")
+                            }
+                        }
                         break
                     }
                 }
