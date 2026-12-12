@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
@@ -159,9 +159,30 @@ pub fn to_api_json<T: Serialize>(value: &T) -> String {
     pb_config::jsonc::to_dotnet_json(&val, false, true)
 }
 
+/// Shared by live subscribers only. History retains no encoded copies.
+pub struct LiveEvent {
+    pub event: Arc<PanelEvent>,
+    json: OnceLock<Arc<String>>,
+}
+
+impl LiveEvent {
+    /// Call only after checking the destination, outside the store lock.
+    pub fn encoded(&self) -> Arc<String> {
+        self.json
+            .get_or_init(|| Arc::new(to_api_json(self.event.as_ref())))
+            .clone()
+    }
+}
+
+pub struct Replay {
+    pub cursor: i64,
+    pub events: Vec<Arc<PanelEvent>>,
+    pub gap: bool,
+}
+
 struct StoreInner {
     items: IndexMap<String, PushItem>,
-    events: VecDeque<PanelEvent>,
+    events: VecDeque<Arc<PanelEvent>>,
     seq: i64,
     version: i64,
 }
@@ -177,7 +198,29 @@ pub struct PushStore {
     wake_count: AtomicI64,
     wake_notify: Notify,
     state_notify: Notify,
-    event_tx: broadcast::Sender<PanelEvent>,
+    event_tx: broadcast::Sender<Arc<LiveEvent>>,
+}
+
+impl StoreInner {
+    fn snapshot(&self, after: i64, device: Option<&str>, now: i64) -> Replay {
+        // Count before routing. Other devices' commands are not missing frames.
+        // A retained notification may precede a hole left by a lower-priority push.
+        let mut retained = 0;
+        let mut events = Vec::new();
+        for event in &self.events {
+            if event.seq > after && event.at > now - 60_000 {
+                retained += 1;
+                if event.reaches(device) {
+                    events.push(event.clone());
+                }
+            }
+        }
+        Replay {
+            cursor: self.seq,
+            events,
+            gap: self.seq.checked_sub(after) != Some(retained),
+        }
+    }
 }
 
 impl PushStore {
@@ -217,15 +260,26 @@ impl PushStore {
         })
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<PanelEvent> {
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Arc<LiveEvent>> {
         self.event_tx.subscribe()
     }
 
-    /// Capture a cursor and receiver under the publisher lock. Otherwise a first
-    /// state could acknowledge a command that was never delivered.
-    pub fn subscribe_panel(&self) -> (i64, broadcast::Receiver<PanelEvent>) {
+    /// Attach the live receiver under the same lock as the replay watermark.
+    pub fn subscribe_panel(
+        &self,
+        after: Option<i64>,
+        device: Option<&str>,
+    ) -> (Replay, broadcast::Receiver<Arc<LiveEvent>>) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.seq, self.event_tx.subscribe())
+        let replay = match after {
+            Some(seq) => guard.snapshot(seq, device, now_epoch_ms()),
+            None => Replay {
+                cursor: guard.seq,
+                events: Vec::new(),
+                gap: false,
+            },
+        };
+        (replay, self.event_tx.subscribe())
     }
 
     pub fn state_signal(&self) -> &Notify {
@@ -390,20 +444,18 @@ impl PushStore {
 
     /// Returns events with `seq > after_seq` and within the last 60 seconds (`PushStore.Since`).
     pub fn since(&self, after_seq: i64, device: Option<&str>) -> Vec<PanelEvent> {
-        self.replay(after_seq, device).1
+        self.replay(after_seq, device)
+            .events
+            .into_iter()
+            .map(|e| e.as_ref().clone())
+            .collect()
     }
 
-    /// Snapshot the cursor with the events so a concurrent enqueue cannot skip a frame.
-    pub fn replay(&self, after_seq: i64, device: Option<&str>) -> (i64, Vec<PanelEvent>) {
-        let cutoff = now_epoch_ms() - 60_000;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let events = guard
-            .events
-            .iter()
-            .filter(|e| e.seq > after_seq && e.at > cutoff && e.reaches(device))
-            .cloned()
-            .collect();
-        (guard.seq, events)
+    pub fn replay(&self, after_seq: i64, device: Option<&str>) -> Replay {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(after_seq, device, now_epoch_ms())
     }
 
     fn enqueue_locked(
@@ -419,7 +471,8 @@ impl PushStore {
             data,
             at: now_epoch_ms(),
         };
-        guard.events.push_back(ev.clone());
+        let event = Arc::new(ev.clone());
+        guard.events.push_back(event.clone());
         while guard.events.len() > MAX_EVENTS {
             if let Some(pos) = guard.events.iter().position(|e| e.kind == "push") {
                 guard.events.remove(pos);
@@ -428,7 +481,12 @@ impl PushStore {
             }
         }
         // Sequence assignment and broadcast must be serialized across publishers.
-        let _ = self.event_tx.send(ev.clone());
+        if self.event_tx.receiver_count() != 0 {
+            let _ = self.event_tx.send(Arc::new(LiveEvent {
+                event,
+                json: OnceLock::new(),
+            }));
+        }
         ev
     }
 
@@ -629,7 +687,7 @@ mod tests {
     fn concurrent_publishers_broadcast_in_cursor_order() {
         let store = test_store();
         store.emit("before", None);
-        let (cursor, mut rx) = store.subscribe_panel();
+        let (start_at, mut rx) = store.subscribe_panel(None, None);
         let start = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -642,8 +700,88 @@ mod tests {
             }
         });
         for offset in 1..=96 {
-            assert_eq!(rx.try_recv().unwrap().seq, cursor + offset);
+            assert_eq!(rx.try_recv().unwrap().event.seq, start_at.cursor + offset);
         }
         assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn live_payload_is_encoded_once_and_not_retained_by_history() {
+        let store = test_store();
+        let mut subscribers: Vec<_> = (0..8).map(|_| store.subscribe_events()).collect();
+        let original = store.emit("notify", Some(json!({"text": "中文🚀\n\u{a0}"})));
+        let events: Vec<_> = subscribers
+            .iter_mut()
+            .map(|rx| rx.try_recv().unwrap())
+            .collect();
+        assert!(events[0].json.get().is_none());
+        let barrier = std::sync::Barrier::new(8);
+        let bodies = std::thread::scope(|scope| {
+            let handles: Vec<_> = events
+                .iter()
+                .map(|event| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        event.encoded()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(bodies.iter().all(|b| Arc::ptr_eq(b, &bodies[0])));
+        assert_eq!(*bodies[0], to_api_json(&original));
+        let weak = Arc::downgrade(&bodies[0]);
+        drop(bodies);
+        drop(events);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(store.since(0, None).len(), 1);
+    }
+
+    #[test]
+    fn replay_distinguishes_expiry_eviction_and_device_filtering() {
+        let store = test_store();
+        let ev = store.emit("goto", Some(json!({"devices":["a"]})));
+        let other = store.replay(0, Some("b"));
+        assert!(!other.gap && other.events.is_empty());
+        let snapshot = |now| store.inner.lock().unwrap().snapshot(0, Some("a"), now);
+        assert!(!snapshot(ev.at + 59_999).gap);
+        let expired = snapshot(ev.at + 60_000);
+        assert!(expired.gap && expired.events.is_empty());
+        assert!(store.replay(2, None).gap);
+        assert!(store.replay(i64::MIN, None).gap);
+        store.emit("push", None);
+        for _ in 1..MAX_EVENTS {
+            store.emit("notify", None);
+        }
+        let window = store.replay(0, Some("a"));
+        assert_eq!(window.events[0].seq, 1);
+        assert_eq!(window.events[1].seq, 3);
+        assert!(window.gap);
+        assert!(store.replay(1, None).gap);
+        assert!(!store.replay(2, None).gap);
+    }
+
+    #[test]
+    fn replay_and_concurrent_live_delivery_have_one_boundary() {
+        let store = test_store();
+        store.emit("notify", None);
+        let (snapshot, mut rx) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..49 {
+                    store.emit("notify", None);
+                }
+            });
+            store.subscribe_panel(Some(0), None)
+        });
+        assert!(!snapshot.gap);
+        assert_eq!(snapshot.events.last().unwrap().seq, snapshot.cursor);
+        let mut seqs: Vec<_> = snapshot.events.iter().map(|e| e.seq).collect();
+        while let Ok(next) = rx.try_recv() {
+            seqs.push(next.event.seq);
+        }
+        assert_eq!(seqs, (1..=50).collect::<Vec<_>>());
     }
 }

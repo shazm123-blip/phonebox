@@ -50,7 +50,7 @@ pub struct MacState {
 }
 
 fn json_resp(status: StatusCode, val: &Value) -> Response {
-    let body = pb_push::to_api_json(val);
+    let body = pb_config::jsonc::to_dotnet_json(val, false, true);
     Response::builder()
         .status(status)
         .header(
@@ -108,10 +108,12 @@ pub fn build_state_payload(
     include_android: bool,
 ) -> Value {
     let (cfg, cfg_ver) = ms.config.get_cached();
-    let (seq, events) = match ev_since {
-        Some(since) => ms.push.replay(since, device),
-        None => (ms.push.seq(), Vec::new()),
-    };
+    let replay = ev_since.map(|since| ms.push.replay(since, device));
+    let seq = replay.as_ref().map_or_else(|| ms.push.seq(), |r| r.cursor);
+    let events: Vec<_> = replay
+        .iter()
+        .flat_map(|r| r.events.iter().map(Arc::as_ref))
+        .collect();
     let pc = match ms.sys.read() {
         Some(snap) => serde_json::to_value(&snap).unwrap_or(Value::Null),
         None => {
@@ -138,7 +140,7 @@ pub fn build_state_payload(
         .map(|u| u.state_summary(include_android))
         .unwrap_or(Value::Null);
 
-    json!({
+    let mut state = json!({
         "update": update_val,
         "ts": pb_push::now_epoch_ms(),
         "host": ms.machine_name,
@@ -159,7 +161,11 @@ pub fn build_state_payload(
         "toggles": toggles,
         "cycles": cycles,
         "phoneMic": Value::Null,
-    })
+    });
+    if replay.is_some_and(|r| r.gap) {
+        state["evGap"] = json!(true);
+    }
+    state
 }
 
 /// `GET /api/state` — 100% native Rust state endpoint.
@@ -216,8 +222,8 @@ where
         }
     });
     let frames = ReceiverStream::new(rx)
-        .map(stream::Slot::take)
-        .take_while(move |_| session.as_ref().is_none_or(PhoneSession::allowed));
+        .take_while(move |_| session.as_ref().is_none_or(PhoneSession::allowed))
+        .map(stream::Slot::take);
     let mut resp = Sse::new(frames).into_response();
     resp.headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
@@ -243,7 +249,9 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
             .and_then(|v| v.to_str().ok()),
     );
     let phone = req.extensions().get::<PhoneSession>().cloned();
-    let (mut cursor, mut events_rx) = ms.push.subscribe_panel();
+    let after = q_i64(&parse_query(req.uri().query()), "ev").filter(|&n| n >= 0);
+    let (mut replay, mut events_rx) = ms.push.subscribe_panel(after, device.as_deref());
+    let mut cursor = replay.cursor;
     guarded_stream(&req, ms.shutdown.clone(), move |mut tx| async move {
         let mut tick = tokio::time::interval(Duration::from_millis(1000));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -264,7 +272,7 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                 (
                     Event::default()
                         .event("state")
-                        .data(pb_push::to_api_json(&frame)),
+                        .data(pb_config::jsonc::to_dotnet_json(&frame, false, true)),
                     waiting,
                 )
             })
@@ -288,15 +296,30 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                     if is_phone {
                         ms.approvals.mark_phone_seen();
                     }
-                    let (ev, needs_cpu, shared) = next_frame(cursor, *first.borrow());
-                    tx.state(shared);
-                    waiting = needs_cpu;
+                    // The first frame of a resume is private and must not be coalesced.
+                    // Keep the old cursor until the ordered backlog is in the queue.
+                    if tick_count == 0 && let Some(previous) = after {
+                        let mut frame = build_state_payload(&ms, None, None, include_android);
+                        frame["evSeq"] = json!(previous.min(cursor));
+                        if replay.gap {
+                            frame["evGap"] = json!(true);
+                        }
+                        waiting = frame["pc"]["cpu"].is_null();
+                        tx.state(false);
+                        let ev = Event::default().event("state").data(pb_config::jsonc::to_dotnet_json(&frame, false, true));
+                        if tx.send(Ok(ev)).await.is_err() { return; }
+                        for event in replay.events.drain(..) {
+                            if tx.command(Arc::new(pb_push::to_api_json(event.as_ref()))).await.is_err() { return; }
+                        }
+                    } else {
+                        let (ev, needs_cpu, shared) = next_frame(cursor, *first.borrow());
+                        tx.state(shared);
+                        waiting = needs_cpu;
+                        if tx.latest(Kind::State, ev).await.is_err() { break; }
+                    }
                     if waiting && tick_count == 0 {
                         // Leave room for the real one-second delta, with a heartbeat fallback.
                         tick.reset_after(Duration::from_millis(1200));
-                    }
-                    if tx.latest(Kind::State, ev).await.is_err() {
-                        break;
                     }
                     last_state_at = Some(tokio::time::Instant::now());
 
@@ -354,12 +377,11 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                 res = events_rx.recv(), if tick_count > 0 => {
                     match res {
                         Ok(panel_ev) => {
-                            cursor = panel_ev.seq;
-                            if !panel_ev.reaches(device.as_deref()) {
+                            cursor = panel_ev.event.seq;
+                            if !panel_ev.event.reaches(device.as_deref()) {
                                 continue;
                             }
-                            let ev = Event::default().event("event").data(pb_push::to_api_json(&panel_ev));
-                            if tx.send(Ok(ev)).await.is_err() {
+                            if tx.command(panel_ev.encoded()).await.is_err() {
                                 break;
                             }
                         }
@@ -1206,33 +1228,38 @@ mod tests {
             Some("no")
         );
 
-        let collector = tokio::spawn(async move {
-            let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+        let mut frames = resp.into_body().into_data_stream();
+        // Synchronize with actual delivery. A cold work scan can outlive the
+        // old fixed sleep, especially during a concurrent build.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let first = tokio_stream::StreamExt::next(&mut frames)
                 .await
+                .unwrap()
                 .unwrap();
-            String::from_utf8_lossy(&bytes).into_owned()
-        });
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(approvals.phone_connected());
-        push.emit("notify", Some(json!({ "title": "hello-ios" })));
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let _ = shutdown_tx.send(true);
-
-        let body = tokio::time::timeout(Duration::from_secs(3), collector)
-            .await
-            .expect("stream should close promptly on shutdown")
-            .expect("collector task");
-
-        assert!(
-            body.contains("event: state\n"),
-            "missing state frame: {body}"
-        );
-        assert!(body.contains("event: work\n"), "missing work frame: {body}");
-        assert!(
-            body.contains("event: event\n") && body.contains("hello-ios"),
-            "missing instant event frame: {body}"
-        );
+            assert!(first.starts_with(b"event: state\n"));
+            assert!(approvals.phone_connected());
+            push.emit("notify", Some(json!({ "title": "hello-ios" })));
+            let (mut work, mut command) = (false, false);
+            while !work || !command {
+                let frame = tokio_stream::StreamExt::next(&mut frames)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let text = std::str::from_utf8(&frame).unwrap();
+                work |= text.starts_with("event: work\n");
+                command |= text.starts_with("event: event\n") && text.contains("hello-ios");
+            }
+        })
+        .await
+        .expect("state, work and instant command must arrive");
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = tokio_stream::StreamExt::next(&mut frames).await {
+                frame.unwrap();
+            }
+        })
+        .await
+        .expect("stream should close promptly on shutdown");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,4 +1,4 @@
-//! Only device-independent state can be shared. Replay and commands stay per connection.
+//! State is cached per platform. Command routing stays per connection.
 use super::{Event, Frame};
 use std::sync::{
     Arc, Mutex,
@@ -84,6 +84,7 @@ type Latest = Arc<Mutex<Option<Frame>>>;
 
 pub(super) enum Slot {
     Ordered(Frame),
+    Command(Arc<String>),
     Latest(Latest),
 }
 
@@ -91,6 +92,7 @@ impl Slot {
     pub(super) fn take(self) -> Frame {
         match self {
             Self::Ordered(frame) => frame,
+            Self::Command(json) => Ok(Event::default().event("event").data(json.as_str())),
             Self::Latest(slot) => slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -150,6 +152,11 @@ impl Outbox {
     pub(super) async fn send(&mut self, frame: Frame) -> Result<(), ()> {
         self.pending = Default::default();
         self.enqueue(Slot::Ordered(frame)).await
+    }
+
+    pub(super) async fn command(&mut self, json: Arc<String>) -> Result<(), ()> {
+        self.pending = Default::default();
+        self.enqueue(Slot::Command(json)).await
     }
 
     pub(super) async fn latest(&mut self, kind: Kind, event: Event) -> Result<(), ()> {

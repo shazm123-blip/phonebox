@@ -1,0 +1,145 @@
+{
+  "app.fmt": {
+    "exit": 0
+  },
+  "app.clippy": {
+    "exit": 0
+  },
+  "app.test": {
+    "exit": 0,
+    "tests": 7
+  },
+  "pb-ai.fmt": {
+    "exit": 0
+  },
+  "pb-ai.clippy": {
+    "exit": 0
+  },
+  "pb-ai.test": {
+    "exit": 0,
+    "tests": 26
+  },
+  "pb-assets.fmt": {
+    "exit": 0
+  },
+  "pb-assets.clippy": {
+    "exit": 0
+  },
+  "pb-assets.test": {
+    "exit": 0,
+    "tests": 2
+  },
+  "pb-bridge.fmt": {
+    "exit": 0
+  },
+  "pb-bridge.clippy": {
+    "exit": 0
+  },
+  "pb-bridge.test": {
+    "exit": 0,
+    "tests": 5
+  },
+  "pb-config.fmt": {
+    "exit": 0
+  },
+  "pb-config.clippy": {
+    "exit": 0
+  },
+  "pb-config.test": {
+    "exit": 0,
+    "tests": 15
+  },
+  "pb-gate.fmt": {
+    "exit": 0
+  },
+  "pb-gate.clippy": {
+    "exit": 0
+  },
+  "pb-gate.test": {
+    "exit": 0,
+    "tests": 7
+  },
+  "pb-mac.fmt": {
+    "exit": 0
+  },
+  "pb-mac.clippy": {
+    "exit": 0
+  },
+  "pb-mac.test": {
+    "exit": 0,
+    "tests": 34
+  },
+  "pb-pair.fmt": {
+    "exit": 0
+  },
+  "pb-pair.clippy": {
+    "exit": 0
+  },
+  "pb-pair.test": {
+    "exit": 0,
+    "tests": 2
+  },
+  "pb-push.fmt": {
+    "exit": 0
+  },
+  "pb-push.clippy": {
+    "exit": 0
+  },
+  "pb-push.test": {
+    "exit": 0,
+    "tests": 8
+  },
+  "pb-sys.fmt": {
+    "exit": 0
+  },
+  "pb-sys.clippy": {
+    "exit": 0
+  },
+  "pb-sys.test": {
+    "exit": 0,
+    "tests": 6
+  },
+  "pb-tls.fmt": {
+    "exit": 0
+  },
+  "pb-tls.clippy": {
+    "exit": 0
+  },
+  "pb-tls.test": {
+    "exit": 0,
+    "tests": 5
+  },
+  "pb-widgets.fmt": {
+    "exit": 0
+  },
+  "pb-widgets.clippy": {
+    "exit": 0
+  },
+  "pb-widgets.test": {
+    "exit": 0,
+    "tests": 42
+  },
+  "installer": {
+    "exit": 0,
+    "tests": 10
+  },
+  "cutover": {
+    "exit": 0,
+    "tests": 6
+  },
+  "review": {
+    "exit": 0,
+    "tests": 4
+  },
+  "release": {
+    "exit": 0
+  },
+  "unix": {
+    "exit": 0,
+    "tests": 7
+  },
+  "contracts": {
+    "exit": 0,
+    "tests": 9
+  }
+}

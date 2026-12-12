@@ -45,7 +45,7 @@ async fn slow_reader_keeps_latest_without_crossing_commands() {
     }
     tx.latest(Kind::State, event("before")).await.unwrap();
     tx.latest(Kind::Spectrum, event("bars")).await.unwrap();
-    tx.send(Ok(event("cmd1"))).await.unwrap();
+    tx.command(Arc::new("cmd1".to_owned())).await.unwrap();
     tx.latest(Kind::State, event("after")).await.unwrap();
     tx.send(Ok(event("cmd2"))).await.unwrap();
     assert_eq!(tx.stats.peak, 5);

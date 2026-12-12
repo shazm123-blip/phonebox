@@ -1,0 +1,25 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PhoneBox · P3 多面板推送复测</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff4f5;color:#153044;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}main{max-width:960px;margin:auto;padding:32px;background:white}h1{font-size:2em;margin:4px 0;line-height:1.4}h2{font-size:1.22em;margin:19px 0 7px}header,footer{display:flex;justify-content:space-between;gap:.8em;align-items:baseline}header b,em,footer,a{color:#026e68;font-style:normal;font-weight:600}p{margin:6px 0}article:last-child header b{color:#944018}article:last-child .bar:last-child i{background:#b25429}.plots{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}article{padding:12px 15px;background:#f1f6f7;border-radius:9px}article header{font-weight:600;margin-bottom:7px}.bar{display:grid;grid-template-columns:2em 1fr 4.3em;gap:.5em;align-items:center}.bar strong{text-align:right}.bar i{display:block;height:10px;border-radius:3px;background:#8b9faf}.bar:last-child i{background:#00857c}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:.93em}th,td{border-bottom:1px solid #dae2e6;padding:7px 5px;text-align:right}tr>th:first-child{text-align:left}thead{background:#eaf1f5}.muted,small{font-size:.9em;color:#455e70}footer{margin-top:17px;border-top:2px solid #19515d;padding-top:9px;font-size:.86em}.scroll{overflow-x:auto}@media(max-width:680px){main{padding:16px}.plots{grid-template-columns:1fr}h1{font-size:1.55em}}@page{size:A4;margin:14mm}@media print{body{font-size:12px;background:#fff;print-color-adjust:exact;-webkit-print-color-adjust:exact}main{padding:0}.plots{grid-template-columns:repeat(2,1fr)}.scroll{overflow:visible}.links{display:none}}
+</style><main>
+<header><em>PHONEBOX　/　P3　　服务端复测</em><span>2026.12.12</span></header>
+<h1>多面板推送与断线续接</h1>
+<p>8 个面板中有 1 个暂停读取时，共享命令编码后，Agent 的平均 CPU 占用和峰值内存均下降，其余面板的命令 P95 上升 0.189 ms。两版各核对 1,520 次投递，均未发现丢失、重复、乱序或误投。</p>
+<h2>慢读场景　·　每组 8 个面板，暂停 3 秒</h2>
+<div class="plots"><article><header>平均 CPU 占用（%）<b>-32.8%</b></header><div class="bar"><span>P2</span><div><i style="width:100.00%"></i></div><strong>1.304</strong></div><div class="bar"><span>P3</span><div><i style="width:67.17%"></i></div><strong>0.876</strong></div></article><article><header>峰值 RSS（MiB）<b>-9.6%</b></header><div class="bar"><span>P2</span><div><i style="width:100.00%"></i></div><strong>36.64</strong></div><div class="bar"><span>P3</span><div><i style="width:90.45%"></i></div><strong>33.14</strong></div></article><article><header>进程平均功率（mW）<b>-54.8%</b></header><div class="bar"><span>P2</span><div><i style="width:100.00%"></i></div><strong>30.06</strong></div><div class="bar"><span>P3</span><div><i style="width:45.21%"></i></div><strong>13.59</strong></div></article><article><header>其余 7 端命令 P95（ms）<b>+10.1%</b></header><div class="bar"><span>P2</span><div><i style="width:90.86%"></i></div><strong>1.878</strong></div><div class="bar"><span>P3</span><div><i style="width:100.00%"></i></div><strong>2.067</strong></div></article></div>
+<p class="muted">各图从零起算，右上角为相对变化。停读端自身的命令 P95 含人为暂停，从 3000.6 变为 2997.2 ms。两版队列峰值均为 32。</p>
+<h2>全部场景　·　P2 → P3</h2>
+<div class="scroll"><table><thead><tr><th>面板数</th><th>CPU（%）</th><th>RSS（MiB）</th><th>功率（mW）</th><th>命令 P95（ms）</th></tr></thead>
+<tbody><tr><th>1</th><td>0.324 → <b>0.368</b></td><td>23.52 → <b>23.39</b></td><td>3.96 → <b>3.53</b></td><td>1.032 → <b>0.807</b></td></tr><tr><th>3</th><td>0.416 → <b>0.389</b></td><td>23.67 → <b>23.48</b></td><td>3.57 → <b>4.60</b></td><td>0.814 → <b>0.669</b></td></tr><tr><th>8</th><td>0.422 → <b>0.437</b></td><td>23.92 → <b>23.81</b></td><td>5.45 → <b>3.55</b></td><td>0.752 → <b>1.003</b></td></tr><tr><th>8 含慢端</th><td>1.304 → <b>0.876</b></td><td>36.64 → <b>33.14</b></td><td>30.06 → <b>13.59</b></td><td>1.878 → <b>2.067</b></td></tr></tbody></table></div>
+<p class="muted">命令计时覆盖发起 HTTP 请求到本机客户端解析 SSE，慢读组单列停读端。功率来自进程能量计数，短测会受调度影响。常规场景有升有降，无法据此推算整机续航。</p>
+<h2>重连与持续订阅</h2>
+<p><b>断线续接</b>　客户端可携带最后已处理的序号重连。服务端先按设备回放，再发实时事件。超过 50 条或 60 秒窗口、游标超前时，首帧会提示历史缺口。移动端尚未接入此选项。</p>
+<p><b>90 秒观察</b>　8 条连接每条收到至少 88 个状态帧，核对 634 次投递。第 10–20 秒与第 80–90 秒 RSS 中位数为 33.02 和 33.78 MiB。过期命令未重放，缺口标记已验证。观察时长不足以判断长期内存趋势。</p>
+<p><b>回归检查</b>　195 项自动化测试通过。另测 30 次独立订阅，首次有效 CPU 的 P95 为 1056.30 ms，预算 1,200 ms。</p>
+<h2>测量边界</h2>
+<p class="muted">Apple M5 Pro · macOS 27.2.1 · arm64 本地 Release。每组预热 2 秒，测量 10 秒，正反序各一轮，每秒采样 10 次。CPU 和功率取两轮均值，RSS 取两轮样本最大值。统一使用空白主页和本机回环连接，未覆盖真机、无线网络或长时间驻留。</p>
+<footer><span>PhoneBox 0.11.0　/　基线 27aaa345</span><span>本地测试　·　未发布</span></footer>
+<p class="links"><a href="README.md">复测说明</a>　<a href="summary.json">统计汇总</a>　<a href="panels.json">对照采样</a>　<a href="soak.json">持续订阅采样</a></p>
+</main></html>

@@ -161,6 +161,87 @@ class Contracts(unittest.TestCase):
         finally:
             c.close()
 
+    def emit(self, path="goto/next"):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+        try:
+            conn.request("POST", "/api/" + path, "{}", {"Content-Type": "application/json"})
+            with conn.getresponse() as resp:
+                self.assertEqual(resp.status, 200)
+                return json.loads(resp.read())["seq"]
+        finally:
+            conn.close()
+
+    @contextmanager
+    def stream(self, cursor=None, device="panel0"):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        path = "/api/stream" + ("" if cursor is None else f"?ev={cursor}")
+        try:
+            conn.request("GET", path, headers={"x-phonebox-device": device})
+            with conn.getresponse() as resp:
+                self.assertEqual(resp.status, 200)
+                def frames():
+                    kind = None
+                    for line in resp:
+                        if line.startswith(b"event:"):
+                            kind = line[6:].strip()
+                        if line.startswith(b"data:") and kind in (b"state", b"event"):
+                            yield kind, json.loads(line[5:])
+                iterator = frames()
+                kind, state = next(iterator)
+                self.assertEqual(kind, b"state")
+                yield state, iterator
+        finally:
+            conn.close()
+
+    def check_commands(self, frames, expected):
+        deadline = time.monotonic() + 5
+        for seq in expected:
+            for kind, frame in frames:
+                self.assertLess(time.monotonic(), deadline)
+                if kind == b"event":
+                    self.assertEqual(frame["seq"], seq)
+                    break
+                self.assertLess(frame["evSeq"], seq, "cursor acknowledged an unseen command")
+            else:
+                self.fail("SSE ended before command delivery")
+
+    def test_resume_filters_and_orders_history_before_live_commands(self):
+        with self.serving():
+            cursor = self.emit()
+            private = self.emit("goto/demo?device=panel0")
+            public = self.emit()
+            state = self.get(f"state?ev={cursor}")
+            self.assertNotIn("evGap", state)
+            self.assertEqual([e["seq"] for e in state["events"]], [public])
+            with self.stream(cursor) as (a, left), self.stream(cursor, "panel1") as (b, right):
+                for first in (a, b):
+                    self.assertEqual(first["evSeq"], cursor)
+                    self.assertNotIn("evGap", first)
+                    self.assertEqual(first["events"], [])
+                live = self.emit()
+                self.check_commands(left, [private, public, live])
+                self.check_commands(right, [public, live])
+            with self.stream() as (fresh, frames):
+                self.assertEqual(fresh["evSeq"], live)
+                self.assertNotIn("evGap", fresh)
+                self.check_commands(frames, [self.emit()])
+
+    def test_resume_reports_eviction_and_ahead_cursor(self):
+        with self.serving():
+            seqs = [self.emit() for _ in range(52)]
+            state = self.get("state?ev=0")
+            self.assertTrue(state["evGap"])
+            self.assertEqual([e["seq"] for e in state["events"]], seqs[-50:])
+            with self.stream(0) as (first, frames):
+                self.assertTrue(first["evGap"])
+                self.assertEqual(first["evSeq"], 0)
+                self.check_commands(frames, seqs[-50:] + [self.emit()])
+            current = self.get("state")["evSeq"]
+            with self.stream(current + 100) as (first, frames):
+                self.assertTrue(first["evGap"])
+                self.assertEqual(first["evSeq"], current)
+                self.check_commands(frames, [self.emit()])
+
     def test_required_contracts(self):
         self.assertEqual(SPEC["schema"],1)
         self.assertEqual(set(SPEC["hooks"]),{"claude","codex","pi","workbuddy","cursor"})
