@@ -277,7 +277,7 @@ async fn run_server(
         )
     });
 
-    let state_poke = Arc::new(tokio::sync::Notify::new());
+    let state_poke = Arc::new(units::pb_mac::StateFrames::default());
     {
         let poke = state_poke.clone();
         github_monitor.set_on_update(Arc::new(move || poke.notify_waiters()));

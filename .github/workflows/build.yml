@@ -33,12 +33,16 @@ jobs:
           python3 rust/test-installer.py rust/dist/publish/PhoneBoxAgent --dist rust/dist
           python3 rust/test-cutover.py
           python3 rust/test-contracts.py rust/dist/publish/PhoneBoxAgent --samples 30 --out "$RUNNER_TEMP/contracts.json"
-      - name: Save versioned contract and first sample measurements
+      - name: Check concurrent streams and a stalled reader
+        run: python3 -B rust/test-panels.py rust/dist/publish/PhoneBoxAgent --out "$RUNNER_TEMP/panels.json"
+      - name: Save contract, first sample and panel measurements
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: macos-rust-contracts
-          path: ${{ runner.temp }}/contracts.json
+          path: |
+            ${{ runner.temp }}/contracts.json
+            ${{ runner.temp }}/panels.json
           if-no-files-found: error
 
   metadata:

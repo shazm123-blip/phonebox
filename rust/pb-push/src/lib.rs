@@ -221,6 +221,13 @@ impl PushStore {
         self.event_tx.subscribe()
     }
 
+    /// Capture a cursor and receiver under the publisher lock. Otherwise a first
+    /// state could acknowledge a command that was never delivered.
+    pub fn subscribe_panel(&self) -> (i64, broadcast::Receiver<PanelEvent>) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.seq, self.event_tx.subscribe())
+    }
+
     pub fn state_signal(&self) -> &Notify {
         &self.state_notify
     }
@@ -240,11 +247,10 @@ impl PushStore {
 
     pub fn version(&self) -> i64 {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let purged = Self::purge_expired_locked(&mut guard);
+        let purged = self.purge_expired_locked(&mut guard);
         let ver = guard.version;
-        drop(guard);
-        if let Some(ev) = purged {
-            let _ = self.event_tx.send(ev);
+        if purged.is_some() {
+            drop(guard);
             self.state_notify.notify_waiters();
             self.schedule_save();
         }
@@ -253,7 +259,7 @@ impl PushStore {
 
     pub fn snapshot(&self) -> (i64, IndexMap<String, PushItem>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let purged = Self::purge_expired_locked(&mut guard);
+        let purged = self.purge_expired_locked(&mut guard);
         let now = now_epoch_ms();
         let ver = guard.version;
         let out: IndexMap<String, PushItem> = guard
@@ -262,9 +268,8 @@ impl PushStore {
             .filter(|(_, v)| v.expires_at.map(|e| e > now).unwrap_or(true))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        drop(guard);
-        if let Some(ev) = purged {
-            let _ = self.event_tx.send(ev);
+        if purged.is_some() {
+            drop(guard);
             self.state_notify.notify_waiters();
             self.schedule_save();
         }
@@ -310,7 +315,7 @@ impl PushStore {
         };
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = Self::purge_expired_locked(&mut guard);
+        self.purge_expired_locked(&mut guard);
         if !guard.items.contains_key(key) && guard.items.len() >= MAX_ITEMS {
             return Err(format!(
                 "too many keys (max {MAX_ITEMS}); delete some first"
@@ -326,10 +331,9 @@ impl PushStore {
             "key": key,
             "item": item,
         });
-        let ev = Self::enqueue_locked(&mut guard, "push", Some(payload));
+        self.enqueue_locked(&mut guard, "push", Some(payload));
         drop(guard);
 
-        let _ = self.event_tx.send(ev);
         self.state_notify.notify_waiters();
         self.schedule_save();
         Ok(next_ver)
@@ -349,10 +353,9 @@ impl PushStore {
             "key": key,
             "item": Value::Null,
         });
-        let ev = Self::enqueue_locked(&mut guard, "push", Some(payload));
+        self.enqueue_locked(&mut guard, "push", Some(payload));
         drop(guard);
 
-        let _ = self.event_tx.send(ev);
         self.state_notify.notify_waiters();
         self.schedule_save();
         true
@@ -369,20 +372,18 @@ impl PushStore {
             "version": next_ver,
             "clear": true,
         });
-        let ev = Self::enqueue_locked(&mut guard, "push", Some(payload));
+        self.enqueue_locked(&mut guard, "push", Some(payload));
         drop(guard);
 
-        let _ = self.event_tx.send(ev);
         self.state_notify.notify_waiters();
         self.schedule_save();
     }
 
     pub fn emit(&self, kind: &str, data: Option<Value>) -> PanelEvent {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ev = Self::enqueue_locked(&mut guard, kind, data);
+        let ev = self.enqueue_locked(&mut guard, kind, data);
         drop(guard);
 
-        let _ = self.event_tx.send(ev.clone());
         self.state_notify.notify_waiters();
         ev
     }
@@ -405,7 +406,12 @@ impl PushStore {
         (guard.seq, events)
     }
 
-    fn enqueue_locked(guard: &mut StoreInner, kind: &str, data: Option<Value>) -> PanelEvent {
+    fn enqueue_locked(
+        &self,
+        guard: &mut StoreInner,
+        kind: &str,
+        data: Option<Value>,
+    ) -> PanelEvent {
         guard.seq += 1;
         let ev = PanelEvent {
             seq: guard.seq,
@@ -421,10 +427,12 @@ impl PushStore {
                 guard.events.pop_front();
             }
         }
+        // Sequence assignment and broadcast must be serialized across publishers.
+        let _ = self.event_tx.send(ev.clone());
         ev
     }
 
-    fn purge_expired_locked(guard: &mut StoreInner) -> Option<PanelEvent> {
+    fn purge_expired_locked(&self, guard: &mut StoreInner) -> Option<PanelEvent> {
         let now = now_epoch_ms();
         let expired: Vec<String> = guard
             .items
@@ -446,7 +454,7 @@ impl PushStore {
             "version": next_ver,
             "remove": expired,
         });
-        Some(Self::enqueue_locked(guard, "push", Some(payload)))
+        Some(self.enqueue_locked(guard, "push", Some(payload)))
     }
 
     fn schedule_save(&self) {
@@ -615,5 +623,27 @@ mod tests {
         assert_eq!(events.len(), MAX_EVENTS);
         assert_eq!(events[0].kind, "notify");
         fs::remove_file(&store.data_path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_publishers_broadcast_in_cursor_order() {
+        let store = test_store();
+        store.emit("before", None);
+        let (cursor, mut rx) = store.subscribe_panel();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..12 {
+                        store.emit("notify", None);
+                    }
+                });
+            }
+        });
+        for offset in 1..=96 {
+            assert_eq!(rx.try_recv().unwrap().seq, cursor + offset);
+        }
+        assert!(rx.is_empty());
     }
 }

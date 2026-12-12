@@ -67,6 +67,47 @@ page lists what reviews keep asking for; following it gets a pull request merged
 - **Don't change behaviour users rely on** (removing a choice, renaming a setting, changing a default) without
   migrating existing settings and saying so in the pull request.
 
+## Rust review responsibilities
+
+For each affected area, request review from a maintainer familiar with the scope below.
+Separate mechanical file moves from changes in behavior when possible. Keep protocol examples
+synthetic and put tests beside the module in a dedicated test file.
+
+| Area | Primary paths under `rust/` | Review focus |
+| --- | --- | --- |
+| Collection | `pb-sys`, `pb-ai` | Sampling costs, opt-in data, stale caches and missing sources |
+| Protocol and settings | `app/src/units`, `pb-push`, `pb-gate`, `pb-config` | Event order, replay, device isolation, access checks and migration |
+| Platform bridges | `pb-mac`, `pb-bridge`, `pb-tls`, `pb-pair` | Permissions, pairing, disconnects and shutdown |
+| Integrations | `pb-widgets` | Destination, credentials, timeouts, protocol fixtures and failure handling |
+| Packaging | `pb-assets`, `app/src/installer.rs`, build and cutover scripts, updater and workflows | Version, signature, release channel, offline install and rollback |
+
+Complete the three impact lines in the PR template for every Rust change. Write **None** when
+unchanged. Describe new destinations, data sent and opt-out controls. Explain new permissions,
+phone reachability or local access. For changed settings give an old configuration example,
+the migration and the rollback behavior. The review workflow checks that answers are present.
+Reviewers verify the details against the code and PRIVACY.md.
+
+On macOS arm64, run the checks below from the repository root in a separate checkout.
+Packaging replaces generated files in `rust/dist`. Include the tested commit and binary hash in
+performance comparisons. For iOS delivery changes also run `swift test --package-path ios/PhoneBox/PhoneBoxKit`.
+
+```sh
+set -e
+export PHONEBOX_NO_MENU_BAR=1 ANDROID_ADB_SERVER_PORT=1
+for manifest in rust/app/Cargo.toml rust/pb-*/Cargo.toml; do
+  cargo fmt --manifest-path "$manifest" --check
+  cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
+  cargo test --locked --manifest-path "$manifest"
+done
+rust/package-macos.sh
+binary=rust/dist/publish/PhoneBoxAgent
+python3 -B rust/test-installer.py "$binary" --dist rust/dist
+python3 -B rust/test-cutover.py
+python3 -B rust/test-contracts.py "$binary" --samples 30 --out rust/dist/contracts.json
+python3 -B rust/test-panels.py "$binary" --out rust/dist/panels.json
+python3 -B tools/test_rust_review.py
+```
+
 ## Tests
 
 Run what CI runs, and say in the pull request what you ran and what you tried by hand:

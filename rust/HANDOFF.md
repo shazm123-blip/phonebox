@@ -2,8 +2,12 @@
 
 ## Current verification
 
+Start with the [P2 multi-panel measurements](../docs/p2-20261212/README.md) for stream backpressure,
+mobile delivery, protocol tests and the current review workflow. Run the macOS checks in
+[CONTRIBUTING.md](../CONTRIBUTING.md#rust-review-responsibilities) from a separate checkout.
+
 Use the [P1 verification guide](../docs/p1-20261212/README.md) and
-[measured comparison](../docs/p1-20261212/report.html) for the current test scope.
+[measured comparison](../docs/p1-20261212/report.html) for the preceding P1 scope.
 The [P0 release guide](../docs/p0-20261212/README.md) describes the separate Rust download channel.
 Both local builds use version 0.11.0. Identify them by their binary SHA-256 values in
 [raw.json](../docs/p1-20261212/raw.json).

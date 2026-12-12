@@ -160,8 +160,10 @@ class Installer(unittest.TestCase):
                         self.fail("Agent did not shut down")
 
     def old_settings(self, repo="ersinkoc/phonebox", credentials=True):
+        # Keep optional integrations out of this migration fixture. The default
+        # work page can start gh, which can outlive the agent and race cleanup.
         cfg = {"lan": {"enabled": False}, "updates": {"auto": False, "repo": repo},
-               "custom": {"keep": True}}
+               "pages": [{"id": "home", "widgets": []}], "custom": {"keep": True}}
         if credentials:
             cfg["lan"].update(token="dummy1", webhookToken="dummy2")
         self.cfg.write_text(json.dumps(cfg))

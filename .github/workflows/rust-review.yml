@@ -1,0 +1,17 @@
+name: Rust review notes
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-review.yml'
+      - 'tools/*rust_review.py'
+permissions:
+  contents: read
+jobs:
+  impact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 tools/test_rust_review.py
+      - run: python3 tools/check_rust_review.py "$GITHUB_EVENT_PATH"

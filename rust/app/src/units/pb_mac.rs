@@ -12,7 +12,10 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
+mod stream;
+pub(crate) use stream::StateFrames;
+use stream::{Kind, Outbox};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::units::pb_gate::PhoneSession;
@@ -41,7 +44,7 @@ pub struct MacState {
     pub obs: Option<Arc<pb_widgets::obs::ObsMonitor>>,
     pub deck: Option<Arc<pb_widgets::deck::ControlDeck>>,
     pub update: Option<Arc<pb_widgets::update::UpdateService>>,
-    pub state_poke: Arc<Notify>,
+    pub state_poke: Arc<StateFrames>,
     pub shutdown: watch::Receiver<bool>,
     pub machine_name: String,
 }
@@ -193,12 +196,13 @@ fn guarded_stream<F, Fut>(
     produce: F,
 ) -> Response
 where
-    F: FnOnce(mpsc::Sender<Frame>) -> Fut + Send + 'static,
+    F: FnOnce(Outbox) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
     let session = req.extensions().get::<PhoneSession>().cloned();
     let guard = session.clone();
-    let (tx, rx) = mpsc::channel(32);
+    let (tx, rx) = stream::channel();
+    let closed = tx.sender();
     tokio::spawn(async move {
         if *shutdown.borrow() {
             return;
@@ -207,11 +211,12 @@ where
             biased;
             _ = shutdown.changed() => {},
             _ = PhoneSession::revoked(guard.as_ref()) => {},
-            _ = tx.closed() => {},
-            _ = produce(tx.clone()) => {},
+            _ = closed.closed() => {},
+            _ = produce(tx) => {},
         }
     });
     let frames = ReceiverStream::new(rx)
+        .map(stream::Slot::take)
         .take_while(move |_| session.as_ref().is_none_or(PhoneSession::allowed));
     let mut resp = Sse::new(frames).into_response();
     resp.headers_mut()
@@ -238,12 +243,32 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
             .and_then(|v| v.to_str().ok()),
     );
     let phone = req.extensions().get::<PhoneSession>().cloned();
-    let mut events_rx = ms.push.subscribe_events();
-    guarded_stream(&req, ms.shutdown.clone(), move |tx| async move {
+    let (mut cursor, mut events_rx) = ms.push.subscribe_panel();
+    guarded_stream(&req, ms.shutdown.clone(), move |mut tx| async move {
         let mut tick = tokio::time::interval(Duration::from_millis(1000));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut first = ms.sys.first_sample();
         let mut waiting = false;
+        let next_frame = |cursor, sample| {
+            let key = stream::Key {
+                cursor,
+                sample,
+                config: ms.config.get_cached().1,
+                push: ms.push.version(),
+            };
+            ms.state_poke.get(include_android, key, || {
+                let mut frame = build_state_payload(&ms, None, None, include_android);
+                // Never advertise commands the connection has not consumed yet.
+                frame["evSeq"] = json!(cursor);
+                let waiting = frame["pc"]["cpu"].is_null();
+                (
+                    Event::default()
+                        .event("state")
+                        .data(pb_push::to_api_json(&frame)),
+                    waiting,
+                )
+            })
+        };
         let mut work_task: Option<tokio::task::JoinHandle<String>> = None;
         let mut tick_count: u64 = 0;
         let mut last_work = String::new();
@@ -263,14 +288,14 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                     if is_phone {
                         ms.approvals.mark_phone_seen();
                     }
-                    let frame = build_state_payload(&ms, None, device.as_deref(), include_android);
-                    waiting = frame["pc"]["cpu"].is_null();
+                    let (ev, needs_cpu, shared) = next_frame(cursor, *first.borrow());
+                    tx.state(shared);
+                    waiting = needs_cpu;
                     if waiting && tick_count == 0 {
                         // Leave room for the real one-second delta, with a heartbeat fallback.
                         tick.reset_after(Duration::from_millis(1200));
                     }
-                    let ev = Event::default().event("state").data(pb_push::to_api_json(&frame));
-                    if tx.send(Ok(ev)).await.is_err() {
+                    if tx.latest(Kind::State, ev).await.is_err() {
                         break;
                     }
                     last_state_at = Some(tokio::time::Instant::now());
@@ -290,11 +315,11 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                     if let Ok(work_json) = result && work_json != last_work {
                         let work_ev = Event::default().event("work").data(work_json.clone());
                         last_work = work_json;
-                        if tx.send(Ok(work_ev)).await.is_err() {break;}
+                        if tx.latest(Kind::Work, work_ev).await.is_err() {break;}
                     }
                 }
                 _ = async {
-                    if ms.spectrum.active() {
+                    if tick_count > 0 && ms.spectrum.active() {
                         tokio::time::sleep(Duration::from_millis(1000 / pb_mac::spectrum::FPS as u64)).await;
                     } else {
                         std::future::pending::<()>().await;
@@ -304,12 +329,12 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                         let spec_ev = Event::default()
                             .event("spectrum")
                             .data(pb_push::to_api_json(&json!({ "b": bands })));
-                        if tx.send(Ok(spec_ev)).await.is_err() {
+                        if tx.latest(Kind::Spectrum, spec_ev).await.is_err() {
                             break;
                         }
                     }
                 }
-                _ = ms.state_poke.notified() => {
+                _ = ms.state_poke.notified(), if tick_count > 0 => {
                     if last_state_at
                         .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
                     {
@@ -318,16 +343,18 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                     if is_phone {
                         ms.approvals.mark_phone_seen();
                     }
-                    let frame = build_state_payload(&ms, None, device.as_deref(), include_android);
-                    let ev = Event::default().event("state").data(pb_push::to_api_json(&frame));
-                    if tx.send(Ok(ev)).await.is_err() {
+                    let (ev, needs_cpu, shared) = next_frame(cursor, *first.borrow());
+                    tx.state(shared);
+                    waiting = needs_cpu;
+                    if tx.latest(Kind::State, ev).await.is_err() {
                         break;
                     }
                     last_state_at = Some(tokio::time::Instant::now());
                 }
-                res = events_rx.recv() => {
+                res = events_rx.recv(), if tick_count > 0 => {
                     match res {
                         Ok(panel_ev) => {
+                            cursor = panel_ev.seq;
                             if !panel_ev.reaches(device.as_deref()) {
                                 continue;
                             }
@@ -336,7 +363,7 @@ pub async fn get_stream(State(ms): State<MacState>, req: Request) -> Response {
                                 break;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => break, // reconnect and replay from the last client cursor
+                        Err(broadcast::error::RecvError::Lagged(n)) => { tx.lagged(n); break; }, // reconnect and replay from the last client cursor
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -922,7 +949,7 @@ pub async fn get_bridge_stream(State(ms): State<MacState>, req: Request) -> Resp
     let clip = Arc::clone(clip);
     let stream = Arc::clone(&ms.bridge_stream);
 
-    guarded_stream(&req, ms.shutdown.clone(), move |tx| async move {
+    guarded_stream(&req, ms.shutdown.clone(), move |mut tx| async move {
         let (mut seq, replay) = stream.resume(last_id, device.as_deref());
         // Initial SSE comment lets phone confirm stream is open
         if tx.send(Ok(Event::default().comment("ping"))).await.is_err() {
@@ -1051,7 +1078,7 @@ mod tests {
             .route(
                 "/api/stream",
                 get(move |req: Request| async move {
-                    guarded_stream(&req, rx, move |tx| async move {
+                    guarded_stream(&req, rx, move |mut tx| async move {
                         let _on_drop = stopped;
                         let count = tx.capacity();
                         for _ in 0..count {
@@ -1157,7 +1184,7 @@ mod tests {
             obs: None,
             deck: None,
             update: None,
-            state_poke: Arc::new(Notify::new()),
+            state_poke: Arc::default(),
             shutdown: shutdown_rx,
             machine_name: "test-mac".to_string(),
         };

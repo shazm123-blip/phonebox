@@ -1,0 +1,9 @@
+--- a/ios/PhoneBox/PhoneBox/Networking/AgentStream.swift
++++ b/ios/PhoneBox/PhoneBox/Networking/AgentStream.swift
+@@ -41,5 +41,5 @@
+         self.client = client
+         self.usb = usb
+-        self.deliver = deliver
++        self.deliver = PanelStreamDelivery(deliver: deliver).submit
+
+         let opQueue = OperationQueue()
