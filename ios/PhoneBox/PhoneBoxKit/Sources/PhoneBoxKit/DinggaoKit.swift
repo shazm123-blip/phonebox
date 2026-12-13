@@ -1,8 +1,15 @@
 import Foundation
 
+/// Device-local appearance preference configurable from the iOS/iPadOS options sheet.
+public enum DinggaoAppearanceOverride: String, CaseIterable, Equatable, Sendable {
+    case system
+    case light
+    case dark
+}
+
 /// Resolved appearance & stage identity for Dinggao × Apple HIG themes,
 /// respecting system appearance by default while remaining compatible with
-/// explicit desktop-configured panel themes.
+/// explicit desktop-configured panel themes and device-local appearance overrides.
 public struct DinggaoThemeResolution: Equatable, Sendable {
     public let isDark: Bool
     public let stageKey: String
@@ -19,28 +26,34 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
     public let warningHex: String
     public let dangerHex: String
 
-    public static func resolve(themeName: String, systemIsDark: Bool) -> DinggaoThemeResolution {
+    public static func resolve(
+        themeName: String,
+        systemIsDark: Bool,
+        override: DinggaoAppearanceOverride = .system
+    ) -> DinggaoThemeResolution {
         let normalized = themeName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch override {
+        case .light:
+            if normalized == "white" {
+                return .whiteLight
+            }
+            return .dinggaoLight
+        case .dark:
+            if normalized == "white" || normalized == "light" {
+                return .dinggaoDark
+            }
+            return resolveWithoutOverride(normalized: normalized, systemIsDark: true)
+        case .system:
+            return resolveWithoutOverride(normalized: normalized, systemIsDark: systemIsDark)
+        }
+    }
+
+    private static func resolveWithoutOverride(normalized: String, systemIsDark: Bool) -> DinggaoThemeResolution {
         switch normalized {
         case "", "default", "auto":
             return systemIsDark ? .dinggaoDark : .dinggaoLight
         case "white", "light":
-            return DinggaoThemeResolution(
-                isDark: false,
-                stageKey: "white",
-                backgroundHex: "FFFFFF",
-                surfaceHex: "FFFFFF",
-                elevatedSurfaceHex: "FFFFFF",
-                insetSurfaceHex: "F1F3F7",
-                inkPrimaryHex: "0F172A",
-                inkSecondaryHex: "475569",
-                inkTertiaryHex: "526071",
-                focalAccentHex: "2563EB",
-                accentPillForegroundHex: "1D4ED8",
-                focalGlowHex: "38BDF8",
-                warningHex: "92400E",
-                dangerHex: "B91C1C"
-            )
+            return .whiteLight
         case "amoled":
             return .legacyDark(stageKey: "amoled", bg: "000000", surface: "07090D", elevated: "0F131B", inset: "05070A")
         case "midnight":
@@ -63,6 +76,23 @@ public struct DinggaoThemeResolution: Equatable, Sendable {
             return systemIsDark ? .dinggaoDark : .dinggaoLight
         }
     }
+
+    public static let whiteLight = DinggaoThemeResolution(
+        isDark: false,
+        stageKey: "white",
+        backgroundHex: "FFFFFF",
+        surfaceHex: "FFFFFF",
+        elevatedSurfaceHex: "FFFFFF",
+        insetSurfaceHex: "F1F3F7",
+        inkPrimaryHex: "0F172A",
+        inkSecondaryHex: "475569",
+        inkTertiaryHex: "526071",
+        focalAccentHex: "2563EB",
+        accentPillForegroundHex: "1D4ED8",
+        focalGlowHex: "38BDF8",
+        warningHex: "92400E",
+        dangerHex: "B91C1C"
+    )
 
     public static let dinggaoDark = DinggaoThemeResolution(
         isDark: true,

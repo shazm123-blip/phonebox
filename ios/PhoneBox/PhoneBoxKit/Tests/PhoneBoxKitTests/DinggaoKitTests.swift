@@ -33,6 +33,43 @@ final class DinggaoKitTests: XCTestCase {
         XCTAssertEqual(neumorphism.backgroundHex, "222A34")
     }
 
+    func testAppearanceOverridePrecedence() {
+        // Explicit light override beats dark desktop themes and dark system appearance.
+        let forcedLightOverAmoled = DinggaoThemeResolution.resolve(
+            themeName: "amoled", systemIsDark: true, override: .light
+        )
+        XCTAssertFalse(forcedLightOverAmoled.isDark)
+        XCTAssertEqual(forcedLightOverAmoled.backgroundHex, "F8F9FB")
+
+        // Explicit light override preserves desktop pure-white variant when selected.
+        let forcedLightOverWhite = DinggaoThemeResolution.resolve(
+            themeName: "white", systemIsDark: true, override: .light
+        )
+        XCTAssertFalse(forcedLightOverWhite.isDark)
+        XCTAssertEqual(forcedLightOverWhite.backgroundHex, "FFFFFF")
+
+        // Explicit dark override beats desktop white theme and light system appearance.
+        let forcedDarkOverWhite = DinggaoThemeResolution.resolve(
+            themeName: "white", systemIsDark: false, override: .dark
+        )
+        XCTAssertTrue(forcedDarkOverWhite.isDark)
+        XCTAssertEqual(forcedDarkOverWhite.backgroundHex, "050608")
+
+        // Explicit dark override preserves desktop dark flavor such as AMOLED.
+        let forcedDarkOverAmoled = DinggaoThemeResolution.resolve(
+            themeName: "amoled", systemIsDark: false, override: .dark
+        )
+        XCTAssertTrue(forcedDarkOverAmoled.isDark)
+        XCTAssertEqual(forcedDarkOverAmoled.backgroundHex, "000000")
+
+        // System mode preserves default system-following behavior.
+        let systemLight = DinggaoThemeResolution.resolve(
+            themeName: "default", systemIsDark: false, override: .system
+        )
+        XCTAssertFalse(systemLight.isDark)
+        XCTAssertEqual(systemLight.backgroundHex, "F8F9FB")
+    }
+
     func testAllResolvedThemesMeetWCAGAA() {
         let themes = ["default", "white", "amoled", "midnight", "warm", "graphite", "terminal", "instrument", "neumorphism"]
         for name in themes {

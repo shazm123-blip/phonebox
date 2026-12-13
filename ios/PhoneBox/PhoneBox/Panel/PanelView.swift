@@ -21,6 +21,7 @@ struct PanelView: View {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(DinggaoAppearanceStorage.key) private var appearanceRaw = DinggaoAppearanceOverride.system.rawValue
     @State private var artworkColor = Color(panelHex: "38BDF8")
     @State private var shift = CGSize.zero
     private let heartbeat = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -38,10 +39,15 @@ struct PanelView: View {
                 usb: usb, onSwitch: onSwitch, onSelect: onSelect))
     }
 
+    private var appearanceOverride: DinggaoAppearanceOverride {
+        DinggaoAppearanceOverride(rawValue: appearanceRaw) ?? .system
+    }
+
     private var stage: DinggaoStage {
         DinggaoStage.resolve(
             themeName: model.display["theme"].string,
             systemScheme: systemScheme,
+            appearanceOverride: appearanceOverride,
             increasedContrast: colorSchemeContrast == .increased,
             reduceTransparency: reduceTransparency,
             noShadows: model.display["noShadows"].bool()

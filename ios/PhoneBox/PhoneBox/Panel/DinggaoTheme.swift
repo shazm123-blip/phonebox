@@ -2,6 +2,48 @@ import PhoneBoxKit
 import SwiftUI
 import UIKit
 
+/// Device-local appearance preference storage and window-level UIKit sync
+/// (ensuring returning to `.system` resets `overrideUserInterfaceStyle` on iOS 15+).
+enum DinggaoAppearanceStorage {
+    static let key = "phonebox.ios.appearance"
+
+    @MainActor
+    static func applyToWindows(_ override: DinggaoAppearanceOverride) {
+        let style: UIUserInterfaceStyle
+        switch override {
+        case .system: style = .unspecified
+        case .light: style = .light
+        case .dark: style = .dark
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                if window.overrideUserInterfaceStyle != style {
+                    window.overrideUserInterfaceStyle = style
+                }
+                // Clear any sticky per-controller override so presented sheets always inherit the window style.
+                var vc = window.rootViewController
+                while let current = vc {
+                    if current.overrideUserInterfaceStyle != .unspecified {
+                        current.overrideUserInterfaceStyle = .unspecified
+                    }
+                    vc = current.presentedViewController
+                }
+            }
+        }
+    }
+}
+
+extension DinggaoAppearanceOverride {
+    var localizedTitle: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+}
+
 /// Semantic Dinggao × Apple HIG stage palette resolved from system appearance
 /// and optional desktop theme overrides, with Increase Contrast & Reduce Transparency support.
 struct DinggaoStage: Equatable {
@@ -105,12 +147,17 @@ struct DinggaoStage: Equatable {
     static func resolve(
         themeName: String,
         systemScheme: ColorScheme,
+        appearanceOverride: DinggaoAppearanceOverride = .system,
         increasedContrast: Bool = false,
         reduceTransparency: Bool = false,
         noShadows: Bool = false
     ) -> DinggaoStage {
         DinggaoStage(
-            resolution: DinggaoThemeResolution.resolve(themeName: themeName, systemIsDark: systemScheme == .dark),
+            resolution: DinggaoThemeResolution.resolve(
+                themeName: themeName,
+                systemIsDark: systemScheme == .dark,
+                override: appearanceOverride
+            ),
             increasedContrast: increasedContrast,
             reduceTransparency: reduceTransparency,
             noShadows: noShadows

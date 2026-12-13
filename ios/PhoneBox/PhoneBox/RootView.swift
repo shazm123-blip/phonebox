@@ -3,6 +3,11 @@ import PhoneBoxKit
 
 struct RootView: View {
     @EnvironmentObject private var pairing: PairingStore
+    @AppStorage(DinggaoAppearanceStorage.key) private var appearanceRaw = DinggaoAppearanceOverride.system.rawValue
+
+    private var appearance: DinggaoAppearanceOverride {
+        DinggaoAppearanceOverride(rawValue: appearanceRaw) ?? .system
+    }
 
     var body: some View {
         Group {
@@ -11,6 +16,12 @@ struct RootView: View {
             } else {
                 UnpairedView()
             }
+        }
+        .onAppear {
+            DinggaoAppearanceStorage.applyToWindows(appearance)
+        }
+        .onChange(of: appearanceRaw) { _ in
+            DinggaoAppearanceStorage.applyToWindows(appearance)
         }
         .sheet(item: $pairing.incomingPairLink) { link in
             PairConfirmationView(
@@ -118,8 +129,13 @@ private struct ComputerOptionsView: View {
     @ObservedObject var usb: USBStatus
     @EnvironmentObject private var pairing: PairingStore
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(DinggaoAppearanceStorage.key) private var appearanceRaw = DinggaoAppearanceOverride.system.rawValue
     @State private var confirmForgetCurrent = false
     @State private var pendingForgetSwipe: PairedComputer?
+
+    private var appearance: DinggaoAppearanceOverride {
+        DinggaoAppearanceOverride(rawValue: appearanceRaw) ?? .system
+    }
 
     var body: some View {
         CompatNavigation {
@@ -135,6 +151,19 @@ private struct ComputerOptionsView: View {
                                 .foregroundStyle(.orange)
                         }
                     }
+                }
+                Section {
+                    Picker("外观", selection: $appearanceRaw) {
+                        ForEach(DinggaoAppearanceOverride.allCases, id: \.rawValue) { mode in
+                            Text(mode.localizedTitle).tag(mode.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("外观模式")
+                } header: {
+                    Text("外观")
+                } footer: {
+                    Text("仅影响本机显示；选择浅色或深色时会优先于电脑端主题。")
                 }
                 Section {
                     ForEach(pairing.computers) { item in
@@ -249,6 +278,12 @@ private struct ComputerOptionsView: View {
             } message: { _ in
                 Text("将从钥匙串删除此电脑的访问令牌。")
             }
+        }
+        .onAppear {
+            DinggaoAppearanceStorage.applyToWindows(appearance)
+        }
+        .onChange(of: appearanceRaw) { _ in
+            DinggaoAppearanceStorage.applyToWindows(appearance)
         }
         .compatMediumLargeDetents()
     }
