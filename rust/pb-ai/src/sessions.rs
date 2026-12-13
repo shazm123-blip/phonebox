@@ -4,6 +4,7 @@
 //! reads Claude Code `~/.claude/sessions/*.json` + optional Cursor/Pi/Gentle Shell sessions,
 //! and refreshes lazily on demand (2 s TTL) so idle CPU & wakeups stay at 0.
 
+pub(crate) mod discovery;
 mod hermes;
 mod work;
 use std::collections::{HashMap, HashSet};
@@ -89,6 +90,7 @@ struct CodexMetaCache {
     mtime_ms: i64,
     len: u64,
     cwd: String,
+    thread_id: Option<String>,
     auto_review: bool,
 }
 
@@ -219,9 +221,9 @@ fn is_codexbar_or_observer(cwd: &str) -> bool {
     lower.contains("codexbar") || lower.contains("claude-mem")
 }
 
-fn read_codex_metadata(path: &Path) -> (String, bool) {
+fn read_codex_metadata(path: &Path, mtime_ms: i64, file_len: u64) -> Option<CodexMetaCache> {
     let Ok(mut f) = File::open(path) else {
-        return (String::new(), false);
+        return None;
     };
     let mut buf = vec![0u8; 64 * 1024];
     let mut len = 0usize;
@@ -229,16 +231,16 @@ fn read_codex_metadata(path: &Path) -> (String, bool) {
     while nl.is_none() {
         if len == buf.len() {
             if buf.len() >= MAX_CODEX_META_BYTES {
-                return (String::new(), false);
+                return None;
             }
             let next = (buf.len() * 2).min(MAX_CODEX_META_BYTES);
             buf.resize(next, 0);
         }
         let Ok(n) = f.read(&mut buf[len..]) else {
-            return (String::new(), false);
+            return None;
         };
         if n == 0 {
-            return (String::new(), false);
+            return None;
         }
         if let Some(rel) = buf[len..len + n].iter().position(|&b| b == b'\n') {
             nl = Some(len + rel);
@@ -247,21 +249,30 @@ fn read_codex_metadata(path: &Path) -> (String, bool) {
     }
     let rec = strip_bom(&buf[..nl.unwrap_or(0)]);
     if rec.is_empty() {
-        return (String::new(), false);
+        return None;
     }
     let Ok(doc) = serde_json::from_slice::<Value>(rec) else {
-        return (String::new(), false);
+        return None;
     };
-    let Some(p) = doc.get("payload").filter(|v| v.is_object()) else {
-        return (String::new(), false);
-    };
+    let p = doc.get("payload").filter(|v| v.is_object())?;
     let auto_review = str_prop(p, "thread_source") == Some("guardian_review")
         || p.get("source")
             .and_then(|s| s.get("subagent"))
             .and_then(|sa| str_prop(sa, "other"))
             == Some("guardian");
     let cwd = str_prop(p, "cwd").unwrap_or("").to_string();
-    (cwd, auto_review)
+    let thread_id = str_prop(&doc, "type")
+        .filter(|t| *t == "session_meta")
+        .and_then(|_| str_prop(p, "id"))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    Some(CodexMetaCache {
+        mtime_ms,
+        len: file_len,
+        cwd,
+        thread_id,
+        auto_review,
+    })
 }
 
 fn read_codex_details(path: &Path, prev: Option<&CodexDetails>, start_offset: u64) -> CodexDetails {
@@ -386,7 +397,7 @@ fn collect_rollout_files(dir: &Path, cutoff_ms: i64, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = p.symlink_metadata() else {
             continue;
         };
         if meta.is_dir() {
@@ -729,66 +740,67 @@ impl SessionMonitor {
     }
 
     fn read_codex_into(&self, g: &mut MonitorCache, out: &mut Vec<AgentSession>) {
-        if !self.codex_root.is_dir() {
-            return;
-        }
         let now_ms = now_epoch_ms();
         let cutoff_ms = now_ms - CODEX_CUTOFF_MS;
         if g.last_discovery
             .is_none_or(|t| t.elapsed() >= DISCOVERY_TTL)
         {
             let mut found = Vec::new();
+            // Keep CODEX_HOME (or ~/.codex) first for ties, even when it is currently empty.
             collect_rollout_files(&self.codex_root, cutoff_ms, &mut found);
+            for root in discovery::cindy_codex_roots(&self.home_dir) {
+                if root != self.codex_root {
+                    collect_rollout_files(&root, cutoff_ms, &mut found);
+                }
+            }
             g.candidate_files = found;
             g.last_discovery = Some(Instant::now());
         }
 
         let mut active: HashSet<PathBuf> = HashSet::new();
-        let candidates = g.candidate_files.clone();
-        for path in candidates {
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            let mtime_ms = meta.modified().map(system_time_to_epoch_ms).unwrap_or(0);
-            if mtime_ms <= cutoff_ms {
-                continue;
-            }
+        let candidates = discovery::newest_first(&g.candidate_files, PathBuf::as_path, cutoff_ms);
+        let mut threads = HashSet::new();
+        let mut names = HashSet::new();
+        for (modified, path, meta) in candidates {
+            let mtime_ms = system_time_to_epoch_ms(modified);
             let len = meta.len();
             active.insert(path.clone());
 
-            let need_meta = match g.codex_meta.get(&path) {
-                None => true,
-                Some(m) => {
-                    (m.len != len || m.mtime_ms != mtime_ms) && (m.auto_review || len <= m.len)
-                }
-            };
-            let (cwd, auto_review) = if need_meta {
-                let (c, ar) = read_codex_metadata(&path);
-                if ar || !c.is_empty() {
-                    g.codex_meta.insert(
-                        path.clone(),
-                        CodexMetaCache {
-                            mtime_ms,
-                            len,
-                            cwd: c.clone(),
-                            auto_review: ar,
-                        },
-                    );
-                } else {
+            let need_meta = g.codex_meta.get(&path).is_none_or(|m| {
+                (m.len != len || m.mtime_ms != mtime_ms) && (m.auto_review || len <= m.len)
+            });
+            if need_meta {
+                let Some(header) = read_codex_metadata(&path, mtime_ms, len) else {
                     g.codex_meta.remove(&path);
-                }
-                (c, ar)
-            } else if let Some(m) = g.codex_meta.get_mut(&path) {
-                m.mtime_ms = mtime_ms;
-                m.len = len;
-                (m.cwd.clone(), m.auto_review)
-            } else {
-                (String::new(), false)
-            };
-
-            if auto_review {
+                    g.codex_details.remove(&path);
+                    continue;
+                };
+                g.codex_meta.insert(path.clone(), header);
+            }
+            let header = g.codex_meta.get_mut(&path).unwrap();
+            header.mtime_ms = mtime_ms;
+            header.len = len;
+            if header.auto_review {
                 continue;
             }
+            // Keep the existing public codex:<filename> ID. The private thread ID also
+            // matches copies whose rollout filenames differ after an account switch.
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if names.contains(fname)
+                || header
+                    .thread_id
+                    .as_ref()
+                    .is_some_and(|id| threads.contains(id))
+            {
+                continue;
+            }
+            names.insert(fname.to_owned());
+            if let Some(id) = &header.thread_id {
+                threads.insert(id.clone());
+            }
+            let project = folder_basename(&header.cwd);
 
             let details = match g.codex_details.get(&path) {
                 Some(c) if c.mtime_ms == mtime_ms && c.len == len => c.details.clone(),
@@ -826,17 +838,12 @@ impl SessionMonitor {
             } else {
                 "idle"
             };
-            let project = folder_basename(&cwd);
-            let fname = path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let id_slice = if fname.len() >= 14 {
-                &fname[fname.len() - 14..fname.len() - 6]
-            } else {
-                fname.as_str()
-            };
-            let id_prefix: String = id_slice.chars().take(4).collect();
+            let suffix = fname.strip_suffix(".jsonl").unwrap_or(fname);
+            let id_prefix: String = suffix
+                .chars()
+                .skip(suffix.chars().count().saturating_sub(8))
+                .take(4)
+                .collect();
             let name = format!("{}-{}", project.to_lowercase(), id_prefix);
             let created_ms = meta
                 .created()

@@ -1,7 +1,7 @@
 //! Antigravity conversation scanner (`agent/PhoneBox.Agent/SessionMonitor.Antigravity.cs`).
 //!
 //! Reads recent user conversations from `~/.gemini/antigravity/brain` and
-//! `~/.gemini/antigravity-cli/brain`:
+//! `~/.gemini/antigravity-cli/brain`, including Cindy account homes:
 //! - Skips subagent transcripts (`SYSTEM_MESSAGE`) and archived chats (`annotations/*.pbtxt`)
 //! - Incrementally tails `transcript.jsonl` by byte offset (bounded to 2 MiB per read)
 //! - Never retains prompts, replies, thinking, or tool arguments; titles require `shareSessionTitles`
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::sessions::{AgentSession, clean_title};
+use crate::sessions::{AgentSession, clean_title, discovery};
 use crate::time_util::{now_epoch_ms, parse_iso_ms, system_time_to_epoch_ms};
 
 const AGY_DISCOVERY_TTL: Duration = Duration::from_secs(30);
@@ -76,6 +76,13 @@ struct AgyDetailsCache {
     details: AgyDetails,
 }
 
+struct CliProjects {
+    modified: std::time::SystemTime,
+    len: u64,
+    expires: Instant,
+    projects: HashMap<String, String>,
+}
+
 #[derive(Default)]
 pub struct AntigravitySessionCache {
     discovery_home: Option<PathBuf>,
@@ -85,27 +92,12 @@ pub struct AntigravitySessionCache {
     truncated: HashMap<PathBuf, bool>,
     annotations: HashMap<PathBuf, AgyAnnotation>,
     details: HashMap<PathBuf, AgyDetailsCache>,
-    cli_history_path: Option<PathBuf>,
-    cli_history_mtime_ms: i64,
-    cli_history_len: Option<u64>,
-    next_cli_project_map: Option<Instant>,
-    cli_projects: Option<HashMap<String, String>>,
+    cli_projects: HashMap<PathBuf, CliProjects>,
 }
 
 impl AntigravitySessionCache {
     pub fn clear(&mut self) {
-        self.discovery_home = None;
-        self.next_discovery = None;
-        self.candidates.clear();
-        self.headers.clear();
-        self.truncated.clear();
-        self.annotations.clear();
-        self.details.clear();
-        self.cli_history_path = None;
-        self.cli_history_mtime_ms = 0;
-        self.cli_history_len = None;
-        self.next_cli_project_map = None;
-        self.cli_projects = None;
+        *self = Self::default();
     }
 
     pub fn read_into(&mut self, home: &Path, share_titles: bool, out: &mut Vec<AgentSession>) {
@@ -114,52 +106,44 @@ impl AntigravitySessionCache {
             self.discovery_home = Some(home.to_path_buf());
         }
 
-        let app_root = home.join(".gemini").join("antigravity");
-        let cli_root = home.join(".gemini").join("antigravity-cli");
-        if !app_root.is_dir() && !cli_root.is_dir() {
-            return;
-        }
-
         let now_ms = now_epoch_ms();
         let cutoff_ms = now_ms - AGY_CUTOFF_MS;
         let now_inst = Instant::now();
 
         if self.next_discovery.is_none_or(|t| now_inst >= t) {
             let mut found = Vec::new();
-            collect_candidates(&app_root, false, cutoff_ms, &mut found);
-            collect_candidates(&cli_root, true, cutoff_ms, &mut found);
-            found.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
-            self.candidates = found.into_iter().map(|(_, c)| c).collect();
+            let gemini = home.join(".gemini");
+            collect_candidates(&gemini.join("antigravity"), false, cutoff_ms, &mut found);
+            collect_candidates(&gemini.join("antigravity-cli"), true, cutoff_ms, &mut found);
+            for (root, cli) in discovery::cindy_antigravity_roots(home) {
+                collect_candidates(&root, cli, cutoff_ms, &mut found);
+            }
+            self.candidates = found;
             self.next_discovery = Some(now_inst + AGY_DISCOVERY_TTL);
         }
 
-        let candidates = self.candidates.clone();
-        let mut cli_projects: Option<HashMap<String, String>> = None;
+        let candidates =
+            discovery::newest_first(&self.candidates, |c| &c.transcript_path, cutoff_ms);
+        let mut cli_roots = HashSet::new();
         let mut active_paths: HashSet<PathBuf> = HashSet::new();
         let mut active_annotations: HashSet<PathBuf> = HashSet::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
         let mut emitted: Vec<AgentSession> = Vec::new();
 
-        for cand in candidates {
-            let Ok(meta) = fs::metadata(&cand.transcript_path) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let file_write_ms = meta.modified().map(system_time_to_epoch_ms).unwrap_or(0);
-            if file_write_ms <= cutoff_ms {
-                continue;
-            }
+        for (modified, cand, meta) in candidates {
+            let file_write_ms = system_time_to_epoch_ms(modified);
             let file_len = meta.len();
             active_paths.insert(cand.transcript_path.clone());
 
             let chunk0_path = cand
                 .transcript_path
                 .parent()
-                .map(|p| p.join("chunks").join("transcript").join("00000000.jsonl"));
+                .and_then(|p| discovery::directory(p, "chunks/transcript"))
+                .map(|p| p.join("00000000.jsonl"));
             let has_prior_chunks = match chunk0_path.as_deref() {
-                Some(cp) if cp.is_file() => self.transcript_starts_later(&cand.transcript_path, cp),
+                Some(cp) if cp.symlink_metadata().is_ok_and(|m| m.is_file()) => {
+                    self.transcript_starts_later(&cand.transcript_path, cp)
+                }
                 _ => false,
             };
             let header_path = if has_prior_chunks {
@@ -174,15 +158,21 @@ impl AntigravitySessionCache {
                 continue;
             }
 
+            if cand.root_path.join("annotations").is_symlink() {
+                continue;
+            }
             let ann_path = cand
                 .root_path
                 .join("annotations")
                 .join(format!("{}.pbtxt", cand.conv_id));
+            if ann_path.is_symlink() {
+                continue;
+            }
             if ann_path.is_file() {
                 active_annotations.insert(ann_path.clone());
             }
             let ann = self.read_annotation_cached(&ann_path, share_titles);
-            if ann.archived {
+            if ann.archived || !seen_ids.insert(cand.conv_id.clone()) {
                 continue;
             }
 
@@ -195,9 +185,13 @@ impl AntigravitySessionCache {
 
             let mut project = "Antigravity".to_string();
             if cand.is_cli {
-                let map =
-                    cli_projects.get_or_insert_with(|| self.read_cli_projects(&cli_root, now_inst));
-                if let Some(mapped) = map.get(&cand.conv_id)
+                if cli_roots.insert(cand.root_path.clone()) {
+                    self.refresh_cli_projects(&cand.root_path, now_inst);
+                }
+                if let Some(mapped) = self
+                    .cli_projects
+                    .get(&cand.root_path)
+                    .and_then(|cache| cache.projects.get(&cand.conv_id))
                     && !mapped.is_empty()
                 {
                     project = mapped.clone();
@@ -234,48 +228,47 @@ impl AntigravitySessionCache {
             let total =
                 has_tokens.then(|| input.unwrap_or(0) + output.unwrap_or(0) + cached.unwrap_or(0));
 
-            if seen_ids.insert(cand.conv_id.clone()) {
-                emitted.push(AgentSession {
-                    id: format!("antigravity:{}", cand.conv_id),
-                    tool: "antigravity".to_string(),
-                    name: format!("{}-{short_id}", project.to_lowercase()),
-                    project,
-                    status: status.to_string(),
-                    waiting_for: None,
-                    since,
-                    started_at,
-                    pid: None,
-                    model: details.model,
-                    effort: None,
-                    total_tokens: total,
-                    input_tokens: input,
-                    output_tokens: output,
-                    cached_input_tokens: cached,
-                    reasoning_tokens: None,
-                    last_input_tokens: None,
-                    context_window: None,
-                    turn_started_at: if status == "busy" {
-                        details.turn_started_at
-                    } else {
-                        None
-                    },
-                    outcome: if status == "busy" {
-                        None
-                    } else {
-                        details.outcome
-                    },
-                    last_tool: details.last_tool,
-                    title,
-                    heartbeat: None,
-                    recent: None,
-                    codex_completed_at: None,
-                    untitled_name: None,
-                    activity: None,
-                    activity_id: None,
-                });
-            }
+            emitted.push(AgentSession {
+                id: format!("antigravity:{}", cand.conv_id),
+                tool: "antigravity".to_string(),
+                name: format!("{}-{short_id}", project.to_lowercase()),
+                project,
+                status: status.to_string(),
+                waiting_for: None,
+                since,
+                started_at,
+                pid: None,
+                model: details.model,
+                effort: None,
+                total_tokens: total,
+                input_tokens: input,
+                output_tokens: output,
+                cached_input_tokens: cached,
+                reasoning_tokens: None,
+                last_input_tokens: None,
+                context_window: None,
+                turn_started_at: if status == "busy" {
+                    details.turn_started_at
+                } else {
+                    None
+                },
+                outcome: if status == "busy" {
+                    None
+                } else {
+                    details.outcome
+                },
+                last_tool: details.last_tool,
+                title,
+                heartbeat: None,
+                recent: None,
+                codex_completed_at: None,
+                untitled_name: None,
+                activity: None,
+                activity_id: None,
+            });
         }
 
+        self.cli_projects.retain(|root, _| cli_roots.contains(root));
         self.details.retain(|k, _| active_paths.contains(k));
         self.headers.retain(|k, _| active_paths.contains(k));
         self.truncated.retain(|k, _| active_paths.contains(k));
@@ -311,7 +304,7 @@ impl AntigravitySessionCache {
     }
 
     fn read_annotation_cached(&mut self, ann_path: &Path, share_titles: bool) -> AgyAnnotation {
-        let Ok(meta) = fs::metadata(ann_path) else {
+        let Ok(meta) = ann_path.symlink_metadata() else {
             return AgyAnnotation {
                 mtime_ms: 0,
                 len: 0,
@@ -356,32 +349,31 @@ impl AntigravitySessionCache {
         entry
     }
 
-    fn read_cli_projects(&mut self, cli_root: &Path, now_inst: Instant) -> HashMap<String, String> {
-        let history_path = cli_root.join("history.jsonl");
-        let Ok(meta) = fs::metadata(&history_path) else {
-            return HashMap::new();
+    fn refresh_cli_projects(&mut self, root: &Path, now: Instant) {
+        let path = root.join("history.jsonl");
+        let Some((modified, len)) = path
+            .symlink_metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| Some((m.modified().ok()?, m.len())))
+        else {
+            self.cli_projects.remove(root);
+            return;
         };
-        if !meta.is_file() {
-            return HashMap::new();
+        if self.cli_projects.get(root).is_some_and(|cache| {
+            cache.modified == modified && cache.len == len && now < cache.expires
+        }) {
+            return;
         }
-        let mtime_ms = meta.modified().map(system_time_to_epoch_ms).unwrap_or(0);
-        let len = meta.len();
-        if let Some(ref cached) = self.cli_projects
-            && self.cli_history_path.as_deref() == Some(&history_path)
-            && self.next_cli_project_map.is_some_and(|t| now_inst < t)
-            && self.cli_history_mtime_ms == mtime_ms
-            && self.cli_history_len == Some(len)
-        {
-            return cached.clone();
-        }
-
-        let map = parse_cli_history_projects(&history_path);
-        self.cli_history_path = Some(history_path);
-        self.cli_history_mtime_ms = mtime_ms;
-        self.cli_history_len = Some(len);
-        self.next_cli_project_map = Some(now_inst + AGY_CLI_PROJECT_MAP_TTL);
-        self.cli_projects = Some(map.clone());
-        map
+        self.cli_projects.insert(
+            root.to_owned(),
+            CliProjects {
+                modified,
+                len,
+                expires: now + AGY_CLI_PROJECT_MAP_TTL,
+                projects: parse_cli_history_projects(&path),
+            },
+        );
     }
 
     fn read_details_cached(
@@ -417,19 +409,17 @@ impl AntigravitySessionCache {
     }
 }
 
-fn collect_candidates(
-    root: &Path,
-    is_cli: bool,
-    cutoff_ms: i64,
-    dest: &mut Vec<(i64, AgyCandidate)>,
-) {
+fn collect_candidates(root: &Path, is_cli: bool, cutoff_ms: i64, dest: &mut Vec<AgyCandidate>) {
     let brain_dir = root.join("brain");
+    if !brain_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(&brain_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let conv_dir = entry.path();
-        if !conv_dir.is_dir() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
         let Some(conv_id) = conv_dir.file_name().and_then(|s| s.to_str()) else {
@@ -438,11 +428,11 @@ fn collect_candidates(
         if conv_id.trim().is_empty() || conv_id.starts_with('.') {
             continue;
         }
-        let transcript_path = conv_dir
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
-        let Ok(meta) = fs::metadata(&transcript_path) else {
+        let Some(logs) = discovery::directory(&conv_dir, ".system_generated/logs") else {
+            continue;
+        };
+        let transcript_path = logs.join("transcript.jsonl");
+        let Ok(meta) = transcript_path.symlink_metadata() else {
             continue;
         };
         if !meta.is_file() {
@@ -452,15 +442,12 @@ fn collect_candidates(
         if mtime_ms <= cutoff_ms {
             continue;
         }
-        dest.push((
-            mtime_ms,
-            AgyCandidate {
-                transcript_path,
-                root_path: root.to_path_buf(),
-                conv_id: conv_id.to_string(),
-                is_cli,
-            },
-        ));
+        dest.push(AgyCandidate {
+            transcript_path,
+            root_path: root.to_path_buf(),
+            conv_id: conv_id.to_string(),
+            is_cli,
+        });
     }
 }
 
