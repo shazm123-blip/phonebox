@@ -20,10 +20,26 @@ struct AIUsageCard: View {
     @State private var initializedDefaults = false
     @State private var scrubbedBarIndex: Int?
     @State private var scrubbedHeatmapCell: DinggaoUsageHeatmapCell?
-    @State private var selectedRow: DinggaoUsageBreakdownRow?
-    @State private var showingSources = false
+    @State private var activeSheet: ActiveSheet?
     @State private var cachedKey: ComputeKey?
     @State private var cachedSummary: DinggaoUsageSummary?
+
+    private enum ActiveSheet: Identifiable {
+        case rowDetail(DinggaoUsageBreakdownRow, DinggaoUsageRange, DinggaoUsageBreakdownMode)
+        case fullBreakdown(AIUsageBreakdownSnapshot)
+        case sources([DinggaoUsageSourceInfo], Double?)
+
+        var id: String {
+            switch self {
+            case .rowDetail(let row, _, let mode):
+                return "row::\(mode.rawValue)::\(row.id)"
+            case .fullBreakdown:
+                return "fullBreakdown"
+            case .sources:
+                return "sources"
+            }
+        }
+    }
 
     private struct ComputeKey: Equatable {
         let usageAt: Date
@@ -36,16 +52,39 @@ struct AIUsageCard: View {
         let hmWeeks: Int
     }
 
-    private func computeSummary(hmWeeks: Int) -> DinggaoUsageSummary {
+    private func computeSummary(
+        hmWeeks: Int,
+        breakdown: DinggaoUsageBreakdownMode? = nil,
+        now: Date = Date()
+    ) -> DinggaoUsageSummary {
         DinggaoUsageMath.compute(
             usage: feed.value,
             work: work.value,
             quotas: quotas.value,
             origin: originFilter,
             range: timeRange,
-            breakdown: breakdownMode,
+            breakdown: breakdown ?? breakdownMode,
             heatmapWeeks: hmWeeks,
-            now: Date()
+            now: now
+        )
+    }
+
+    private func openFullBreakdown(currentSummary: DinggaoUsageSummary) {
+        let now = Date()
+        let toolsSummary = breakdownMode == .tools
+            ? currentSummary
+            : computeSummary(hmWeeks: 26, breakdown: .tools, now: now)
+        let modelsSummary = breakdownMode == .models
+            ? currentSummary
+            : computeSummary(hmWeeks: 26, breakdown: .models, now: now)
+        activeSheet = .fullBreakdown(
+            AIUsageBreakdownSnapshot(
+                origin: originFilter,
+                range: timeRange,
+                initialMode: breakdownMode,
+                toolsSummary: toolsSummary,
+                modelsSummary: modelsSummary
+            )
         )
     }
 
@@ -109,14 +148,20 @@ struct AIUsageCard: View {
         }
         .onChange(of: timeRange) { _ in clearPinnedInspectors() }
         .onChange(of: originFilter) { _ in clearPinnedInspectors() }
-        .sheet(item: $selectedRow) { row in
-            AIUsageDetailSheet(row: row, range: timeRange, mode: breakdownMode)
-                .environment(\.dinggaoStage, stage)
-        }
-        .sheet(isPresented: $showingSources) {
-            let snap = cachedSummary ?? computeSummary(hmWeeks: 26)
-            AIUsageSourcesSheet(sources: snap.sources, updatedAtMs: snap.updatedAtMs)
-                .environment(\.dinggaoStage, stage)
+        // Keep a single .sheet modifier on iOS 15+; chaining multiple .sheet modifiers on the same
+        // view causes the outer sheet to shadow the inner one on iPadOS 15.
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .rowDetail(let row, let range, let mode):
+                AIUsageDetailSheet(row: row, range: range, mode: mode)
+                    .environment(\.dinggaoStage, stage)
+            case .fullBreakdown(let snapshot):
+                AIUsageBreakdownSheet(snapshot: snapshot)
+                    .environment(\.dinggaoStage, stage)
+            case .sources(let sources, let updatedAtMs):
+                AIUsageSourcesSheet(sources: sources, updatedAtMs: updatedAtMs)
+                    .environment(\.dinggaoStage, stage)
+            }
         }
     }
 
@@ -260,7 +305,7 @@ struct AIUsageCard: View {
             liveStatusMetaPill(summary: summary, compact: compact)
 
             Button {
-                showingSources = true
+                activeSheet = .sources(summary.sources, summary.updatedAtMs)
             } label: {
                 Image(systemName: "info.circle")
                     .font(.system(size: 14, weight: .medium))
@@ -1182,7 +1227,7 @@ struct AIUsageCard: View {
                     LazyVStack(spacing: compact ? 6 : 7) {
                         ForEach(summary.breakdownRows) { row in
                             Button {
-                                selectedRow = row
+                                activeSheet = .rowDetail(row, timeRange, breakdownMode)
                             } label: {
                                 breakdownRowView(row: row, maxSharePct: summary.maxBreakdownSharePct)
                             }
@@ -1194,23 +1239,49 @@ struct AIUsageCard: View {
                 }
             }
 
-            // Footer hint
-            HStack {
+            // Footer hint & full breakdown action
+            HStack(spacing: 6) {
                 Text("已按会话 ID 去重 · 区分 Cindy 与外部工具")
+                    .panelFont(size: 11, weight: .medium)
+                    .foregroundColor(stage.inkTertiary)
                     .lineLimit(1)
+                    .padding(.vertical, 6)
                 Spacer(minLength: 4)
-                Text("点按看明细 ›")
+                Button {
+                    openFullBreakdown(currentSummary: summary)
+                } label: {
+                    HStack(spacing: 2) {
+                        Text("点按看明细")
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .panelFont(size: 11.5, weight: .semibold)
+                    .foregroundColor(stage.accentPillForeground)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.09))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(stage.focalAccent.opacity(stage.isDark ? 0.30 : 0.22), lineWidth: 0.75)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel("查看全部消耗明细")
+                .accessibilityHint("点按打开完整消耗汇总与工具、模型明细列表")
             }
-            .panelFont(size: 11, weight: .medium)
-            .foregroundColor(stage.inkTertiary)
-            .padding(.top, 6)
+            .padding(.top, 4)
             .overlay(alignment: .top) {
                 Rectangle().fill(stage.hairline).frame(height: 0.75)
             }
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)
-        .padding(.bottom, 10)
+        .padding(.bottom, 6)
         .dinggaoChrome(cornerRadius: 18)
     }
 
@@ -1377,7 +1448,154 @@ struct AIUsageCard: View {
     }
 }
 
-// MARK: - Progressive Disclosure Sheet 1: Tool / Model Detail Sheet
+// MARK: - Progressive Disclosure Sheet 1: Full Breakdown & Tool / Model Detail
+
+private struct AIUsageBreakdownSnapshot {
+    let origin: DinggaoUsageOriginFilter
+    let range: DinggaoUsageRange
+    let initialMode: DinggaoUsageBreakdownMode
+    let toolsSummary: DinggaoUsageSummary
+    let modelsSummary: DinggaoUsageSummary
+}
+
+private struct AIUsageBreakdownSheet: View {
+    let snapshot: AIUsageBreakdownSnapshot
+
+    @State private var mode: DinggaoUsageBreakdownMode
+    @Environment(\.dinggaoStage) private var stage
+    @Environment(\.dismiss) private var dismiss
+
+    init(snapshot: AIUsageBreakdownSnapshot) {
+        self.snapshot = snapshot
+        _mode = State(initialValue: snapshot.initialMode)
+    }
+
+    private var activeSummary: DinggaoUsageSummary {
+        mode == .tools ? snapshot.toolsSummary : snapshot.modelsSummary
+    }
+
+    var body: some View {
+        let summary = activeSummary
+        let rows = summary.breakdownRows
+
+        CompatNavigation {
+            List {
+                Section("\(snapshot.range.shortPeriodLabel)总览 · \(snapshot.origin.label)") {
+                    InfoRow("总 Token", value: DinggaoUsageFormat.tokens(summary.periodTotals.total))
+                    InfoRow("有效输入（非缓存）", value: DinggaoUsageFormat.tokens(summary.periodTotals.input))
+                    InfoRow("输出 Token", value: DinggaoUsageFormat.tokens(summary.periodTotals.output))
+                    InfoRow("缓存读取", value: DinggaoUsageFormat.tokens(summary.periodTotals.cacheRead))
+                    InfoRow("缓存写入", value: DinggaoUsageFormat.tokens(summary.periodTotals.cacheWrite))
+                    InfoRow(
+                        "缓存命中率",
+                        value: summary.periodTotals.cacheHitPct.map(DinggaoUsageFormat.percent) ?? "—"
+                    )
+                    if snapshot.origin == .all {
+                        InfoRow(
+                            "来源构成",
+                            value: "Cindy \(DinggaoUsageFormat.tokens(summary.periodCindy)) · 外部 \(DinggaoUsageFormat.tokens(summary.periodExternal))"
+                        )
+                    }
+                    if snapshot.range != .today {
+                        InfoRow("日均消耗", value: DinggaoUsageFormat.tokens(summary.periodDailyAverage))
+                    }
+                    InfoRow(
+                        "估算 API 成本",
+                        value: summary.periodTotals.costUsd > 0.005
+                            ? String(format: "$%.2f", summary.periodTotals.costUsd)
+                            : "订阅制 · 暂无估值"
+                    )
+                }
+
+                Section(mode == .tools ? "按工具明细（\(rows.count)）" : "按模型明细（\(rows.count)）") {
+                    Picker("统计维度", selection: $mode) {
+                        ForEach(DinggaoUsageBreakdownMode.allCases, id: \.self) { item in
+                            Text(item.label).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if rows.isEmpty {
+                        Text("当前筛选条件下暂无消耗记录")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(rows) { row in
+                            NavigationLink {
+                                AIUsageDetailList(row: row, range: snapshot.range, mode: mode)
+                                    .environment(\.dinggaoStage, stage)
+                            } label: {
+                                breakdownSheetRow(row: row)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("消耗明细")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .compatMediumLargeDetents()
+    }
+
+    private func breakdownSheetRow(row: DinggaoUsageBreakdownRow) -> some View {
+        let color = DinggaoUsagePalette.seriesColor(for: row.family, in: stage)
+        let cacheText = row.totals.cacheHitPct.map { "缓存 \(DinggaoUsageFormat.percent($0))" } ?? "无缓存"
+        let subText: String = {
+            if mode == .tools {
+                return "今日 \(DinggaoUsageFormat.tokens(row.todayTokens)) · \(cacheText) · \(row.secondaryCount) 模型"
+            }
+            return "入 \(DinggaoUsageFormat.tokens(row.totals.input)) · 出 \(DinggaoUsageFormat.tokens(row.totals.output)) · \(cacheText)"
+        }()
+
+        return HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(color.opacity(stage.isDark ? 0.16 : 0.10))
+                Image(systemName: row.family.symbolName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(color)
+            }
+            .frame(width: 26, height: 26)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    if row.isLiveActive {
+                        Circle()
+                            .fill(stage.focalAccent)
+                            .frame(width: 6, height: 6)
+                    }
+                    Text(row.name)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                    Text(row.originTag)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(subText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(DinggaoUsageFormat.tokens(row.totals.total))
+                    .font(.body.weight(.semibold).monospacedDigit())
+                Text(DinggaoUsageFormat.percent(row.sharePct))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
 
 private struct AIUsageDetailSheet: View {
     let row: DinggaoUsageBreakdownRow
@@ -1389,75 +1607,86 @@ private struct AIUsageDetailSheet: View {
 
     var body: some View {
         CompatNavigation {
-            List {
-                Section("\(range.shortPeriodLabel)汇总") {
-                    InfoRow("总 Token", value: DinggaoUsageFormat.tokens(row.totals.total))
-                    InfoRow("有效输入（非缓存）", value: DinggaoUsageFormat.tokens(row.totals.input))
-                    InfoRow("输出 Token", value: DinggaoUsageFormat.tokens(row.totals.output))
-                    InfoRow("缓存读取", value: DinggaoUsageFormat.tokens(row.totals.cacheRead))
-                    InfoRow("缓存写入", value: DinggaoUsageFormat.tokens(row.totals.cacheWrite))
-                    InfoRow(
-                        "缓存命中率",
-                        value: row.totals.cacheHitPct.map(DinggaoUsageFormat.percent) ?? "—"
-                    )
-                    InfoRow("占比", value: DinggaoUsageFormat.percent(row.sharePct))
-                }
-
-                if !row.subSplits.isEmpty {
-                    Section(mode == .models ? "按调用来源拆分（自动去重）" : "按模型拆分") {
-                        ForEach(row.subSplits) { sub in
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(sub.title)
-                                        .font(.body.weight(.medium))
-                                    let hit = sub.totals.cacheHitPct.map { "缓存 \(DinggaoUsageFormat.percent($0))" } ?? ""
-                                    Text("入 \(DinggaoUsageFormat.tokens(sub.totals.input)) · 出 \(DinggaoUsageFormat.tokens(sub.totals.output))\(hit.isEmpty ? "" : " · \(hit)")")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    Text(DinggaoUsageFormat.tokens(sub.totals.total))
-                                        .font(.body.weight(.semibold).monospacedDigit())
-                                    Text(DinggaoUsageFormat.percent(sub.sharePct))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
+            AIUsageDetailList(row: row, range: range, mode: mode)
+                .environment(\.dinggaoStage, stage)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
                     }
                 }
-
-                Section("实时与峰值") {
-                    InfoRow(
-                        "当前实时速率",
-                        value: row.liveRatePerMin >= 1 ? DinggaoUsageFormat.ratePerMin(row.liveRatePerMin) : "当前闲置"
-                    )
-                    InfoRow("今日累计", value: DinggaoUsageFormat.tokens(row.todayTokens))
-                    if !row.peakDayLabel.isEmpty && row.peakDayTokens > 0 {
-                        InfoRow(
-                            "单日峰值",
-                            value: "\(DinggaoUsageFormat.tokens(row.peakDayTokens)) (\(row.peakDayLabel))"
-                        )
-                    }
-                    InfoRow(
-                        "估算 API 成本",
-                        value: row.totals.costUsd > 0.005
-                            ? String(format: "$%.2f", row.totals.costUsd)
-                            : "订阅制 · 暂无估值"
-                    )
-                }
-            }
-            .navigationTitle("\(row.name) · \(row.originTag)")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
         }
         .compatMediumLargeDetents()
+    }
+}
+
+private struct AIUsageDetailList: View {
+    let row: DinggaoUsageBreakdownRow
+    let range: DinggaoUsageRange
+    let mode: DinggaoUsageBreakdownMode
+
+    var body: some View {
+        List {
+            Section("\(range.shortPeriodLabel)汇总") {
+                InfoRow("总 Token", value: DinggaoUsageFormat.tokens(row.totals.total))
+                InfoRow("有效输入（非缓存）", value: DinggaoUsageFormat.tokens(row.totals.input))
+                InfoRow("输出 Token", value: DinggaoUsageFormat.tokens(row.totals.output))
+                InfoRow("缓存读取", value: DinggaoUsageFormat.tokens(row.totals.cacheRead))
+                InfoRow("缓存写入", value: DinggaoUsageFormat.tokens(row.totals.cacheWrite))
+                InfoRow(
+                    "缓存命中率",
+                    value: row.totals.cacheHitPct.map(DinggaoUsageFormat.percent) ?? "—"
+                )
+                InfoRow("占比", value: DinggaoUsageFormat.percent(row.sharePct))
+            }
+
+            if !row.subSplits.isEmpty {
+                Section(mode == .models ? "按调用来源拆分（自动去重）" : "按模型拆分") {
+                    ForEach(row.subSplits) { sub in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sub.title)
+                                    .font(.body.weight(.medium))
+                                let hit = sub.totals.cacheHitPct.map { "缓存 \(DinggaoUsageFormat.percent($0))" } ?? ""
+                                Text("入 \(DinggaoUsageFormat.tokens(sub.totals.input)) · 出 \(DinggaoUsageFormat.tokens(sub.totals.output))\(hit.isEmpty ? "" : " · \(hit)")")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(DinggaoUsageFormat.tokens(sub.totals.total))
+                                    .font(.body.weight(.semibold).monospacedDigit())
+                                Text(DinggaoUsageFormat.percent(sub.sharePct))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            Section("实时与峰值") {
+                InfoRow(
+                    "当前实时速率",
+                    value: row.liveRatePerMin >= 1 ? DinggaoUsageFormat.ratePerMin(row.liveRatePerMin) : "当前闲置"
+                )
+                InfoRow("今日累计", value: DinggaoUsageFormat.tokens(row.todayTokens))
+                if !row.peakDayLabel.isEmpty && row.peakDayTokens > 0 {
+                    InfoRow(
+                        "单日峰值",
+                        value: "\(DinggaoUsageFormat.tokens(row.peakDayTokens)) (\(row.peakDayLabel))"
+                    )
+                }
+                InfoRow(
+                    "估算 API 成本",
+                    value: row.totals.costUsd > 0.005
+                        ? String(format: "$%.2f", row.totals.costUsd)
+                        : "订阅制 · 暂无估值"
+                )
+            }
+        }
+        .navigationTitle("\(row.name) · \(row.originTag)")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
