@@ -41,6 +41,17 @@ final class PanelLayoutTests: XCTestCase {
         }
     }
 
+    func testLargeTextUsesVisiblePortraitOrderAndExcludesUnplacedCards() {
+        let custom = page("""
+            {"id":"a","x":0,"y":0,"upright":{"x":0,"y":3,"w":6,"h":3}},
+            {"id":"b","x":1,"y":0,"upright":{"x":3,"y":0,"w":3,"h":3}},
+            {"id":"c","x":2,"y":0,"upright":{"x":0,"y":0,"w":3,"h":3}},
+            {"id":"d","x":3,"y":0}
+            """, upright: true)
+        let layout = PanelLayout(page: custom, width: 343, height: 580, tabletRows: false)
+        XCTAssertEqual(layout.readingOrder.map(\.id), ["c", "b", "a"])
+    }
+
     func testMiniLandscapeAndPortrait() {
         let home = page(
             """

@@ -95,6 +95,11 @@ public struct PanelLayout {
     public let columns, rows: Int
     public let cells: [PanelCell]
 
+    /// Follow the visible grid, including manual portrait placement and automatic gap filling.
+    public var readingOrder: [PanelCell] {
+        cells.sorted { ($0.y, $0.x, $0.id) < ($1.y, $1.x, $1.id) }
+    }
+
     // Keep hidden cards mounted so that the next snapshot can bring them back.
     public func reflow(hidden: Set<String>) -> [PanelCell] {
         guard !hidden.isEmpty else { return cells }

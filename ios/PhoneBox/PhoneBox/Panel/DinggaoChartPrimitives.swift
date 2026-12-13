@@ -3,6 +3,93 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+/// A single sample is a readout, not an adjustable control. Leaving the chart
+/// returns it to live data so a previous inspection cannot mask a new alert.
+struct PanelHistoryAccessibility: ViewModifier {
+    let sampleCount: Int
+    @Binding var offset: Int
+    @AccessibilityFocusState private var focused: Bool
+
+    func body(content: Content) -> some View {
+        if sampleCount > 1 {
+            content
+                .accessibilityHint("向下轻扫查看更早的读数，向上轻扫返回较新的读数")
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: offset = max(0, offset - 5)
+                    case .decrement: offset = min(sampleCount - 1, offset + 5)
+                    @unknown default: break
+                    }
+                }
+                .accessibilityFocused($focused)
+                .onChange(of: focused) { if !$0 { offset = 0 } }
+                .onChange(of: sampleCount) { offset = min(offset, max(0, $0 - 1)) }
+                .onDisappear { offset = 0 }
+        } else {
+            content.accessibilityAddTraits(.isStaticText)
+        }
+    }
+}
+
+struct PanelProbe: Equatable {
+    let index: Int
+    let rawX: CGFloat
+}
+
+// A scrolling page already tracks horizontal drags for navigation. Use that gesture
+// to sample a plot instead of installing a second recognizer on the scroll view.
+private struct PageScrubKey: EnvironmentKey {
+    static let defaultValue: DragGesture.Value? = nil
+}
+
+extension EnvironmentValues {
+    var pageScrub: DragGesture.Value? {
+        get { self[PageScrubKey.self] }
+        set { self[PageScrubKey.self] = newValue }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func panelProbe(
+        grid: GestureState<PanelProbe?>, scrolling: Binding<PanelProbe?>, scrollable: Bool,
+        left: CGFloat, width: CGFloat, count: Int, capacity: Int
+    ) -> some View {
+        let sample: (CGFloat) -> PanelProbe? = { x in
+            guard count >= 2, let hit = DinggaoSparklineMath.scrubSample(
+                touchX: Double(x - left), width: Double(width), sampleCount: count, historyCapacity: capacity
+            ) else { return nil }
+            return PanelProbe(index: hit.index, rawX: left + min(width, max(0, CGFloat(hit.snappedX))))
+        }
+        if scrollable {
+            allowsHitTesting(false).background(ProbeReader(selection: scrolling, sample: sample))
+        } else {
+            gesture(DragGesture(minimumDistance: 0).updating(grid) { value, state, _ in
+                state = sample(value.location.x)
+            })
+        }
+    }
+}
+
+private struct ProbeReader: View {
+    @Environment(\.pageScrub) private var drag
+    @Binding var selection: PanelProbe?
+    let sample: (CGFloat) -> PanelProbe?
+
+    var body: some View {
+        GeometryReader { geo in
+            Color.clear.onChange(of: drag) { value in
+                let frame = geo.frame(in: .global)
+                if let value, frame.contains(value.startLocation) {
+                    selection = sample(value.location.x - frame.minX)
+                } else if selection != nil {
+                    selection = nil
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Dinggao #304 Optical Spline Telemetry Scanner (Page 4 Large `chart` Cards)
 
 struct DinggaoChartExtraSeries: Equatable {
@@ -20,6 +107,8 @@ struct DinggaoChartExtraSeries: Equatable {
 /// - Hardware-composited `#168` live pulse endpoint beacon (0% idle CPU on iPad mini 4)
 /// - Only the plot area reserves panel drag; the header stays swipeable for effortless page turns
 struct DinggaoOpticalScannerChartCard: View {
+    @Environment(\.panelReadingWidth) private var readingWidth
+    @ScaledMetric(relativeTo: .caption2) private var axisSize: CGFloat = 11
     let title: String
     let hardwareInfo: String
     let primaryKey: String
@@ -40,13 +129,10 @@ struct DinggaoOpticalScannerChartCard: View {
 
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @GestureState private var dragProbe: ProbeState? = nil
+    @GestureState private var gridProbe: PanelProbe?
+    @State private var scrollingProbe: PanelProbe?
+    private var dragProbe: PanelProbe? { readingWidth == nil ? gridProbe : scrollingProbe }
     @State private var a11yScrubOffset = 0
-
-    private struct ProbeState: Equatable {
-        let index: Int
-        let rawX: CGFloat
-    }
 
     private var activeIndex: Int? {
         if let dragProbe, primaryHistory.indices.contains(dragProbe.index) {
@@ -218,11 +304,156 @@ struct DinggaoOpticalScannerChartCard: View {
 
     var body: some View {
         let isAlert = activeAlert.isAlert
-        let liveIsAlert = alert.isAlert
         let tint = isAlert ? stage.danger : stage.focalAccent
         let yLabels = axisLabels
+        let pointSize: CGFloat = readingWidth == nil ? 11 : axisSize
+        let axisFont = UIFont.monospacedDigitSystemFont(ofSize: pointSize, weight: .medium)
+        let rightPad = max(42, [yLabels.top, yLabels.mid, yLabels.bottom].map {
+            ceil(($0 as NSString).size(withAttributes: [.font: axisFont]).width) + 8
+        }.max() ?? 0)
 
         VStack(alignment: .leading, spacing: 0) {
+            if readingWidth != nil {
+                readingHeader
+                    .padding(.bottom, 12)
+            } else {
+                gridHeader
+            }
+
+            // Row 3: #304 Optical Spline Telemetry Scanner Plot Area (Reserves panel drag ONLY here)
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let h = max(1, geo.size.height)
+                let leftPad: CGFloat = 4
+                let plotW = max(1, w - leftPad - rightPad)
+
+                ZStack(alignment: .topLeading) {
+                    DinggaoOpticalScannerRepresentable(
+                        primaryValues: primaryHistory,
+                        extraSeriesValues: extraSeries.map(\.history),
+                        ceiling: ceiling,
+                        historyCapacity: historyCapacity,
+                        probeX: activeIndex != nil ? dragProbe?.rawX : nil,
+                        probeIndex: activeIndex,
+                        isAlert: isAlert,
+                        axisFont: axisFont,
+                        rightPad: rightPad,
+                        yTopLabel: yLabels.top,
+                        yMidLabel: yLabels.mid,
+                        yBottomLabel: yLabels.bottom,
+                        stage: stage,
+                        reduceMotion: reduceMotion
+                    )
+
+                    // Floating auto-flipping frosted-glass telemetry probe pill (#304 signature)
+                    if readingWidth == nil, let p = dragProbe, primaryHistory.indices.contains(p.index) {
+                        let secAgo = max(0, (primaryHistory.count - 1) - p.index)
+                        let pillText = probePillText(at: p.index, secondsAgo: secAgo)
+                        let estW = min(240, max(96, CGFloat(pillText.count) * 7.2 + 26))
+                        let centerX = CGFloat(
+                            DinggaoChartStats.clampedPillCenterX(
+                                cursorX: Double(p.rawX),
+                                pillWidth: Double(estW),
+                                minX: Double(leftPad + 4),
+                                maxX: Double(w - rightPad - 4)
+                            )
+                        )
+                        let norm = min(1, max(0, (primaryHistory[p.index].isFinite ? primaryHistory[p.index] : 0) / effectiveCeiling))
+                        let plotTop: CGFloat = 10
+                        let plotH = max(1, h - 20)
+                        let rawY = plotTop + plotH * (1 - CGFloat(norm))
+                        let pillY = min(h - 22, max(20, rawY - 20))
+
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(tint)
+                                .frame(width: 6, height: 6)
+                            Text(pillText)
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(stage.inkPrimary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .dinggaoChrome(cornerRadius: 8, elevated: true)
+                        .shadow(
+                            color: stage.isDark ? .black.opacity(0.5) : Color(panelHex: "0F172A").opacity(0.10),
+                            radius: 10, x: 0, y: 3
+                        )
+                        .position(x: centerX, y: pillY)
+                        .allowsHitTesting(false)
+                    }
+                }
+                .contentShape(Rectangle())
+                .panelProbe(
+                    grid: $gridProbe, scrolling: $scrollingProbe, scrollable: readingWidth != nil,
+                    left: leftPad, width: plotW, count: primaryHistory.count, capacity: historyCapacity
+                )
+                .reservesPanelDrag()
+            }
+            .frame(minHeight: readingWidth == nil ? 36 : max(120, axisFont.lineHeight * 4), maxHeight: .infinity)
+            if readingWidth != nil, let index = activeIndex {
+                Text(probePillText(at: index, secondsAgo: primaryHistory.count - 1 - index))
+                    .font(.caption).monospacedDigit().foregroundColor(stage.inkSecondary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 12)
+        .onChange(of: dragProbe?.index) { next in
+            if next != nil { DinggaoChartHaptics.stepSelection() }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(accessibilitySummary)
+        .modifier(PanelHistoryAccessibility(sampleCount: primaryHistory.count, offset: $a11yScrubOffset))
+    }
+
+    private var legend: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 5) {
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(stage.focalAccent)
+                    .frame(width: 10, height: 2.5)
+                Text(primaryLabel)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(stage.focalAccent)
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(liveValue)
+                        .font(.system(size: 24, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(stage.inkPrimary)
+                    if !liveUnit.isEmpty {
+                        Text(liveUnit)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(stage.inkSecondary)
+                    }
+                }
+            }
+
+            ForEach(Array(extraSeries.enumerated()), id: \.offset) { offset, series in
+                if !series.liveText.isEmpty {
+                    HStack(spacing: 5) {
+                        DashedLegendLine(
+                            color: offset == 0 ? stage.inkSecondary : stage.inkTertiary,
+                            dash: Self.extraDashPatterns[offset % Self.extraDashPatterns.count]
+                        )
+                        .frame(width: 12, height: 2.5)
+                        Text("\(series.label) \(series.liveText)")
+                            .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(offset == 0 ? stage.inkSecondary : stage.inkTertiary)
+                    }
+                }
+            }
+        }
+    }
+
+    private var gridHeader: some View {
+        let isAlert = activeAlert.isAlert
+        let liveIsAlert = alert.isAlert
+        return VStack(alignment: .leading, spacing: 0) {
             // Row 1: Architectural Header (Swipeable — does NOT reserve panel drag)
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
@@ -236,6 +467,12 @@ struct DinggaoOpticalScannerChartCard: View {
 
                 Spacer(minLength: 8)
 
+                if !extraSeries.isEmpty, let statsSummary {
+                    Text(statsSummary)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(stage.inkTertiary)
+                        .lineLimit(1)
+                }
                 if !hardwareInfo.isEmpty {
                     Text(hardwareInfo)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -243,6 +480,7 @@ struct DinggaoOpticalScannerChartCard: View {
                         .foregroundColor(stage.inkTertiary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .layoutPriority(-1)
                 }
             }
             .padding(.bottom, 5)
@@ -250,56 +488,12 @@ struct DinggaoOpticalScannerChartCard: View {
             // Row 2: Hero Metric + Legend / Peak Stats / Secondary Pill
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 if !extraSeries.isEmpty {
-                    // Multi-series legend (2–4 series) distinguished by label/symbol + stroke pattern
-                    HStack(spacing: 12) {
-                        HStack(spacing: 5) {
-                            RoundedRectangle(cornerRadius: 1)
-                                .fill(stage.focalAccent)
-                                .frame(width: 10, height: 2.5)
-                            Text(primaryLabel)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(stage.focalAccent)
-                            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                Text(liveValue)
-                                    .font(.system(size: 24, weight: .semibold, design: .rounded))
-                                    .monospacedDigit()
-                                    .foregroundColor(stage.inkPrimary)
-                                if !liveUnit.isEmpty {
-                                    Text(liveUnit)
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundColor(stage.inkSecondary)
-                                }
-                            }
-                        }
-
-                        ForEach(Array(extraSeries.enumerated()), id: \.offset) { offset, series in
-                            if !series.liveText.isEmpty {
-                                HStack(spacing: 5) {
-                                    DashedLegendLine(
-                                        color: offset == 0 ? stage.inkSecondary : stage.inkTertiary,
-                                        dash: Self.extraDashPatterns[offset % Self.extraDashPatterns.count]
-                                    )
-                                    .frame(width: 12, height: 2.5)
-                                    Text("\(series.label) \(series.liveText)")
-                                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                                        .monospacedDigit()
-                                        .foregroundColor(offset == 0 ? stage.inkSecondary : stage.inkTertiary)
-                                }
-                            }
-                        }
+                    // Keep each value and unit together. Only extra series may need scrolling.
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        legend.fixedSize(horizontal: true, vertical: false)
                     }
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.68)
-
-                    Spacer(minLength: 4)
-
-                    if let statsSummary {
-                        Text(statsSummary)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(stage.inkTertiary)
-                            .lineLimit(1)
-                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .reservesPanelDrag()
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(liveValue)
@@ -319,7 +513,7 @@ struct DinggaoOpticalScannerChartCard: View {
                             .monospacedDigit()
                             .foregroundColor(stage.inkTertiary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                            .layoutPriority(-1)
                             .padding(.leading, 4)
                     }
 
@@ -360,113 +554,42 @@ struct DinggaoOpticalScannerChartCard: View {
                 }
             }
             .padding(.bottom, 8)
+        }
+    }
 
-            // Row 3: #304 Optical Spline Telemetry Scanner Plot Area (Reserves panel drag ONLY here)
-            GeometryReader { geo in
-                let w = max(1, geo.size.width)
-                let h = max(1, geo.size.height)
-                let leftPad: CGFloat = 4
-                let rightPad: CGFloat = 42   // Clean right Y-axis gutter
-                let plotW = max(1, w - leftPad - rightPad)
-
-                ZStack(alignment: .topLeading) {
-                    DinggaoOpticalScannerRepresentable(
-                        primaryValues: primaryHistory,
-                        extraSeriesValues: extraSeries.map(\.history),
-                        ceiling: ceiling,
-                        historyCapacity: historyCapacity,
-                        probeX: activeIndex != nil ? dragProbe?.rawX : nil,
-                        probeIndex: activeIndex,
-                        isAlert: isAlert,
-                        yTopLabel: yLabels.top,
-                        yMidLabel: yLabels.mid,
-                        yBottomLabel: yLabels.bottom,
-                        stage: stage,
-                        reduceMotion: reduceMotion
-                    )
-
-                    // Floating auto-flipping frosted-glass telemetry probe pill (#304 signature)
-                    if let p = dragProbe, primaryHistory.indices.contains(p.index) {
-                        let secAgo = max(0, (primaryHistory.count - 1) - p.index)
-                        let pillText = probePillText(at: p.index, secondsAgo: secAgo)
-                        let estW = min(240, max(96, CGFloat(pillText.count) * 7.2 + 26))
-                        let centerX = CGFloat(
-                            DinggaoChartStats.clampedPillCenterX(
-                                cursorX: Double(p.rawX),
-                                pillWidth: Double(estW),
-                                minX: Double(leftPad + 4),
-                                maxX: Double(w - rightPad - 4)
-                            )
-                        )
-                        let norm = min(1, max(0, (primaryHistory[p.index].isFinite ? primaryHistory[p.index] : 0) / effectiveCeiling))
-                        let plotTop: CGFloat = 10
-                        let plotH = max(1, h - 20)
-                        let rawY = plotTop + plotH * (1 - CGFloat(norm))
-                        let pillY = min(h - 22, max(20, rawY - 20))
-
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(tint)
-                                .frame(width: 6, height: 6)
-                            Text(pillText)
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundColor(stage.inkPrimary)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .dinggaoChrome(cornerRadius: 8, elevated: true)
-                        .shadow(
-                            color: stage.isDark ? .black.opacity(0.5) : Color(panelHex: "0F172A").opacity(0.10),
-                            radius: 10, x: 0, y: 3
-                        )
-                        .position(x: centerX, y: pillY)
-                        .allowsHitTesting(false)
+    private var readingHeader: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: headerSymbol)
+                .font(.headline)
+                .foregroundColor(activeAlert.isAlert ? stage.danger : stage.inkSecondary)
+            if !hardwareInfo.isEmpty {
+                Text(hardwareInfo).font(.caption).foregroundColor(stage.inkTertiary)
+            }
+            HStack(spacing: 6) {
+                if !extraSeries.isEmpty {
+                    Text(primaryLabel).font(.headline).foregroundColor(stage.focalAccent)
+                }
+                Text(liveValue).font(.system(.title, design: .rounded).weight(.semibold))
+                Text(liveUnit).font(.callout).foregroundColor(stage.inkSecondary)
+            }
+            ForEach(Array(extraSeries.enumerated()), id: \.offset) { offset, series in
+                if !series.liveText.isEmpty {
+                    HStack(spacing: 6) {
+                        DashedLegendLine(color: stage.inkSecondary, dash: Self.extraDashPatterns[offset % Self.extraDashPatterns.count])
+                            .frame(width: 12, height: 3)
+                        Text("\(series.label) \(series.liveText)").font(.body)
                     }
                 }
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .updating($dragProbe) { value, state, _ in
-                            guard primaryHistory.count >= 2 else { return }
-                            let localX = Double(value.location.x - leftPad)
-                            guard let hit = DinggaoSparklineMath.scrubSample(
-                                touchX: localX,
-                                width: Double(plotW),
-                                sampleCount: primaryHistory.count,
-                                historyCapacity: historyCapacity
-                            ) else { return }
-                            let snappedX = min(leftPad + plotW, max(leftPad, leftPad + CGFloat(hit.snappedX)))
-                            state = ProbeState(index: hit.index, rawX: snappedX)
-                        }
-                )
-                .reservesPanelDrag()
             }
-            .frame(minHeight: 36, maxHeight: .infinity)
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 12)
-        .onChange(of: dragProbe?.index) { next in
-            if next != nil { DinggaoChartHaptics.stepSelection() }
-        }
-        .onChange(of: primaryHistory.count) { count in
-            let maxOffset = max(0, count - 1)
-            if a11yScrubOffset > maxOffset { a11yScrubOffset = maxOffset }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(accessibilitySummary)
-        .accessibilityHint(primaryHistory.count > 1 ? "上下轻扫回溯历史曲线读数" : "")
-        .accessibilityAdjustableAction { direction in
-            guard primaryHistory.count > 1 else { return }
-            switch direction {
-            case .increment: a11yScrubOffset = max(0, a11yScrubOffset - 5)
-            case .decrement: a11yScrubOffset = min(primaryHistory.count - 1, a11yScrubOffset + 5)
-            @unknown default: break
+            if !livePillText.isEmpty {
+                Text(livePillText).font(.callout).foregroundColor(alert.isAlert ? stage.danger : stage.inkSecondary)
+            }
+            if let statsSummary {
+                Text(statsSummary).font(.caption).foregroundColor(stage.inkTertiary)
             }
         }
+        .monospacedDigit()
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func alertSpeech(_ state: DinggaoStatAlert) -> String? {
@@ -479,10 +602,11 @@ struct DinggaoOpticalScannerChartCard: View {
     }
 
     private var accessibilitySummary: String {
+        let prefix = primaryKey == "down" && extraSeries.contains(where: { $0.key == "up" }) ? "下载 " : ""
         if let idx = activeIndex, primaryHistory.indices.contains(idx) {
             let secAgo = max(0, (primaryHistory.count - 1) - idx)
             let timeSpeech = secAgo == 0 ? "实时" : "\(secAgo) 秒前"
-            var parts = [formatSample(primaryHistory[idx], key: primaryKey)]
+            var parts = [prefix + formatSample(primaryHistory[idx], key: primaryKey)]
             for extra in extraSeries {
                 if let ev = DinggaoSparklineMath.rightAlignedSample(in: extra.history, secondsAgo: secAgo) {
                     let spokenName = extra.key == "up" ? "上传" : (extra.key == "down" ? "下载" : extra.label)
@@ -499,7 +623,7 @@ struct DinggaoOpticalScannerChartCard: View {
             return parts.joined(separator: "，")
         }
 
-        var parts = ["\(liveValue)\(liveUnit)"]
+        var parts = [prefix + "\(liveValue)\(liveUnit)"]
         for extra in extraSeries where !extra.liveText.isEmpty {
             let spokenName = extra.key == "up" ? "上传" : (extra.key == "down" ? "下载" : extra.label)
             parts.append("\(spokenName) \(extra.liveText)")
@@ -540,6 +664,8 @@ private struct DinggaoOpticalScannerRepresentable: UIViewRepresentable {
     let probeX: CGFloat?
     let probeIndex: Int?
     let isAlert: Bool
+    let axisFont: UIFont
+    let rightPad: CGFloat
     let yTopLabel: String
     let yMidLabel: String
     let yBottomLabel: String
@@ -559,6 +685,8 @@ private struct DinggaoOpticalScannerRepresentable: UIViewRepresentable {
             probeX: probeX,
             probeIndex: probeIndex,
             isAlert: isAlert,
+            axisFont: axisFont,
+            rightPad: rightPad,
             yTopLabel: yTopLabel,
             yMidLabel: yMidLabel,
             yBottomLabel: yBottomLabel,
@@ -613,7 +741,8 @@ final class DinggaoOpticalScannerCanvasView: UIView {
     private var lastTimestamp: CFTimeInterval = 0
 
     private let leftPad: CGFloat = 4
-    private let rightPad: CGFloat = 42
+    private var axisFont = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    private var rightPad: CGFloat = 42
     private let topPad: CGFloat = 10
     private let bottomPad: CGFloat = 10
 
@@ -680,6 +809,8 @@ final class DinggaoOpticalScannerCanvasView: UIView {
         probeX: CGFloat?,
         probeIndex: Int?,
         isAlert: Bool,
+        axisFont: UIFont,
+        rightPad: CGFloat,
         yTopLabel: String,
         yMidLabel: String,
         yBottomLabel: String,
@@ -690,7 +821,10 @@ final class DinggaoOpticalScannerCanvasView: UIView {
             || extraSeriesValues != self.extraSeriesValues
             || ceiling != self.ceiling
             || historyCapacity != self.historyCapacity
-        let labelsChanged = yTopLabel != self.yTopLabel || yMidLabel != self.yMidLabel || yBottomLabel != self.yBottomLabel
+        let gutterChanged = rightPad != self.rightPad || axisFont != self.axisFont
+        self.axisFont = axisFont
+        self.rightPad = rightPad
+        let labelsChanged = gutterChanged || yTopLabel != self.yTopLabel || yMidLabel != self.yMidLabel || yBottomLabel != self.yBottomLabel
         let backdropStyleChanged = stage.isDark != self.stage.isDark || stage.increasedContrast != self.stage.increasedContrast
         let styleChanged = isAlert != self.isAlert || stage != self.stage || reduceMotion != self.reduceMotion
         let probeChanged = probeX != self.targetProbeX || probeIndex != self.probeIndex
@@ -708,10 +842,10 @@ final class DinggaoOpticalScannerCanvasView: UIView {
         self.stage = stage
         self.reduceMotion = reduceMotion
 
-        if backdropStyleChanged || bounds != cachedBounds || backdropUIImage == nil {
+        if gutterChanged || backdropStyleChanged || bounds != cachedBounds || backdropUIImage == nil {
             rebuildBackdropIfNeeded()
         }
-        if dataChanged || bounds != cachedBounds {
+        if gutterChanged || dataChanged || bounds != cachedBounds {
             rebuildSplineCache()
         }
 
@@ -818,7 +952,7 @@ final class DinggaoOpticalScannerCanvasView: UIView {
             return
         }
         let scale = window?.screen.scale ?? UIScreen.main.scale
-        let key = "\(Int(bounds.width))x\(Int(bounds.height))@\(scale)-\(stage.isDark)-\(stage.increasedContrast)"
+        let key = "\(Int(bounds.width))x\(Int(bounds.height))@\(scale)-\(stage.isDark)-\(stage.increasedContrast)-\(rightPad)"
         guard key != backdropKey || backdropUIImage == nil else { return }
         backdropKey = key
 
@@ -1009,7 +1143,7 @@ final class DinggaoOpticalScannerCanvasView: UIView {
 
         // 1b. Crisp right-gutter dynamic Y-axis labels (>= 11pt, opaque WCAG AA inkTertiary >= 5.5:1)
         let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .medium),
+            .font: axisFont,
             .foregroundColor: stage.uiInkTertiary,
         ]
         let entries: [(CGFloat, String)] = [

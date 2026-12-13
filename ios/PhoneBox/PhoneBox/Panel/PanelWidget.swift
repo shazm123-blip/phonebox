@@ -209,6 +209,7 @@ private struct NativeStack: View {
     @ObservedObject var model: PanelModel
     let depth: Int
     @State private var index = 0
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var paused = false
     var body: some View {
         let options = widget["options"]
@@ -223,16 +224,18 @@ private struct NativeStack: View {
             VStack(spacing: 4) {
                 PanelWidget(widget: items[index % items.count], pageID: pageID, model: model, depth: depth + 1)
                     .id(index % items.count)
-                if items.count > 1 && options["showDots"].bool(true) {
+                if items.count > 1 && (voiceOver || options["showDots"].bool(true)) {
                     HStack(spacing: 0) {
-                        Button {
-                            paused.toggle()
-                        } label: {
-                            Image(systemName: paused ? "play.fill" : "pause.fill")
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
+                        if !voiceOver {
+                            Button {
+                                paused.toggle()
+                            } label: {
+                                Image(systemName: paused ? "play.fill" : "pause.fill")
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel(paused ? "继续轮播卡片" : "暂停轮播卡片")
                         }
-                        .accessibilityLabel(paused ? "继续轮播卡片" : "暂停轮播卡片")
 
                         ForEach(items.indices, id: \.self) { i in
                             Button {
@@ -250,7 +253,7 @@ private struct NativeStack: View {
             }.onReceive(
                 Timer.publish(every: Double(max(2, options["interval"].int(10))), on: .main, in: .common).autoconnect()
             ) { _ in
-                if !paused && model.selected == pageID { index = (index + 1) % items.count }
+                if !voiceOver && !paused && model.selected == pageID { index = (index + 1) % items.count }
             }
         }
     }

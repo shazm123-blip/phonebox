@@ -7,6 +7,7 @@ struct ClockCard: View {
     let type: String
 
     @Environment(\.dinggaoStage) private var stage
+    @Environment(\.panelReadingWidth) private var readingWidth
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func formatted(_ date: Date, format: String, zone: String = "") -> String {
@@ -22,7 +23,12 @@ struct ClockCard: View {
         let h12 = model.display["hour12"].bool()
         let format = (h12 ? "h:mm" : "HH:mm") + (seconds ? ":ss" : "") + (h12 ? " a" : "")
         if type == "clock" {
-            GeometryReader { geo in digital(geo.size) }
+            if let width = readingWidth {
+                // Size the drum from its aspect ratio. Text outside it determines its own height.
+                digital(CGSize(width: width, height: width))
+            } else {
+                GeometryReader { geo in digital(geo.size) }
+            }
         } else {
             GeometryReader { geo in
                 VStack(alignment: .leading, spacing: 6) {
@@ -84,7 +90,9 @@ struct ClockCard: View {
         let sectionCount = (showStatus ? 1 : 0) + (showDate ? 1 : 0) + (showWeather ? 1 : 0)
         let spacingBudget = CGFloat(sectionCount) * (innerH >= 280 ? 12 : 6)
 
-        let maxDrumH = max(58, innerH - statusReserve - dateReserve - weatherReserve - spacingBudget)
+        let maxDrumH = readingWidth == nil
+            ? max(58, innerH - statusReserve - dateReserve - weatherReserve - spacingBudget)
+            : min(160, innerW / (showSeconds ? 3.05 : 2.15))
         let aspect: CGFloat = showSeconds ? 3.05 : 2.15
         let maxAspect: CGFloat = showSeconds ? 3.60 : 2.55
         let drumW = min(innerW, maxDrumH * maxAspect)
@@ -127,7 +135,7 @@ struct ClockCard: View {
                     if showDate {
                         HStack(spacing: 8) {
                             Text(formatted(now, format: "M月d日 EEEE"))
-                                .font(.system(size: dateSize, weight: .medium))
+                                .font(readingWidth == nil ? .system(size: dateSize, weight: .medium) : .subheadline.weight(.medium))
                                 .monospacedDigit()
                                 .foregroundColor(stage.inkSecondary)
                         }
@@ -242,6 +250,7 @@ struct WeatherCard: View {
     var availableWidth: CGFloat = 0
 
     @Environment(\.dinggaoStage) private var stage
+    @Environment(\.panelReadingWidth) private var readingWidth
 
     private func symbol(_ code: Int, day: Bool = true) -> String {
         switch code {
@@ -263,7 +272,26 @@ struct WeatherCard: View {
         let daily = feed.value["daily"]
         let compact = type == "clock"
         if type == "forecast" {
-            forecast
+            if readingWidth != nil {
+                let daily = options["mode"].string == "daily"
+                let rows = PanelRuntime.forecast(feed.value, daily: daily, capacity: daily ? 7 : 12)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(joined(daily ? "预报" : "未来几小时", settings["city"].string)).font(.headline)
+                    if rows.isEmpty { CardEmpty("暂无预报数据", "cloud") }
+                    ForEach(rows.indices, id: \.self) { i in
+                        let row = rows[i]
+                        let time = daily ? dayName(row.time, i) : (i == 0 ? "现在" : String(row.time.dropFirst(11).prefix(5)))
+                        let low = daily && row.low.double != nil ? degrees(row.low) : ""
+                        let rain = row.rain.map { $0 >= 20 ? "降水 \($0.formatted())%" : "" } ?? ""
+                        HStack {
+                            if let code = row.code { weatherIcon(code, day: row.day).frame(width: 24, height: 24) }
+                            Text(joined(time, degrees(row.high), low, rain)).font(.callout).monospacedDigit()
+                        }
+                    }
+                }.padding(16)
+            } else {
+                forecast
+            }
         } else if compact {
             compactDinggaoWeather(current: current, daily: daily)
         } else {
@@ -304,53 +332,73 @@ struct WeatherCard: View {
         let sunset = daily["sunset"].list.first?.string ?? ""
         let conditionLine = joined(current == .null ? "" : description(code), settings["city"].string)
         let rangeLine = joined(
-            "↑" + degrees(hi) + " ↓" + degrees(lo),
+            [hi.double == nil ? nil : "↑" + degrees(hi), lo.double == nil ? nil : "↓" + degrees(lo)]
+                .compactMap { $0 }.joined(separator: " "),
             feels.double == nil ? "" : "体感 " + degrees(feels)
         )
 
         return VStack(alignment: .leading, spacing: 10) {
             DinggaoVernierDivider()
 
-            HStack(alignment: .center, spacing: 12) {
+            if readingWidth != nil {
                 HStack(spacing: 10) {
-                    weatherIcon(code, day: isDay)
-                        .foregroundColor(stage.inkPrimary)
-                        .frame(width: 30, height: 30)
-
+                    weatherIcon(code, day: isDay).frame(width: 32, height: 32)
                     Text(degrees(current["temperature_2m"]))
-                        .font(.system(size: 32, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundColor(stage.inkPrimary)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(conditionLine.or("暂无天气"))
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(stage.inkPrimary)
-                        Text(rangeLine)
-                            .font(.system(size: 12, weight: .regular))
-                            .monospacedDigit()
-                            .foregroundColor(stage.inkSecondary)
-                    }
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                        .font(.system(.largeTitle, design: .monospaced).weight(.medium))
                 }
+                Text(conditionLine.or("暂无天气")).font(.body)
+                if !rangeLine.isEmpty {
+                    Text(rangeLine).font(.callout).monospacedDigit().foregroundColor(stage.inkSecondary)
+                }
+                solarArc(sunrise, sunset, width: availableWidth)
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    HStack(spacing: 10) {
+                        weatherIcon(code, day: isDay)
+                            .foregroundColor(stage.inkPrimary)
+                            .frame(width: 30, height: 30)
 
-                Spacer(minLength: 8)
+                        Text(degrees(current["temperature_2m"]))
+                            .font(.system(size: 32, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(stage.inkPrimary)
 
-                if availableWidth == 0 || availableWidth >= 330 {
-                    TimelineView(.periodic(from: .now, by: 60)) { clock in
-                        if let solar = PanelSolarArc.compute(
-                            sunriseISO: sunrise, sunsetISO: sunset, now: clock.date
-                        ) {
-                            DinggaoMicroSolarArc(solar: solar)
-                                .frame(width: min(126, max(96, availableWidth * 0.27)))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(conditionLine.or("暂无天气"))
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(stage.inkPrimary)
+                            if !rangeLine.isEmpty {
+                                Text(rangeLine)
+                                    .font(.system(size: 12, weight: .regular))
+                                    .monospacedDigit()
+                                    .foregroundColor(stage.inkSecondary)
+                            }
                         }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if availableWidth == 0 || availableWidth >= 330 {
+                        solarArc(sunrise, sunset, width: min(126, max(96, availableWidth * 0.27)))
                     }
                 }
             }
         }
         .accessibilityElement(children: .combine)
     }
+    private func solarArc(_ sunrise: String, _ sunset: String, width: CGFloat) -> some View {
+        TimelineView(.periodic(from: .now, by: 60)) { clock in
+            if let solar = PanelSolarArc.compute(
+                sunriseISO: sunrise, sunsetISO: sunset, now: clock.date
+            ) {
+                DinggaoMicroSolarArc(solar: solar)
+                    .frame(width: width)
+            }
+        }
+    }
+
     @ViewBuilder private func weatherIcon(_ code: Int, day: Bool) -> some View {
         let light = [51, 53, 61, 80].contains(code)
         if light || [55, 56, 57, 63, 65, 66, 67, 81].contains(code) {

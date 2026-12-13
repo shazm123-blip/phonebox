@@ -37,6 +37,7 @@ enum DinggaoConnectionPhase: Equatable {
 /// bottom 1.5pt progress hairline, and accessible icon + text cues for offline/critical alerts.
 struct DinggaoStatusPill: View {
     let phase: DinggaoConnectionPhase
+    @Environment(\.panelReadingWidth) private var readingWidth
     let hostLabel: String
     let batteryLevel: Int?
     let batteryPlugged: Bool
@@ -52,6 +53,31 @@ struct DinggaoStatusPill: View {
     }
 
     var body: some View {
+        if readingWidth != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    StatusOrbitalBeacon(phase: phase, isCritical: hasCritical)
+                        .frame(width: 15, height: 15)
+                    Text(hostLabel).font(.headline).foregroundColor(phase == .offline ? stage.danger : stage.inkPrimary)
+                }
+                if let level = batteryLevel {
+                    Label("\(level)%", systemImage: batterySymbol(level: level, plugged: batteryPlugged))
+                }
+                ForEach(quotas) { item in
+                    Text("\(item.name) \(String(format: "%.0f%%", item.percent))")
+                        .foregroundColor(item.isCritical ? stage.danger : stage.inkSecondary)
+                }
+                if waitingCount > 0 { Text("\(waitingCount) 等待中").foregroundColor(stage.accentPillForeground) }
+            }
+            .font(.callout).monospacedDigit().foregroundColor(stage.inkSecondary)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(accessibilitySummary)
+        } else {
+            compactStatus
+        }
+    }
+
+    private var compactStatus: some View {
         HStack(spacing: 6) {
             StatusOrbitalBeacon(phase: phase, isCritical: hasCritical)
                 .frame(width: 15, height: 15)

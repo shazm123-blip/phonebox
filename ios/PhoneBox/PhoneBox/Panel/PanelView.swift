@@ -16,6 +16,7 @@ extension Color {
 struct PanelView: View {
     @StateObject private var model: PanelModel
     private var onOpenOptions: (() -> Void)? = nil
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -102,7 +103,10 @@ struct PanelView: View {
                             }
                         }
                     } else {
-                        let pageBarMode = model.display["pageBar"].string
+                        let configuredBar = model.display["pageBar"].string
+                        // Keep a non-gesture route to every page while VoiceOver is active.
+                        let pageBarMode = voiceOver && configuredBar == "hidden" && model.pages.count > 1
+                            ? "dock" : configuredBar
                         let controlsTop = model.display["controlsTop"].bool()
                         let showDock = !["hidden", "bar"].contains(pageBarMode)
 
@@ -145,9 +149,10 @@ struct PanelView: View {
                         .simultaneousGesture(TapGesture().onEnded { model.touch() })
                     }
                 }
+                .accessibilityElement(children: .contain)
                 .accessibilityHidden(modalOverlayVisible)
 
-                if model.night {
+                if model.night && model.approvals.isEmpty {
                     Button {
                         model.wake()
                     } label: {
@@ -166,7 +171,7 @@ struct PanelView: View {
                     .accessibilityAddTraits(.isModal)
                 }
                 VStack {
-                    if !model.notice.isEmpty {
+                    if !modalOverlayVisible && !model.notice.isEmpty {
                         DinggaoNoticeToast(message: model.notice)
                             .padding(.top, 12)
                             .padding(.horizontal, 16)
@@ -284,7 +289,7 @@ struct PanelView: View {
                 model.display["rotationEnabled"].bool()
                 || model.display["idleReturnSec"].int(90) > 0
                 || model.paused
-            if showPause {
+            if showPause && !voiceOver {
                 Button {
                     model.paused.toggle()
                 } label: {
@@ -342,6 +347,8 @@ private struct PanelPager: View {
     var compactBottom = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var controls: [CGRect] = []
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @GestureState private var scrub: DragGesture.Value?
 
     var body: some View {
         let forward = model.transitionForward
@@ -357,9 +364,17 @@ private struct PanelPager: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .contentShape(Rectangle())
+        .environment(\.pageScrub, scrub)
         .onPreferenceChange(PanelDragRegions.self) { controls = $0 }
         .simultaneousGesture(
             DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                .updating($scrub) { value, state, _ in
+                    guard typeSize > .large,
+                        abs(value.translation.width) > abs(value.translation.height),
+                        controls.contains(where: { $0.contains(value.startLocation) })
+                    else { return }
+                    state = value
+                }
                 .onChanged { _ in
                     model.touch()
                 }
@@ -386,7 +401,67 @@ extension EnvironmentValues {
         set { self[PanelCellHeightKey.self] = newValue }
     }
 }
+// Only direct children of the scrolling page can take their intrinsic height.
+// Widgets inside a fixed-size stack still receive the normal grid proposal.
+private struct PanelReadingWidth: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    var panelReadingWidth: CGFloat? {
+        get { self[PanelReadingWidth.self] }
+        set { self[PanelReadingWidth.self] = newValue }
+    }
+}
+
+/// Use the outer page's scroll view when the text is enlarged.
+struct PanelList<Content: View>: View {
+    @Environment(\.panelReadingWidth) private var readingWidth
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if readingWidth != nil { content() }
+        else { ScrollView(.vertical, showsIndicators: false) { content() } }
+    }
+}
+
+/// The grid keeps its calibrated point sizes. Reading rows grow with the system
+/// caption style and can wrap without shrinking their neighbours.
+struct PanelRow<Content: View>: View {
+    @Environment(\.panelReadingWidth) private var readingWidth
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if readingWidth != nil {
+            VStack(alignment: .leading, spacing: 6) { content() }
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: spacing) { content() }
+        }
+    }
+}
+
+private struct PanelType: ViewModifier {
+    @Environment(\.panelReadingWidth) private var readingWidth
+    @ScaledMetric(relativeTo: .caption) private var caption: CGFloat = 12
+    let size: CGFloat
+    let weight: Font.Weight
+    let design: Font.Design
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: readingWidth == nil ? size : max(12, size) * caption / 12, weight: weight, design: design))
+    }
+}
+
+extension View {
+    func panelFont(size: CGFloat, weight: Font.Weight, design: Font.Design = .default) -> some View {
+        modifier(PanelType(size: size, weight: weight, design: design))
+    }
+}
+
 private struct NativePage: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var hidden = Set<String>()
     @Environment(\.displayScale) private var displayScale
     @Environment(\.dinggaoStage) private var stage
@@ -414,6 +489,11 @@ private struct NativePage: View {
     var compactTop = false
     var compactBottom = false
 
+    private static let flexibleCards: Set<String> = [
+        "clock", "media", "stat", "chart", "meters", "sessions", "github",
+        "quotas", "quotaring", "codexbar", "forecast", "processes", "topprocs",
+    ]
+
     var body: some View {
         GeometryReader { geo in
             let layout = PanelLayout(
@@ -422,64 +502,77 @@ private struct NativePage: View {
             let gap = CGFloat(min(24, max(0, page.raw["appearance"]["gap"].int(8))))
             let cw = (geo.size.width + gap) / CGFloat(layout.columns)
             let ch = (geo.size.height + gap) / CGFloat(layout.rows)
-            let noShadows = model.display["noShadows"].bool()
-            ZStack(alignment: .topLeading) {
-                ForEach(layout.reflow(hidden: hidden)) { cell in
-                    let left = edge(cw * CGFloat(cell.x))
-                    let top = edge(ch * CGFloat(cell.y))
-                    let w = max(1, edge(cw * CGFloat(cell.x + cell.width) - gap) - left)
-                    let rawHeight = max(1, ch * CGFloat(cell.height) - gap)
-                    let h = max(1, edge(ch * CGFloat(cell.y + cell.height) - gap) - top)
-                    let type = cell.widget["type"].string
-                    let bare = [
-                        "clock", "analog", "wordclock", "button", "note", "pagebuttons", "label",
-                        "quotas", "quotaring", "codexbar", "processes", "topprocs",
-                    ].contains(type)
-                    let inset: CGFloat =
-                        [
-                            "clock", "media", "processes", "topprocs", "quotas", "quotaring", "codexbar",
-                            "stat", "chart", "meters", "forecast", "sessions", "github",
-                        ].contains(type) ? 0 : min(16, min(w, h) * 0.075)
-                    let radius = CGFloat(max(0, min(32, cell.widget["appearance"]["radius"].int(20))))
-                    let shape = RoundedRectangle(cornerRadius: bare ? 0 : radius, style: .continuous)
-                    Group {
-                        if bare {
-                            PanelWidget(widget: cell.widget, pageID: page.id, model: model)
-                                .environment(\.panelCellHeight, ["stat", "chart", "meters"].contains(type) ? rawHeight : nil)
-                                .id(cell.widget["type"].string)
-                                .padding(inset)
-                                .frame(width: w, height: h)
-                                .foregroundColor(stage.inkPrimary)
-                        } else {
-                            PanelWidget(widget: cell.widget, pageID: page.id, model: model)
-                                .environment(\.panelCellHeight, ["stat", "chart", "meters"].contains(type) ? rawHeight : nil)
-                                .id(cell.widget["type"].string)
-                                .padding(inset)
-                                .frame(width: w, height: h)
-                                .foregroundColor(stage.inkPrimary)
-                                .clipShape(shape)
-                                .background {
-                                    shape.fill(fill)
-                                        .shadow(
-                                            color: (stage.isDark || noShadows) ? .clear : Color(panelHex: "0F172A").opacity(0.055),
-                                            radius: 12, x: 0, y: 5
-                                        )
-                                }
-                                .overlay(
-                                    shape.strokeBorder(stage.hairline, lineWidth: 0.85)
-                                )
+            if typeSize > .large && layout.cells.contains(where: { Self.flexibleCards.contains($0.widget["type"].string) }) {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(layout.readingOrder) { cell in
+                            let isHidden = hidden.contains(cell.id)
+                            let width = min(geo.size.width, 720)
+                            let intrinsic = Self.flexibleCards.contains(cell.widget["type"].string)
+                            let height = max(180, ch * CGFloat(cell.height) - gap)
+                            card(cell, width: width, height: intrinsic ? nil : height)
+                                .environment(\.panelReadingWidth, intrinsic ? width : nil)
+                                .frame(height: isHidden ? 0 : nil)
+                                .padding(.bottom, isHidden ? 0 : gap)
                         }
                     }
-                    .opacity(hidden.contains(cell.id) ? 0 : 1)
-                    .allowsHitTesting(!hidden.contains(cell.id))
-                    .accessibilityHidden(hidden.contains(cell.id))
-                    .offset(x: left, y: top)
+                    .frame(maxWidth: .infinity)
                 }
-            }.frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            } else {
+                ZStack(alignment: .topLeading) {
+                    ForEach(layout.reflow(hidden: hidden)) { cell in
+                        let left = edge(cw * CGFloat(cell.x))
+                        let top = edge(ch * CGFloat(cell.y))
+                        let w = max(1, edge(cw * CGFloat(cell.x + cell.width) - gap) - left)
+                        let rawHeight = max(1, ch * CGFloat(cell.height) - gap)
+                        let h = max(1, edge(ch * CGFloat(cell.y + cell.height) - gap) - top)
+                        card(cell, width: w, height: h, rawHeight: rawHeight)
+                            .offset(x: left, y: top)
+                    }
+                }.frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            }
         }.onPreferenceChange(HiddenPanelCards.self) { if hidden != $0 { hidden = $0 } }
             .padding(.horizontal, 16)
             .padding(.top, compactTop ? 4 : 12)
             .padding(.bottom, compactBottom ? 4 : 12)
+    }
+
+    private func card(_ cell: PanelCell, width w: CGFloat, height h: CGFloat?, rawHeight: CGFloat? = nil) -> some View {
+        let type = cell.widget["type"].string
+        let bare = [
+            "clock", "analog", "wordclock", "button", "note", "pagebuttons", "label",
+            "quotas", "quotaring", "codexbar", "processes", "topprocs",
+        ].contains(type)
+        let inset: CGFloat = Self.flexibleCards.contains(type) ? 0 : min(16, min(w, h ?? w) * 0.075)
+        let radius = CGFloat(max(0, min(32, cell.widget["appearance"]["radius"].int(20))))
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let noShadows = model.display["noShadows"].bool()
+        let widget = PanelWidget(widget: cell.widget, pageID: page.id, model: model)
+            .environment(\.panelCellHeight, ["stat", "chart", "meters"].contains(type) ? rawHeight : nil)
+            .id(type)
+            .padding(inset)
+            .frame(width: w, height: h)
+            .foregroundColor(stage.inkPrimary)
+
+        return Group {
+            if bare {
+                widget
+            } else {
+                widget.clipShape(shape)
+                    .background {
+                        shape.fill(fill)
+                            .shadow(
+                                color: (stage.isDark || noShadows) ? .clear : Color(panelHex: "0F172A").opacity(0.055),
+                                radius: 12, x: 0, y: 5
+                            )
+                    }
+                    .overlay(shape.strokeBorder(stage.hairline, lineWidth: 0.85))
+            }
+        }
+        .opacity(hidden.contains(cell.id) ? 0 : 1)
+        .allowsHitTesting(!hidden.contains(cell.id))
+        .accessibilityElement(children: .contain)
+        .accessibilityHidden(hidden.contains(cell.id))
     }
 }
 
@@ -505,24 +598,31 @@ struct CardEmpty: View {
     }
     var body: some View {
         VStack(spacing: 8) {
-            Image(systemName: icon).font(.title2)
+            Image(systemName: icon).font(.title2).accessibilityHidden(true)
             Text(title).font(.callout).multilineTextAlignment(.center).minimumScaleFactor(0.7)
         }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
+
+private struct DecisionHeight: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 private struct DecisionCard: View {
     let item: Value
     @ObservedObject var model: PanelModel
     @Environment(\.dinggaoStage) private var stage
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @AccessibilityFocusState(for: .voiceOver) private var headingFocused: Bool
+    @State private var contentHeight: CGFloat = 0
     @State private var confirm = ""
     @State private var answer = ""
     @State private var firstShown = Date()
 
     var body: some View {
         let highRisk = item["highRisk"].bool()
-        let compact = horizontalSizeClass == .compact
+        let title = item.first("tool", "title", "project").or("电脑请求")
         let outerShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         let innerShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let sourceLine = joined(item["source"].string, item["project"].string)
@@ -533,35 +633,44 @@ private struct DecisionCard: View {
             Color.black.opacity(stage.isDark ? 0.68 : 0.45)
                 .ignoresSafeArea()
 
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(item.first("tool", "title", "project").or("电脑请求"))
-                        .font(.headline.weight(.semibold))
-                        .foregroundColor(stage.inkPrimary)
-                    Spacer(minLength: 4)
-                    if highRisk {
-                        HStack(spacing: 4) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("高风险")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundColor(stage.danger)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule(style: .continuous).fill(stage.danger.opacity(stage.isDark ? 0.14 : 0.10)))
-                        .overlay(Capsule(style: .continuous).strokeBorder(stage.danger.opacity(stage.isDark ? 0.34 : 0.26), lineWidth: 0.8))
-                    }
-                }
+            GeometryReader { geo in
+                let useFullWidth = geo.size.height < 480 || typeSize.isAccessibilitySize
+                let width = min(geo.size.width, useFullWidth ? 720 : 532)
+                let stackActions = width < 504 || typeSize > .large
 
-                if !sourceLine.isEmpty {
-                    Text(sourceLine)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundColor(stage.inkSecondary)
-                }
-
+                // One scroll surface keeps the request reachable even with the keyboard up.
+                // Actions follow the details so they can never squeeze the text out of view.
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Group {
+                            let heading = Text(title)
+                                .font(.headline.weight(.semibold))
+                                .foregroundColor(stage.inkPrimary)
+                            if highRisk && typeSize.isAccessibilitySize && width < 504 {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    riskBadge
+                                    heading
+                                }
+                            } else {
+                                HStack(spacing: 8) {
+                                    heading
+                                    Spacer(minLength: 4)
+                                    if highRisk { riskBadge }
+                                }
+                            }
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(highRisk ? "高风险，\(title)" : title)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityFocused($headingFocused)
+                        .onAppear { headingFocused = true }
+
+                        if !sourceLine.isEmpty {
+                            Text(sourceLine)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundColor(stage.inkSecondary)
+                        }
+
                         if !descriptionText.isEmpty {
                             Text(descriptionText)
                                 .font(.subheadline)
@@ -609,26 +718,34 @@ private struct DecisionCard: View {
                                 }
                             }
                         }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 220)
 
-                actionButtons(compact: compact)
-                    .padding(.top, 4)
-            }
-            .disabled(model.submitting)
-            .padding(16)
-            .frame(maxWidth: 500)
-            .background(outerShape.fill(stage.elevatedSurface))
-            .overlay(
-                outerShape.strokeBorder(
-                    highRisk ? stage.danger.opacity(stage.isDark ? 0.36 : 0.28) : stage.hairlineStrong,
-                    lineWidth: 1
+                        actionButtons(compact: stackActions)
+                            .padding(.top, 4)
+                    }
+                    .lineLimit(nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background {
+                        GeometryReader { content in
+                            Color.clear.preference(key: DecisionHeight.self, value: content.size.height)
+                        }
+                    }
+                }
+                .onPreferenceChange(DecisionHeight.self) { contentHeight = $0 }
+                .frame(maxHeight: contentHeight == 0 ? .infinity : contentHeight)
+                .disabled(model.submitting)
+                .background(outerShape.fill(stage.elevatedSurface))
+                .overlay(
+                    outerShape.strokeBorder(
+                        highRisk ? stage.danger.opacity(stage.isDark ? 0.36 : 0.28) : stage.hairlineStrong,
+                        lineWidth: 1
+                    )
                 )
-            )
-            .shadow(color: .black.opacity(stage.isDark ? 0.55 : 0.16), radius: 24, x: 0, y: 12)
-            .padding(16)
+                .shadow(color: .black.opacity(stage.isDark ? 0.55 : 0.16), radius: 24, x: 0, y: 12)
+                .padding(16)
+                .frame(width: width)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .alert(
             confirm == "always" ? "确认长期授权？" : "确认执行高风险操作？",
@@ -645,6 +762,21 @@ private struct DecisionCard: View {
         }
     }
 
+    private var riskBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.semibold))
+            Text("高风险")
+                .font(.caption.weight(.semibold))
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .foregroundColor(stage.danger)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Capsule(style: .continuous).fill(stage.danger.opacity(stage.isDark ? 0.14 : 0.10)))
+        .overlay(Capsule(style: .continuous).strokeBorder(stage.danger.opacity(stage.isDark ? 0.34 : 0.26), lineWidth: 0.8))
+    }
+
     @ViewBuilder
     private func actionButtons(compact: Bool) -> some View {
         if item["kind"].string == "question" {
@@ -658,7 +790,7 @@ private struct DecisionCard: View {
                 .buttonStyle(.bordered)
             }
         } else if compact {
-            // Stack full-width actions vertically on 375pt iPhone so labels never truncate
+            // Keep long labels and countdowns readable in narrow or enlarged layouts.
             VStack(spacing: 8) {
                 Button {
                     decide("allow")
@@ -728,9 +860,13 @@ private struct DecisionCard: View {
             } label: {
                 Text(wait > 0 ? "始终允许 · \(Int(wait))s" : "始终允许")
                     .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
             }
             .buttonStyle(.bordered)
+            .accessibilityLabel("始终允许")
+            .accessibilityValue(wait > 0 ? "\(Int(wait)) 秒后可用" : "")
+            .accessibilityHint("需要再次确认长期授权")
             .disabled(wait > 0)
         }
     }

@@ -10,6 +10,7 @@ import SwiftUI
 /// - WCAG AA/AAA text contrast in both Light and Dark appearances (replaces legacy `#d5dce5`)
 struct DinggaoSystemMetersCard: View {
     let pc: Value
+    @Environment(\.panelReadingWidth) private var readingWidth
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -34,29 +35,33 @@ struct DinggaoSystemMetersCard: View {
 
         VStack(alignment: .leading, spacing: 0) {
             // Architectural Header Row (Matches Page 4's 3 #304 Telemetry Charts 1:1)
-            HStack(spacing: 8) {
+            PanelRow(spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "square.stack.3d.up")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .panelFont(size: 11.5, weight: .semibold)
                         .foregroundColor(stage.focalAccent)
+                        .accessibilityHidden(true)
                     Text("系统资源")
-                        .font(.system(size: 12, weight: .semibold))
+                        .panelFont(size: 12, weight: .semibold)
                         .foregroundColor(stage.inkSecondary)
                 }
 
-                Spacer(minLength: 8)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("系统资源")
+
+                if readingWidth == nil { Spacer(minLength: 8) }
 
                 if let uptimeLabel {
                     Text(uptimeLabel)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .panelFont(size: 11, weight: .medium, design: .monospaced)
                         .monospacedDigit()
                         .foregroundColor(stage.inkTertiary)
-                        .lineLimit(1)
+                        .lineLimit(readingWidth == nil ? 1 : nil)
                 }
             }
             .padding(.bottom, 12)
 
-            ScrollView(.vertical, showsIndicators: false) {
+            PanelList {
                 VStack(alignment: .leading, spacing: 11) {
                     DinggaoResourceMeterRow(
                         symbol: "memorychip",
@@ -89,7 +94,7 @@ struct DinggaoSystemMetersCard: View {
 
                     // Bottom Symmetric Disk Storage Mini-Cards (2-column grid when >= 3 drives)
                     if !disks.isEmpty {
-                        if disks.count <= 2 {
+                        if disks.count <= 2 && readingWidth == nil {
                             HStack(spacing: 9) {
                                 ForEach(disks.indices, id: \.self) { i in
                                     let disk = disks[i]
@@ -104,7 +109,7 @@ struct DinggaoSystemMetersCard: View {
                             }
                             .padding(.top, 2)
                         } else {
-                            let cols = [GridItem(.flexible(), spacing: 9), GridItem(.flexible(), spacing: 9)]
+                            let cols = Array(repeating: GridItem(.flexible(), spacing: 9), count: readingWidth == nil ? 2 : 1)
                             LazyVGrid(columns: cols, spacing: 9) {
                                 ForEach(disks.indices, id: \.self) { i in
                                     let disk = disks[i]
@@ -136,6 +141,7 @@ struct DinggaoResourceMeterRow: View {
     let total: Double?
     let unit: String
 
+    @Environment(\.panelReadingWidth) private var readingWidth
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -166,46 +172,48 @@ struct DinggaoResourceMeterRow: View {
         let isAlert = hasData && severity != .normal
 
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: isAlert ? (severity.symbolName ?? symbol) : symbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(isAlert ? tint : stage.inkSecondary)
-                    .frame(width: 14)
+            PanelRow(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: isAlert ? (severity.symbolName ?? symbol) : symbol)
+                        .panelFont(size: 11, weight: .semibold)
+                        .foregroundColor(isAlert ? tint : stage.inkSecondary)
+                        .frame(width: readingWidth == nil ? 14 : nil)
 
-                Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(stage.inkPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    Text(title)
+                        .panelFont(size: 12.5, weight: .semibold)
+                        .foregroundColor(stage.inkPrimary)
+                        .lineLimit(readingWidth == nil ? 1 : nil)
+                        .truncationMode(.tail)
+                }
 
-                Spacer(minLength: 6)
+                if readingWidth == nil { Spacer(minLength: 6) }
 
                 Text(detailString)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .panelFont(size: 11.5, weight: .medium, design: .monospaced)
                     .monospacedDigit()
                     .foregroundColor(isAlert && unit == "%" ? tint : stage.inkSecondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .lineLimit(readingWidth == nil ? 1 : nil)
+                    .fixedSize(horizontal: readingWidth == nil, vertical: false)
 
                 if unit != "%", hasData {
                     if isAlert {
                         HStack(spacing: 4) {
                             if let sym = severity.symbolName {
                                 Image(systemName: sym)
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .panelFont(size: 11, weight: .semibold)
                             }
                             Text("\(pctInt)%")
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .panelFont(size: 11.5, weight: .semibold, design: .monospaced)
                                 .monospacedDigit()
                         }
                         .foregroundColor(tint)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .fixedSize(horizontal: readingWidth == nil, vertical: false)
                     } else {
                         Text("\(pctInt)%")
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .panelFont(size: 11.5, weight: .semibold, design: .monospaced)
                             .monospacedDigit()
                             .foregroundColor(stage.inkPrimary)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .fixedSize(horizontal: readingWidth == nil, vertical: false)
                     }
                 }
             }
@@ -239,6 +247,7 @@ private struct DinggaoDiskStorageTile: View {
     let usedGb: Double?
     let totalGb: Double?
 
+    @Environment(\.panelReadingWidth) private var readingWidth
     @Environment(\.dinggaoStage) private var stage
 
     private var ratio: Double {
@@ -263,19 +272,19 @@ private struct DinggaoDiskStorageTile: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
                 Image(systemName: isAlert ? (severity.symbolName ?? "internaldrive") : "internaldrive")
-                    .font(.system(size: 11, weight: .semibold))
+                    .panelFont(size: 11, weight: .semibold)
                     .foregroundColor(isAlert ? tint : stage.inkSecondary)
 
                 Text(name)
-                    .font(.system(size: 12, weight: .semibold))
+                    .panelFont(size: 12, weight: .semibold)
                     .foregroundColor(stage.inkPrimary)
-                    .lineLimit(1)
+                    .lineLimit(readingWidth == nil ? 1 : nil)
                     .minimumScaleFactor(0.8)
 
                 Spacer(minLength: 4)
 
                 Text(hasData ? "\(pct)%" : "—")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .panelFont(size: 12, weight: .semibold, design: .monospaced)
                     .monospacedDigit()
                     .foregroundColor(hasData ? (isAlert ? tint : stage.inkSecondary) : stage.inkTertiary)
             }
@@ -304,10 +313,10 @@ private struct DinggaoDiskStorageTile: View {
 
             if let u = usedGb, let t = totalGb, t > 0 {
                 Text("\(Self.formatCapacity(u)) / \(Self.formatCapacity(t))")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .panelFont(size: 11, weight: .medium, design: .monospaced)
                     .monospacedDigit()
                     .foregroundColor(stage.inkSecondary)
-                    .lineLimit(1)
+                    .lineLimit(readingWidth == nil ? 1 : nil)
                     .minimumScaleFactor(0.78)
             }
         }

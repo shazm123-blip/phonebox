@@ -252,7 +252,8 @@ extension String {
         {
             if due("weather", 900) { request("weather") }
         }
-        guard !paused, !night, held == nil, approvals.isEmpty, pages.count > 1 else { return }
+        guard !paused, !night, held == nil, approvals.isEmpty, pages.count > 1,
+            !UIAccessibility.isVoiceOverRunning else { return }
         let dwell = now.timeIntervalSince(lastMove)
         if display["rotationEnabled"].bool() {
             let ids = display["rotationPages"].list.map(\.string).filter { id in pages.contains { $0.id == id } }

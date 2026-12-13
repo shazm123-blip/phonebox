@@ -11,6 +11,7 @@ import UIKit
 /// - Fritsch-Carlson monotone cubic spline with dual-zone optical time-knife scrubbing
 /// - Only the lower sparkline band calls `.reservesPanelDrag()` so horizontal page swipes keep working on the top half
 struct DinggaoStatCardView: View {
+    @Environment(\.panelReadingWidth) private var readingWidth
     let title: String
     let primaryKey: String
     let secondaryKey: String?
@@ -30,13 +31,10 @@ struct DinggaoStatCardView: View {
 
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @GestureState private var dragScrub: ScrubState? = nil
+    @GestureState private var gridProbe: PanelProbe?
+    @State private var scrollingProbe: PanelProbe?
+    private var dragScrub: PanelProbe? { readingWidth == nil ? gridProbe : scrollingProbe }
     @State private var a11yScrubOffset: Int = 0
-
-    private struct ScrubState: Equatable {
-        let index: Int
-        let rawX: CGFloat
-    }
 
     private var activeIndex: Int? {
         if let dragScrub, primaryHistory.indices.contains(dragScrub.index) {
@@ -125,6 +123,45 @@ struct DinggaoStatCardView: View {
     }
 
     var body: some View {
+        Group {
+            if readingWidth != nil {
+                let reading = displayedReadout
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        if let symbol = activeAlert.symbolName { Image(systemName: symbol) }
+                        Text(title)
+                    }
+                    .font(.headline)
+                    .foregroundColor(activeAlert.isAlert ? stage.danger : stage.inkSecondary)
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(reading.value).font(.system(.title, design: .rounded).weight(.semibold))
+                        Text(reading.unit).font(.callout).foregroundColor(stage.inkSecondary)
+                    }
+                    if !reading.pill.isEmpty {
+                        Text(reading.pill).font(.callout)
+                            .foregroundColor(activeAlert.isAlert ? stage.danger : stage.inkSecondary)
+                    }
+                    if !reading.tag.isEmpty && reading.tag != "实时" {
+                        Text(reading.tag).font(.caption).foregroundColor(stage.inkTertiary)
+                    }
+                    sparkline.frame(height: 64)
+                }
+                .monospacedDigit()
+                .padding(16)
+            } else {
+                gridCard
+            }
+        }
+        .onChange(of: dragScrub?.index) { next in
+            if next != nil { DinggaoStatHaptics.stepSelection() }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(accessibilitySummary)
+        .modifier(PanelHistoryAccessibility(sampleCount: primaryHistory.count, offset: $a11yScrubOffset))
+    }
+
+    private var gridCard: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
@@ -226,44 +263,8 @@ struct DinggaoStatCardView: View {
                 }
                 .padding(.bottom, 8)
 
-                // Row 3: Lower interactive Fritsch-Carlson sparkline scrub zone (#231 + #168)
-                // Only this band reserves panel drag; upper half preserves horizontal page swipe.
-                GeometryReader { chartGeo in
-                    let chartW = max(1, chartGeo.size.width)
-                    let leftPad: CGFloat = 4
-                    let rightPad: CGFloat = 7
-                    let plotW = max(1, chartW - leftPad - rightPad)
-
-                    DinggaoSparklineCanvasRepresentable(
-                        primaryValues: primaryHistory,
-                        secondaryValues: secondaryHistory,
-                        ceiling: ceiling,
-                        historyCapacity: historyCapacity,
-                        scrubX: activeIndex != nil ? dragScrub?.rawX : nil,
-                        scrubIndex: activeIndex,
-                        isAlert: isAlertState,
-                        stage: stage,
-                        reduceMotion: reduceMotion
-                    )
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .updating($dragScrub) { value, state, _ in
-                                guard primaryHistory.count >= 2 else { return }
-                                let localPlotX = Double(value.location.x - leftPad)
-                                guard let hit = DinggaoSparklineMath.scrubSample(
-                                    touchX: localPlotX,
-                                    width: Double(plotW),
-                                    sampleCount: primaryHistory.count,
-                                    historyCapacity: historyCapacity
-                                ) else { return }
-                                let snappedX = min(chartW - rightPad, max(leftPad, leftPad + CGFloat(hit.snappedX)))
-                                state = ScrubState(index: hit.index, rawX: snappedX)
-                            }
-                    )
-                    .reservesPanelDrag()
-                }
-                .frame(minHeight: min(44, max(20, h * 0.28)), maxHeight: .infinity)
+                sparkline
+                    .frame(minHeight: min(44, max(20, h * 0.28)), maxHeight: .infinity)
             }
             .padding(.horizontal, hPad)
             .padding(.top, topPad)
@@ -276,36 +277,49 @@ struct DinggaoStatCardView: View {
                     )
                     .allowsHitTesting(false)
             )
-            .onChange(of: dragScrub?.index) { next in
-                if next != nil { DinggaoStatHaptics.stepSelection() }
-            }
-            .onChange(of: primaryHistory.count) { count in
-                let maxOffset = max(0, count - 1)
-                if a11yScrubOffset > maxOffset { a11yScrubOffset = maxOffset }
-            }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(accessibilitySummary)
-        .accessibilityHint(primaryHistory.count > 1 ? "上下轻扫回溯历史读数" : "")
-        .accessibilityAdjustableAction { direction in
-            guard primaryHistory.count > 1 else { return }
-            switch direction {
-            case .increment:
-                a11yScrubOffset = max(0, a11yScrubOffset - 5)
-            case .decrement:
-                a11yScrubOffset = min(primaryHistory.count - 1, a11yScrubOffset + 5)
-            @unknown default:
-                break
-            }
+    }
+
+    private var sparkline: some View {
+        let isAlertState = activeAlert.isAlert
+        return GeometryReader { chartGeo in
+            let chartW = max(1, chartGeo.size.width)
+            let leftPad: CGFloat = 4
+            let rightPad: CGFloat = 7
+            let plotW = max(1, chartW - leftPad - rightPad)
+
+            DinggaoSparklineCanvasRepresentable(
+                primaryValues: primaryHistory,
+                secondaryValues: secondaryHistory,
+                ceiling: ceiling,
+                historyCapacity: historyCapacity,
+                scrubX: activeIndex != nil ? dragScrub?.rawX : nil,
+                scrubIndex: activeIndex,
+                isAlert: isAlertState,
+                stage: stage,
+                reduceMotion: reduceMotion
+            )
+            .contentShape(Rectangle())
+            .panelProbe(
+                grid: $gridProbe, scrolling: $scrollingProbe, scrollable: readingWidth != nil,
+                left: leftPad, width: plotW, count: primaryHistory.count, capacity: historyCapacity
+            )
+            .reservesPanelDrag()
         }
     }
 
     private var accessibilitySummary: String {
         let r = displayedReadout
-        var parts = ["\(r.value)\(r.unit)"]
-        if !r.pill.isEmpty { parts.append(r.pill) }
-        if !r.tag.isEmpty { parts.append(r.tag) }
+        let network = primaryKey == "down" && secondaryKey == "up"
+        var parts = [(network ? "下载 " : "") + "\(r.value)\(r.unit)"]
+        if !r.pill.isEmpty {
+            parts.append(network ? r.pill.replacingOccurrences(of: "↑", with: "上传") : r.pill)
+        }
+        if let index = activeIndex, index < primaryHistory.count - 1 {
+            parts.append("\(primaryHistory.count - 1 - index) 秒前")
+        } else if !r.tag.isEmpty {
+            parts.append(network && r.tag != "实时" ? "延迟 " + r.tag : r.tag)
+        }
         switch activeAlert {
         case .normal: break
         case .highLoad: parts.append("高负载告警")

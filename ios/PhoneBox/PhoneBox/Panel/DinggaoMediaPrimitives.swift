@@ -545,6 +545,11 @@ struct DinggaoVernierSeekBar: View {
     private var liveFraction: Double { min(1, max(0, positionMs / safeDuration)) }
     private var activeFraction: Double { dragFraction ?? liveFraction }
 
+    private func spokenTime(_ ms: Double) -> String {
+        let seconds = max(0, Int(exactly: (ms / 1000).rounded(.down)) ?? 0)
+        return seconds < 60 ? "\(seconds) 秒" : "\(seconds / 60) 分 \(seconds % 60) 秒"
+    }
+
     private func formatTime(_ ms: Double) -> String {
         let totalSec = max(0, Int(exactly: (ms / 1000.0).rounded(.down)) ?? 0)
         return String(format: "%d:%02d", totalSec / 60, totalSec % 60)
@@ -610,18 +615,20 @@ struct DinggaoVernierSeekBar: View {
                 Spacer()
                 Text(formatTime(safeDuration))
             }
-            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            .panelFont(size: 11.5, weight: .medium, design: .monospaced)
             .monospacedDigit()
             .foregroundColor(stage.inkSecondary)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("播放进度")
-        .accessibilityValue(formatTime(activeFraction * safeDuration) + " / " + formatTime(safeDuration))
+        .accessibilityValue("\(spokenTime(activeFraction * safeDuration))，共 \(spokenTime(safeDuration))")
+        .accessibilityHint(canSeek ? "每次调整 5 秒" : "当前播放器不支持跳转")
         .accessibilityAdjustableAction { direction in
             guard canSeek else { return }
             let next = min(safeDuration, max(0, activeFraction * safeDuration + (direction == .increment ? 5000 : -5000)))
             if let ms = Int(exactly: next.rounded()) { commit(ms) }
         }
+        .disabled(!canSeek)
     }
 }
 
@@ -925,6 +932,7 @@ struct DinggaoLiquidGlassVolumeSlider: View {
             let next = min(100, max(0, activeLevel + (direction == .increment ? 5 : -5)))
             if let rounded = Int(exactly: next.rounded()) { commit(rounded) }
         }
+        .disabled(!enabled)
     }
 }
 

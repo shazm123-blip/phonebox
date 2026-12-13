@@ -388,11 +388,13 @@ struct QuotaCard: View {
     @ObservedObject var feed: PanelFeed
     let options, defaults: Value
     let single: Bool
+    @Environment(\.panelReadingWidth) private var readingWidth
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var index = 0
     @State private var last = Date()
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var rotationPaused = false
 
     private var providers: [Value] {
@@ -418,7 +420,9 @@ struct QuotaCard: View {
         let overview = feed.value["overview"]
         let items = providers
         let requested = single ? 1 : options["pageSize"].int(defaults["pageSize"].int(2))
-        let n = min(items.count, requested <= 0 || (!single && !rotating) ? items.count : min(6, requested))
+        // In the scrolling page every provider fits. Keep the content stable while reading.
+        let showAll = readingWidth != nil || requested <= 0 || (!single && !rotating)
+        let n = min(items.count, showAll ? items.count : min(6, requested))
 
         VStack(spacing: 10) {
             if !single && options["showOverview"].bool() && overview != .null {
@@ -450,7 +454,7 @@ struct QuotaCard: View {
                     DinggaoQuotaProviderBar(
                         providers: items,
                         visibleIndices: Set(visibleIndicesList),
-                        rotating: rotating,
+                        rotating: rotating && !voiceOver,
                         paused: rotationPaused,
                         onSelect: { picked in
                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
@@ -465,24 +469,34 @@ struct QuotaCard: View {
                     )
                 }
 
-                let shouldRotate = rotating && !rotationPaused && items.count > n && scenePhase == .active
+                let shouldRotate = rotating && !voiceOver && !rotationPaused && items.count > n && scenePhase == .active
                 let interval = max(2, options["rotateInterval"].int(defaults["rotateInterval"].int(8)))
-                GeometryReader { geo in
-                    let wide = geo.size.width > 420
-                    let gap: CGFloat = 12
-                    let w = wide ? max(1, (geo.size.width - gap * CGFloat(n - 1)) / CGFloat(n)) : geo.size.width
-                    let h = wide ? geo.size.height : max(1, (geo.size.height - gap * CGFloat(n - 1)) / CGFloat(n))
+                Group {
+                    if readingWidth != nil {
+                        VStack(spacing: 12) {
+                            ForEach(visible.indices, id: \.self) { i in
+                                QuotaProvider(p: visible[i], options: options, single: single)
+                            }
+                        }
+                    } else {
+                        GeometryReader { geo in
+                            let wide = geo.size.width > 420
+                            let gap: CGFloat = 12
+                            let w = wide ? max(1, (geo.size.width - gap * CGFloat(n - 1)) / CGFloat(n)) : geo.size.width
+                            let h = wide ? geo.size.height : max(1, (geo.size.height - gap * CGFloat(n - 1)) / CGFloat(n))
 
-                    ZStack(alignment: .topLeading) {
-                        ForEach(visible.indices, id: \.self) { i in
-                            let provider = visible[i]
-                            QuotaProvider(p: provider, options: options, single: single)
-                                .id(provider["id"].string + "-\(i)")
-                                .frame(width: w, height: h)
-                                .offset(x: wide ? CGFloat(i) * (w + gap) : 0, y: wide ? 0 : CGFloat(i) * (h + gap))
+                            ZStack(alignment: .topLeading) {
+                                ForEach(visible.indices, id: \.self) { i in
+                                    let provider = visible[i]
+                                    QuotaProvider(p: provider, options: options, single: single)
+                                        .id(provider["id"].string + "-\(i)")
+                                        .frame(width: w, height: h)
+                                        .offset(x: wide ? CGFloat(i) * (w + gap) : 0, y: wide ? 0 : CGFloat(i) * (h + gap))
+                                }
+                            }
+                            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                         }
                     }
-                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -502,6 +516,7 @@ struct QuotaCard: View {
 private struct QuotaProvider: View {
     let p, options: Value
     let single: Bool
+    @Environment(\.panelReadingWidth) private var readingWidth
     @Environment(\.dinggaoStage) private var stage
 
     private static let sameDayFormatter: DateFormatter = {
@@ -525,6 +540,49 @@ private struct QuotaProvider: View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         let now = Date()
 
+        Group {
+            if readingWidth != nil {
+                VStack(alignment: .leading, spacing: 10) {
+                    let name = p["name"].string.or(p["id"].string)
+                    HStack {
+                        Image(systemName: symbolName).foregroundColor(stage.focalAccent)
+                        Text(name).foregroundColor(stage.inkPrimary)
+                    }
+                    .font(.headline)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(name)
+                    let plan = p["plan"].string
+                    let age = p["updatedAt"].double.map { DinggaoQuotaFormat.relativeAge(now.timeIntervalSince1970 - $0 / 1000) }
+                    let subtitle = joined(plan.lowercased() == name.lowercased() ? "" : plan, age ?? "")
+                    if !subtitle.isEmpty { Text(subtitle).font(.caption).foregroundColor(stage.inkSecondary) }
+                    if limits.isEmpty && p["error"].string.isEmpty { CardEmpty("暂无数据") }
+                    horizontalMeters(limits, now: now)
+                    if !single && options["sessionDetails"].bool(true) && p["codex"] != .null {
+                        DinggaoCodexSessionFooter(codex: p["codex"])
+                    }
+                    if !p["extra"].string.isEmpty {
+                        Text(p["extra"].string).font(.caption).foregroundColor(stage.inkSecondary)
+                    }
+                    if !p["error"].string.isEmpty {
+                        Text(p["error"].string).font(.caption).foregroundColor(stage.danger)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+            } else {
+                gridProvider(limits: limits, horizontal: horizontal, symbolName: symbolName, now: now)
+            }
+        }
+        .background(shape.fill(stage.surface))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(stage.hairline, lineWidth: 0.85))
+        .shadow(
+            color: (stage.isDark || stage.noShadows) ? .clear : Color(panelHex: "0F172A").opacity(0.045),
+            radius: 8, x: 0, y: 2
+        )
+    }
+
+    private func gridProvider(limits: [Value], horizontal: Bool, symbolName: String, now: Date) -> some View {
         GeometryReader { geo in
             let hPad: CGFloat = min(18, max(12, geo.size.width * 0.036))
             let vPad: CGFloat = min(16, max(11, geo.size.height * 0.032))
@@ -534,6 +592,7 @@ private struct QuotaProvider: View {
                 // Provider Architectural Header (Monochrome SF Symbol emblem + bold title + clean plan badge + Chinese age)
                 HStack(spacing: 9) {
                     Image(systemName: symbolName)
+                        .accessibilityHidden(true)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(stage.focalAccent)
                         .frame(width: 28, height: 28)
@@ -617,13 +676,6 @@ private struct QuotaProvider: View {
             .padding(.horizontal, hPad)
             .padding(.vertical, vPad)
         }
-        .background(shape.fill(stage.surface))
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(stage.hairline, lineWidth: 0.85))
-        .shadow(
-            color: (stage.isDark || stage.noShadows) ? .clear : Color(panelHex: "0F172A").opacity(0.045),
-            radius: 8, x: 0, y: 2
-        )
     }
 
     private func radialDials(_ limits: [Value], now: Date, cardSize: CGSize) -> some View {
@@ -674,7 +726,7 @@ private struct QuotaProvider: View {
     }
 
     private func horizontalMeters(_ limits: [Value], now: Date) -> some View {
-        ScrollView(.vertical, showsIndicators: false) {
+        PanelList {
             VStack(spacing: 10) {
                 ForEach(limits.indices, id: \.self) { i in
                     let info = evaluateLimit(limits[i], now: now)

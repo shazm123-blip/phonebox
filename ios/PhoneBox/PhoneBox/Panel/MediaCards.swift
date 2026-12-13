@@ -97,6 +97,7 @@ struct VolumeBar: View {
                     .monospacedDigit()
                     .foregroundColor(stage.inkSecondary)
                     .frame(width: 34, alignment: .trailing)
+                    .accessibilityHidden(true)
             }
         }
     }
@@ -107,6 +108,7 @@ private struct MediaVolume: View {
     @ObservedObject var feed: PanelFeed
     let path: String
     let showNumber: Bool
+    @Environment(\.panelReadingWidth) private var readingWidth
     @Environment(\.dinggaoStage) private var stage
 
     var body: some View {
@@ -128,10 +130,12 @@ private struct MediaVolume: View {
 
             if showNumber, let vol = feed.value["volume"].double {
                 Text("\(Int(vol.rounded()))")
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .panelFont(size: 11.5, weight: .medium, design: .monospaced)
                     .monospacedDigit()
                     .foregroundColor(stage.inkSecondary)
-                    .frame(width: 24, alignment: .trailing)
+                    .frame(width: readingWidth == nil ? 24 : nil, alignment: .trailing)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityHidden(true)
             }
         }
     }
@@ -143,91 +147,101 @@ struct MediaCard: View {
     let options: Value
     @Environment(\.dinggaoStage) private var stage
 
+    @Environment(\.panelReadingWidth) private var readingWidth
+
     var body: some View {
-        GeometryReader { geo in
-            let hPad: CGFloat = 16
-            let vPad: CGFloat = 16
-            let w = max(1, geo.size.width - hPad * 2)
-            let h = max(1, geo.size.height - vPad * 2)
-            let large = w >= 420 && h >= 260
-            let duration = feed.value["durMs"].double ?? 0
-            let playing = feed.value["playing"].bool()
-            let perApp = options["volume"].bool()
-            let showSeek = h > 165 && duration > 0
-            let showInlineVolume = w >= 330
-            let showStackedVolume = !showInlineVolume && h >= 250
+        Group {
+            if let width = readingWidth {
+                player(width: width, height: nil)
+            } else {
+                GeometryReader { geo in player(width: geo.size.width, height: geo.size.height) }
+            }
+        }
+        .buttonStyle(.plain)
+    }
 
-            VStack(spacing: large ? 12 : 8) {
-                if h > 110 {
-                    track(width: w, height: h, large: large, showSeek: showSeek, playing: playing)
-                        .frame(maxHeight: .infinity)
-                }
+    private func player(width: CGFloat, height: CGFloat?) -> some View {
+        let hPad: CGFloat = 16
+        let vPad: CGFloat = 16
+        let w = max(1, width - hPad * 2)
+        let h = max(1, (height ?? 0) - vPad * 2)
+        let large = w >= 420 && h >= 260
+        let duration = feed.value["durMs"].double ?? 0
+        let playing = feed.value["playing"].bool()
+        let perApp = options["volume"].bool()
+        let showSeek = (height == nil || h > 165) && duration > 0
+        let showInlineVolume = height != nil && w >= 330
+        let showStackedVolume = !showInlineVolume && (height == nil || h >= 250)
 
-                if showSeek {
-                    TimelineView(.periodic(from: .now, by: playing ? 1 : 60)) { clock in
-                        DinggaoVernierSeekBar(
-                            positionMs: position(clock.date),
-                            durationMs: duration,
-                            canSeek: feed.value["canSeek"].bool(true)
-                        ) { targetMs in
-                            model.send("media/seek?ms=\(targetMs)")
-                        }
+        return VStack(spacing: large ? 12 : 8) {
+            if height == nil || h > 110 {
+                track(width: w, height: h, large: large, showSeek: showSeek, playing: playing)
+                    .frame(maxHeight: .infinity)
+            }
+
+            if showSeek {
+                TimelineView(.periodic(from: .now, by: playing ? 1 : 60)) { clock in
+                    DinggaoVernierSeekBar(
+                        positionMs: position(clock.date),
+                        durationMs: duration,
+                        canSeek: feed.value["canSeek"].bool(true)
+                    ) { targetMs in
+                        model.send("media/seek?ms=\(targetMs)")
                     }
                 }
+            }
 
+            HStack(spacing: large ? 8 : 4) {
                 HStack(spacing: large ? 8 : 4) {
-                    HStack(spacing: large ? 8 : 4) {
-                        DinggaoTransportIconButton(symbolName: "backward.end.fill", label: "上一首", large: large) {
-                            model.send("media/prev")
-                        }
+                    DinggaoTransportIconButton(symbolName: "backward.end.fill", label: "上一首", large: large) {
+                        model.send("media/prev")
+                    }
 
-                        TimelineView(.periodic(from: .now, by: playing ? 1 : 60)) { clock in
-                            let frac = duration > 0 ? min(1, max(0, position(clock.date) / duration)) : 0
-                            DinggaoPlayPauseMorphButton(
-                                playing: playing,
-                                size: large ? 56 : 52,
-                                progress: frac,
-                                suppressShadow: model.display["noShadows"].bool()
-                            ) {
-                                model.send("media/playpause")
-                            }
-                        }
-
-                        DinggaoTransportIconButton(symbolName: "forward.end.fill", label: "下一首", large: large) {
-                            model.send("media/next")
+                    TimelineView(.periodic(from: .now, by: playing ? 1 : 60)) { clock in
+                        let frac = duration > 0 ? min(1, max(0, position(clock.date) / duration)) : 0
+                        DinggaoPlayPauseMorphButton(
+                            playing: playing,
+                            size: large ? 56 : 52,
+                            progress: frac,
+                            suppressShadow: model.display["noShadows"].bool()
+                        ) {
+                            model.send("media/playpause")
                         }
                     }
 
-                    if showInlineVolume {
-                        Rectangle()
-                            .fill(stage.hairline)
-                            .frame(width: 1, height: 22)
-                            .padding(.horizontal, 4)
-                            .accessibilityHidden(true)
-
-                        MediaVolume(
-                            model: model,
-                            feed: model.feed(perApp ? "mediaAudio" : "audio"),
-                            path: perApp ? "media/volume" : "volume",
-                            showNumber: w >= 390
-                        )
+                    DinggaoTransportIconButton(symbolName: "forward.end.fill", label: "下一首", large: large) {
+                        model.send("media/next")
                     }
                 }
 
-                if showStackedVolume {
+                if showInlineVolume {
+                    Rectangle()
+                        .fill(stage.hairline)
+                        .frame(width: 1, height: 22)
+                        .padding(.horizontal, 4)
+                        .accessibilityHidden(true)
+
                     MediaVolume(
                         model: model,
                         feed: model.feed(perApp ? "mediaAudio" : "audio"),
                         path: perApp ? "media/volume" : "volume",
-                        showNumber: true
+                        showNumber: w >= 390
                     )
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, hPad)
-            .padding(.vertical, vPad)
+
+            if showStackedVolume {
+                MediaVolume(
+                    model: model,
+                    feed: model.feed(perApp ? "mediaAudio" : "audio"),
+                    path: perApp ? "media/volume" : "volume",
+                    showNumber: true
+                )
+            }
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, hPad)
+        .padding(.vertical, vPad)
     }
 
     private func position(_ date: Date) -> Double {
@@ -286,21 +300,27 @@ struct MediaCard: View {
                     DinggaoMicroEqualizer(playing: playing)
                 }
 
-                TrackTitle(
-                    title: m["title"].string.or("暂无播放内容"),
-                    pointSize: titlePt,
-                    centered: centered,
-                    availableWidth: textWidth,
-                    inkPrimaryHex: stage.resolution.inkPrimaryHex
-                )
-                .equatable()
+                if readingWidth != nil {
+                    Text(m["title"].string.or("暂无播放内容")).font(.headline)
+                    let subtitle = m.first("artist", "album")
+                    if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundColor(stage.inkSecondary) }
+                } else {
+                    TrackTitle(
+                        title: m["title"].string.or("暂无播放内容"),
+                        pointSize: titlePt,
+                        centered: centered,
+                        availableWidth: textWidth,
+                        inkPrimaryHex: stage.resolution.inkPrimaryHex
+                    )
+                    .equatable()
 
-                let subtitle = m.first("artist", "album")
-                if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: artistPt, weight: .regular))
-                        .foregroundColor(stage.inkSecondary)
-                        .lineLimit(1)
+                    let subtitle = m.first("artist", "album")
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: artistPt, weight: .regular))
+                            .foregroundColor(stage.inkSecondary)
+                            .lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
@@ -311,9 +331,9 @@ struct MediaCard: View {
     private func sourcePill(appName: String, multiplePlayers: Bool) -> some View {
         let label = HStack(spacing: 4) {
             Text(appName)
-                .font(.system(size: 12, weight: .semibold))
+                .font(readingWidth == nil ? .system(size: 12, weight: .semibold) : .caption.weight(.semibold))
                 .foregroundColor(stage.inkSecondary)
-                .lineLimit(1)
+                .lineLimit(readingWidth == nil ? 1 : nil)
             if multiplePlayers {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 11, weight: .semibold))

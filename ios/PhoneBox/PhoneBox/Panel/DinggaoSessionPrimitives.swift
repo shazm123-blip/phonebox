@@ -12,6 +12,7 @@ import UIKit
 /// - Idle / completed / stopped: crisp recessed `Agent Tool-Call Trace` archive row with full
 ///   WCAG AA contrast (no `.opacity(0.62)` washout) and `>= 52 pt` touch height.
 struct DinggaoSessionRowCard: View {
+    @Environment(\.panelReadingWidth) private var readingWidth
     let session: Value
     let now: Date
     var animationsEnabled: Bool = true
@@ -84,74 +85,28 @@ struct DinggaoSessionRowCard: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                // Left: Pure vector SF Symbol tool badge + live optical status indicator
-                toolBadge(active: active)
-
-                // Center: Title + Status Badge + Monospaced Trace Subtitle
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(displayTitle)
-                            .font(.system(size: active ? 13.5 : 13, weight: .semibold))
-                            .foregroundColor(stage.inkPrimary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-
-                        if active {
-                            statusPill
-                        }
+            if readingWidth != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        toolBadge(active: active)
+                        Text(displayTitle).font(.headline).foregroundColor(stage.inkPrimary)
                     }
-
+                    Text(status.chineseLabel).font(.callout.weight(.semibold)).foregroundColor(accentColor)
                     if !subtitleText.isEmpty {
-                        Text(subtitleText)
-                            .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                            .foregroundColor(stage.inkSecondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                        Text(subtitleText).font(.caption).foregroundColor(stage.inkSecondary)
                     }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                // Right: Elapsed time + context % (if active) + chevron
-                VStack(alignment: .trailing, spacing: 2) {
-                    if let elapsedText {
-                        Text(elapsedText)
-                            .font(.system(size: 11.5, weight: active ? .semibold : .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(active ? accentColor : stage.inkTertiary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
+                    if let elapsedText { Text(elapsedText).font(.caption).foregroundColor(stage.inkSecondary) }
                     if let fill = contextFill {
-                        HStack(spacing: 3) {
-                            if fill >= 0.90 {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(stage.danger)
-                            }
-                            Text("CTX \(Int((fill * 100).rounded()))%")
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundColor(
-                                    fill >= 0.90
-                                        ? stage.danger
-                                        : stage.inkTertiary
-                                )
-                        }
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        Text("上下文占用 \(Int((fill * 100).rounded()))%")
+                            .font(.caption).foregroundColor(fill >= 0.90 ? stage.danger : stage.inkSecondary)
                     }
                 }
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(stage.inkTertiary)
-                    .accessibilityHidden(true)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+            } else {
+                compactRow(active: active)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, active ? 11 : 9)
-            .frame(minHeight: active ? 58 : 50)
 
             // Bottom razor-slim Context Window Meter Hairline (3 pt)
             if let fill = contextFill {
@@ -262,6 +217,77 @@ struct DinggaoSessionRowCard: View {
         }
     }
 
+    private func compactRow(active: Bool) -> some View {
+        HStack(spacing: 10) {
+            // Left: Pure vector SF Symbol tool badge + live optical status indicator
+            toolBadge(active: active)
+
+            // Center: Title + Status Badge + Monospaced Trace Subtitle
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(displayTitle)
+                        .font(.system(size: active ? 13.5 : 13, weight: .semibold))
+                        .foregroundColor(stage.inkPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+
+                    if active {
+                        statusPill
+                    }
+                }
+
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
+                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                        .foregroundColor(stage.inkSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            // Right: Elapsed time + context % (if active) + chevron
+            VStack(alignment: .trailing, spacing: 2) {
+                if let elapsedText {
+                    Text(elapsedText)
+                        .font(.system(size: 11.5, weight: active ? .semibold : .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(active ? accentColor : stage.inkTertiary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                if let fill = contextFill {
+                    HStack(spacing: 3) {
+                        if fill >= 0.90 {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(stage.danger)
+                        }
+                        Text("CTX \(Int((fill * 100).rounded()))%")
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(
+                                fill >= 0.90
+                                    ? stage.danger
+                                    : stage.inkTertiary
+                            )
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(stage.inkTertiary)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, active ? 11 : 9)
+        .frame(minHeight: active ? 58 : 50)
+    }
+
     private var statusPill: some View {
         HStack(spacing: 4) {
             Image(systemName: status.symbolName)
@@ -300,30 +326,34 @@ struct DinggaoSessionsHeader: View {
     var failedCount: Int = 0
     let idleCount: Int
 
+    @Environment(\.panelReadingWidth) private var readingWidth
     @Environment(\.dinggaoStage) private var stage
 
     var body: some View {
-        HStack(spacing: 8) {
+        PanelRow(spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "terminal")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .accessibilityHidden(true)
+                    .panelFont(size: 11.5, weight: .semibold)
                     .foregroundColor(stage.focalAccent)
                 Text("AI 会话")
-                    .font(.system(size: 13, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .panelFont(size: 13, weight: .semibold)
                     .foregroundColor(stage.inkPrimary)
-                    .lineLimit(1)
+                    .lineLimit(readingWidth == nil ? 1 : nil)
             }
 
-            Spacer(minLength: 4)
+            if readingWidth == nil { Spacer(minLength: 4) }
 
             if waitingCount > 0 {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.bubble.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .accessibilityHidden(true)
+                        .panelFont(size: 11, weight: .semibold)
                     Text("\(waitingCount) 待审批")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .panelFont(size: 11, weight: .semibold, design: .monospaced)
                         .monospacedDigit()
-                        .lineLimit(1)
+                        .lineLimit(readingWidth == nil ? 1 : nil)
                 }
                 .foregroundColor(stage.danger)
                 .padding(.horizontal, 8)
@@ -336,17 +366,18 @@ struct DinggaoSessionsHeader: View {
                     Capsule(style: .continuous)
                         .strokeBorder(stage.danger.opacity(0.34), lineWidth: 0.75)
                 )
-                .fixedSize(horizontal: true, vertical: false)
+                .fixedSize(horizontal: readingWidth == nil, vertical: false)
             }
 
             if failedCount > 0 {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .accessibilityHidden(true)
+                        .panelFont(size: 11, weight: .semibold)
                     Text("\(failedCount) 失败")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .panelFont(size: 11, weight: .semibold, design: .monospaced)
                         .monospacedDigit()
-                        .lineLimit(1)
+                        .lineLimit(readingWidth == nil ? 1 : nil)
                 }
                 .foregroundColor(stage.danger)
                 .padding(.horizontal, 8)
@@ -359,7 +390,7 @@ struct DinggaoSessionsHeader: View {
                     Capsule(style: .continuous)
                         .strokeBorder(stage.danger.opacity(0.34), lineWidth: 0.75)
                 )
-                .fixedSize(horizontal: true, vertical: false)
+                .fixedSize(horizontal: readingWidth == nil, vertical: false)
             }
 
             let summaryParts = [
@@ -368,11 +399,11 @@ struct DinggaoSessionsHeader: View {
             ].compactMap { $0 }
             if !summaryParts.isEmpty {
                 Text(summaryParts.joined(separator: " · "))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .panelFont(size: 11, weight: .medium, design: .monospaced)
                     .monospacedDigit()
                     .foregroundColor(stage.inkTertiary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .lineLimit(readingWidth == nil ? 1 : nil)
+                    .fixedSize(horizontal: readingWidth == nil, vertical: false)
             }
         }
     }

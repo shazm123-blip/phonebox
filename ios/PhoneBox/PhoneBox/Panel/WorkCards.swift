@@ -49,7 +49,7 @@ struct WorkCard: View {
                 CardEmpty("没有活跃会话", "terminal")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
+                PanelList {
                     VStack(alignment: .leading, spacing: 8) {
                         if !activeSessions.isEmpty {
                             let activeColumns = listOnly
@@ -140,7 +140,7 @@ struct WorkCard: View {
                 CardEmpty("请在电脑上连接 GitHub", "arrow.triangle.branch")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
+                PanelList {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         githubSection(
                             title: "待审查请求",
@@ -299,6 +299,7 @@ struct ProcessCard: View {
     let model: PanelModel
     let allowKill: Bool
     @Environment(\.dinggaoStage) private var stage
+    @Environment(\.panelReadingWidth) private var readingWidth
     @State private var group = ""
     @State private var byMemory = false
 
@@ -320,26 +321,30 @@ struct ProcessCard: View {
 
         VStack(alignment: .leading, spacing: 10) {
             // Architectural Header + Tactile 60fps Sliding Sort Pill (CPU / 内存)
-            HStack(spacing: 10) {
+            PanelRow(spacing: 10) {
                 HStack(spacing: 6) {
                     Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .accessibilityHidden(true)
+                        .panelFont(size: 11.5, weight: .semibold)
                         .foregroundColor(stage.focalAccent)
                     Text("进程")
-                        .font(.system(size: 13, weight: .semibold))
+                        .panelFont(size: 13, weight: .semibold)
                         .foregroundColor(stage.inkPrimary)
                 }
+
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("进程")
 
                 if !rows.isEmpty {
                     let badgeText = totalCount > 0 ? "\(rows.count) 组 · \(totalCount) 进程" : "\(rows.count) 组"
                     Text(badgeText)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .panelFont(size: 11, weight: .medium, design: .monospaced)
                         .monospacedDigit()
                         .foregroundColor(stage.inkTertiary)
-                        .lineLimit(1)
+                        .lineLimit(readingWidth == nil ? 1 : nil)
                 }
 
-                Spacer(minLength: 4)
+                if readingWidth == nil { Spacer(minLength: 4) }
 
                 DinggaoProcessSortSegment(byMemory: $byMemory)
             }
@@ -353,8 +358,8 @@ struct ProcessCard: View {
                 DinggaoProcessBreakdownBar(segments: segments, byMemory: byMemory)
 
                 // Adaptive 2-Column Precision Process Row Cards (>= 54 pt touch targets)
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 10)], spacing: 8) {
+                PanelList {
+                    LazyVGrid(columns: [GridItem(readingWidth == nil ? .adaptive(minimum: 340) : .flexible(), spacing: 10)], spacing: 8) {
                         ForEach(rows.indices, id: \.self) { i in
                             let row = rows[i]
                             Button {

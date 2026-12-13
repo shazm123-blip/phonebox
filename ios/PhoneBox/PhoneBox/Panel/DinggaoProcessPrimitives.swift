@@ -8,6 +8,7 @@ struct DinggaoProcessSortSegment: View {
     @Binding var byMemory: Bool
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.panelReadingWidth) private var readingWidth
     @Namespace private var pillNamespace
 
     var body: some View {
@@ -16,12 +17,12 @@ struct DinggaoProcessSortSegment: View {
             segmentButton(title: "内存", symbol: "memorychip", isMemory: true)
         }
         .padding(.horizontal, 4)
-        .frame(height: 44)
+        .frame(minHeight: 44)
         .background {
             Capsule(style: .continuous)
                 .fill(stage.insetSurface)
                 .overlay(Capsule(style: .continuous).strokeBorder(stage.hairline, lineWidth: 0.8))
-                .frame(height: 32)
+                .frame(height: readingWidth == nil ? 32 : nil)
                 .allowsHitTesting(false)
         }
         .buttonStyle(.plain)
@@ -40,16 +41,19 @@ struct DinggaoProcessSortSegment: View {
             }
         } label: {
             HStack(spacing: 4.5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(selected ? stage.focalAccent : stage.inkTertiary)
+                if readingWidth == nil {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(selected ? stage.focalAccent : stage.inkTertiary)
+                }
                 Text(title)
-                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                    .panelFont(size: 11.5, weight: selected ? .semibold : .medium)
                     .foregroundColor(selected ? stage.inkPrimary : stage.inkSecondary)
             }
             .padding(.horizontal, 12)
             .frame(minWidth: 64)
-            .frame(height: 26)
+            .padding(.vertical, readingWidth == nil ? 0 : 6)
+            .frame(minHeight: 26)
             .background {
                 if selected {
                     Capsule(style: .continuous)
@@ -77,6 +81,7 @@ struct DinggaoProcessSortSegment: View {
 
 /// Monochrome-graded Top-4 `Storage Breakdown Bar` summarizing CPU or RAM distribution across processes.
 struct DinggaoProcessBreakdownBar: View {
+    @Environment(\.panelReadingWidth) private var readingWidth
     let segments: [DinggaoProcessBreakdown.Segment]
     let byMemory: Bool
 
@@ -91,6 +96,25 @@ struct DinggaoProcessBreakdownBar: View {
         case 1: return stage.isDark ? Color(panelHex: "2563EB") : Color(panelHex: "1D4ED8").opacity(0.75)
         case 2: return stage.focalAccent.opacity(stage.isDark ? 0.48 : 0.45)
         default: return stage.inkSecondary.opacity(stage.isDark ? 0.46 : 0.38)
+        }
+    }
+
+    private var legend: some View {
+        ForEach(segments.indices, id: \.self) { i in
+            let seg = segments[i]
+            HStack(spacing: 5) {
+                Circle().fill(segmentColor(at: i, isOther: seg.isOther)).frame(width: 6, height: 6)
+                PanelRow(spacing: 5) {
+                    Text(seg.name)
+                        .panelFont(size: 11, weight: .medium)
+                        .foregroundColor(seg.isOther ? stage.inkTertiary : stage.inkSecondary)
+                    Text(byMemory ? DinggaoProcessFormat.memory(mb: seg.value) : DinggaoProcessFormat.cpu(seg.value))
+                        .panelFont(size: 11, weight: .semibold, design: .monospaced)
+                        .monospacedDigit()
+                        .foregroundColor(seg.isOther ? stage.inkTertiary : stage.inkPrimary)
+                }
+            }
+            .fixedSize(horizontal: readingWidth == nil, vertical: true)
         }
     }
 
@@ -115,34 +139,14 @@ struct DinggaoProcessBreakdownBar: View {
                 }
                 .frame(height: 7)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
-                        ForEach(segments.indices, id: \.self) { i in
-                            let seg = segments[i]
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(segmentColor(at: i, isOther: seg.isOther))
-                                    .frame(width: 6, height: 6)
-                                Text(seg.name)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(seg.isOther ? stage.inkTertiary : stage.inkSecondary)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                Text(
-                                    byMemory
-                                        ? DinggaoProcessFormat.memory(mb: seg.value)
-                                        : DinggaoProcessFormat.cpu(seg.value)
-                                )
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundColor(seg.isOther ? stage.inkTertiary : stage.inkPrimary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            }
-                        }
+                if readingWidth != nil {
+                    VStack(alignment: .leading, spacing: 10) { legend }
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) { legend }
                     }
+                    .reservesPanelDrag()
                 }
-                .reservesPanelDrag()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -189,78 +193,102 @@ struct DinggaoProcessRowCard: View {
         return min(1.0, max(0.0, activeVal / denom))
     }
 
+    @Environment(\.panelReadingWidth) private var readingWidth
+
+    private func compactRow(accent: Color) -> some View {
+        HStack(spacing: 10) {
+            // Rank index (natural numeral without zero-padding cliché)
+            Text("\(rank)")
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(rank <= 3 ? accent : stage.inkTertiary)
+                .frame(width: 20, alignment: .leading)
+
+            // Process title + quiet mono instance count & lock badge
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(stage.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if count > 1 {
+                    Text("×\(count)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(stage.inkTertiary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                if locked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(stage.inkTertiary)
+                        .accessibilityLabel("系统受保护")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            // Aligned CPU + RAM metrics (active sort dimension highlighted)
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    if highCPU {
+                        Image(systemName: "flame.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(stage.danger)
+                    }
+                    Text(DinggaoProcessFormat.cpu(cpu))
+                        .font(.system(size: 12.5, weight: byMemory ? .medium : .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(highCPU ? stage.danger : (byMemory ? stage.inkSecondary : stage.accentPillForeground))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .frame(minWidth: 48, alignment: .trailing)
+
+                Text(DinggaoProcessFormat.memory(mb: memMb))
+                    .font(.system(size: 12.5, weight: byMemory ? .semibold : .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(byMemory ? stage.accentPillForeground : stage.inkSecondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 58, alignment: .trailing)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(stage.inkTertiary)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(minHeight: 50)
+    }
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let accent = highCPU ? stage.danger : stage.accentPillForeground
 
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                // Rank index (natural numeral without zero-padding cliché)
-                Text("\(rank)")
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundColor(rank <= 3 ? accent : stage.inkTertiary)
-                    .frame(width: 20, alignment: .leading)
-
-                // Process title + quiet mono instance count & lock badge
-                HStack(spacing: 6) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(stage.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    if count > 1 {
-                        Text("×\(count)")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(stage.inkTertiary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    if locked {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(stage.inkTertiary)
-                            .accessibilityLabel("系统受保护")
-                    }
+            if readingWidth != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("\(rank)").foregroundColor(accent)
+                        Text(title).foregroundColor(stage.inkPrimary)
+                        if locked { Image(systemName: "lock.fill").accessibilityLabel("系统受保护") }
+                    }.font(.headline)
+                    if count > 1 { Text("\(count) 个进程").font(.caption) }
+                    Text("CPU \(DinggaoProcessFormat.cpu(cpu))")
+                        .foregroundColor(highCPU ? stage.danger : (byMemory ? stage.inkSecondary : accent))
+                    Text("内存 \(DinggaoProcessFormat.memory(mb: memMb))")
+                        .foregroundColor(byMemory ? accent : stage.inkSecondary)
                 }
+                .font(.callout).monospacedDigit().multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-                // Aligned CPU + RAM metrics (active sort dimension highlighted)
-                HStack(spacing: 10) {
-                    HStack(spacing: 4) {
-                        if highCPU {
-                            Image(systemName: "flame.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(stage.danger)
-                        }
-                        Text(DinggaoProcessFormat.cpu(cpu))
-                            .font(.system(size: 12.5, weight: byMemory ? .medium : .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(highCPU ? stage.danger : (byMemory ? stage.inkSecondary : stage.accentPillForeground))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .frame(minWidth: 48, alignment: .trailing)
-
-                    Text(DinggaoProcessFormat.memory(mb: memMb))
-                        .font(.system(size: 12.5, weight: byMemory ? .semibold : .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundColor(byMemory ? stage.accentPillForeground : stage.inkSecondary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .frame(minWidth: 58, alignment: .trailing)
-                }
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(stage.inkTertiary)
-                    .accessibilityHidden(true)
+                .padding(12)
+            } else {
+                compactRow(accent: accent)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(minHeight: 50)
 
             // Bottom relative load hairline
             GeometryReader { geo in

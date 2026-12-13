@@ -514,6 +514,8 @@ struct DinggaoQuotaCapMeterRow: View {
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @Environment(\.panelReadingWidth) private var readingWidth
+
     var body: some View {
         let clampedPct = min(100, max(0, percent ?? 0))
         let tint = severity.tintColor(in: stage)
@@ -522,26 +524,25 @@ struct DinggaoQuotaCapMeterRow: View {
 
         VStack(alignment: .leading, spacing: 8) {
             // Top row: Limit name + alert-only badge + bold tabular percentage
-            HStack(spacing: 8) {
+            PanelRow(spacing: 8) {
                 Text(label)
-                    .font(.system(size: 13, weight: .semibold))
+                    .panelFont(size: 13, weight: .semibold)
                     .foregroundColor(stage.inkPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .lineLimit(readingWidth == nil ? 1 : nil)
 
-                Spacer(minLength: 4)
+                if readingWidth == nil { Spacer(minLength: 4) }
 
                 if isAlert && !statusText.isEmpty {
                     HStack(spacing: 4) {
                         if let sym = severity.symbolName {
                             Image(systemName: sym)
-                                .font(.system(size: 11, weight: .semibold))
+                                .panelFont(size: 11, weight: .semibold)
                                 .foregroundColor(tint)
                         }
                         Text(statusText)
-                            .font(.system(size: 11, weight: .semibold))
+                            .panelFont(size: 11, weight: .semibold)
                             .foregroundColor(tint)
-                            .lineLimit(1)
+                            .lineLimit(readingWidth == nil ? 1 : nil)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2)
@@ -556,7 +557,7 @@ struct DinggaoQuotaCapMeterRow: View {
                 }
 
                 Text(percent == nil ? "—" : Self.formatPercent(clampedPct) + "%")
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .panelFont(size: 14, weight: .semibold, design: .monospaced)
                     .monospacedDigit()
                     .foregroundColor(isAlert ? tint : stage.inkPrimary)
                     .frame(minWidth: 44, alignment: .trailing)
@@ -573,7 +574,7 @@ struct DinggaoQuotaCapMeterRow: View {
             .frame(height: 16)
 
             // Bottom meta row: Reset schedule + remaining capacity
-            HStack(spacing: 8) {
+            PanelRow(spacing: 8) {
                 let resetDisplay: String = {
                     if !isAlert && !statusText.isEmpty && !resetLine.isEmpty {
                         return "\(statusText) · \(resetLine)"
@@ -584,20 +585,19 @@ struct DinggaoQuotaCapMeterRow: View {
                     return "窗口未开始计时"
                 }()
                 Text(resetDisplay)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .panelFont(size: 11, weight: .medium, design: .monospaced)
                     .monospacedDigit()
                     .foregroundColor(stage.inkSecondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .lineLimit(readingWidth == nil ? 1 : nil)
 
-                Spacer(minLength: 4)
+                if readingWidth == nil { Spacer(minLength: 4) }
 
                 if percent != nil {
                     Text(String(format: "剩余 %.0f%%", max(0, 100 - clampedPct)))
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .panelFont(size: 11, weight: .medium, design: .monospaced)
                         .monospacedDigit()
                         .foregroundColor(stage.inkTertiary)
-                        .lineLimit(1)
+                        .lineLimit(readingWidth == nil ? 1 : nil)
                 }
             }
         }
@@ -876,6 +876,8 @@ struct DinggaoCodexSessionFooter: View {
     let codex: Value
     @Environment(\.dinggaoStage) private var stage
 
+    @Environment(\.panelReadingWidth) private var readingWidth
+
     var body: some View {
         let model = codex["model"].string
         let effort = codex["effort"].string
@@ -890,29 +892,29 @@ struct DinggaoCodexSessionFooter: View {
                     .fill(stage.hairline)
                     .frame(height: 0.75)
 
-                HStack(spacing: 8) {
+                PanelRow(spacing: 8) {
                     if !model.isEmpty {
                         HStack(spacing: 5) {
                             Text(model)
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .panelFont(size: 11.5, weight: .semibold, design: .monospaced)
                                 .foregroundColor(stage.inkPrimary)
                             if !effort.isEmpty {
                                 Text(effort)
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .panelFont(size: 11, weight: .medium, design: .monospaced)
                                     .foregroundColor(stage.inkTertiary)
                             }
                         }
-                        .lineLimit(1)
+                        .lineLimit(readingWidth == nil ? 1 : nil)
                     }
 
-                    Spacer(minLength: 4)
+                    if readingWidth == nil { Spacer(minLength: 4) }
 
                     if let total {
                         Text("会话 \(DinggaoQuotaFormat.tokens(total))")
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .panelFont(size: 11.5, weight: .semibold, design: .monospaced)
                             .monospacedDigit()
                             .foregroundColor(stage.inkSecondary)
-                            .lineLimit(1)
+                            .lineLimit(readingWidth == nil ? 1 : nil)
                     }
                 }
 
@@ -920,12 +922,12 @@ struct DinggaoCodexSessionFooter: View {
                 if let lastInput, contextWin > 0 {
                     let frac = min(1.0, max(0.0, lastInput / contextWin))
                     let pct = Int((frac * 100).rounded())
-                    HStack(spacing: 8) {
+                    PanelRow(spacing: 8) {
                         Text("上下文")
-                            .font(.system(size: 11, weight: .medium))
+                            .panelFont(size: 11, weight: .medium)
                             .foregroundColor(stage.inkSecondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .lineLimit(readingWidth == nil ? 1 : nil)
+                            .fixedSize(horizontal: readingWidth == nil, vertical: false)
 
                         GeometryReader { geo in
                             let w = max(1, geo.size.width)
@@ -950,11 +952,11 @@ struct DinggaoCodexSessionFooter: View {
                         .frame(height: 6)
 
                         Text("\(DinggaoQuotaFormat.tokens(lastInput))/\(DinggaoQuotaFormat.tokens(contextWin)) · \(pct)%")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .panelFont(size: 11, weight: .medium, design: .monospaced)
                             .monospacedDigit()
                             .foregroundColor(stage.inkSecondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .lineLimit(readingWidth == nil ? 1 : nil)
+                            .fixedSize(horizontal: readingWidth == nil, vertical: false)
                     }
                 }
 
@@ -962,11 +964,10 @@ struct DinggaoCodexSessionFooter: View {
                     Text(
                         "输入 \(DinggaoQuotaFormat.tokens(codex["totalInput"].double)) · 缓存 \(DinggaoQuotaFormat.tokens(codex["totalCached"].double)) · 输出 \(DinggaoQuotaFormat.tokens(codex["totalOutput"].double)) · 推理 \(DinggaoQuotaFormat.tokens(codex["totalReasoning"].double))"
                     )
-                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .panelFont(size: 11, weight: .regular, design: .monospaced)
                     .monospacedDigit()
                     .foregroundColor(stage.inkTertiary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .lineLimit(readingWidth == nil ? 1 : nil)
                 }
             }
             .padding(.top, 8)

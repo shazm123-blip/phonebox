@@ -15,6 +15,7 @@ struct DinggaoMorphPaginationDock: View {
     var availableWidth: CGFloat = 1024
 
     @Environment(\.dinggaoStage) private var stage
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var activeIndex: Int {
@@ -27,7 +28,7 @@ struct DinggaoMorphPaginationDock: View {
 
     var body: some View {
         let showDots = model.pages.count > 1
-        let showRotation = model.display["rotationEnabled"].bool()
+        let showRotation = model.display["rotationEnabled"].bool() && !voiceOver
         let isPaused = showRotation && model.paused
         let capsuleShape = Capsule(style: .continuous)
         let fixedChromeWidth: CGFloat =
