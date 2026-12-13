@@ -35,6 +35,8 @@ const TRANSCRIPT_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 pub struct AgentSession {
     pub id: String,
     pub tool: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
     pub name: String,
     pub project: String,
     pub status: String,
@@ -440,7 +442,7 @@ struct MonitorCache {
     sessions: Vec<AgentSession>,
     last_refresh: Option<Instant>,
     last_discovery: Option<Instant>,
-    candidate_files: Vec<PathBuf>,
+    candidate_files: Vec<(PathBuf, String)>,
     codex_meta: HashMap<PathBuf, CodexMetaCache>,
     codex_details: HashMap<PathBuf, CodexDetailsCache>,
     claude_titles: HashMap<PathBuf, TitleCacheEntry>,
@@ -620,6 +622,7 @@ impl SessionMonitor {
             out.push(AgentSession {
                 id: format!("claude:{sid}"),
                 tool: "claude".to_string(),
+                account_key: None,
                 name,
                 project,
                 status: str_prop(&r, "status").unwrap_or("idle").to_string(),
@@ -745,23 +748,30 @@ impl SessionMonitor {
         if g.last_discovery
             .is_none_or(|t| t.elapsed() >= DISCOVERY_TTL)
         {
-            let mut found = Vec::new();
-            // Keep CODEX_HOME (or ~/.codex) first for ties, even when it is currently empty.
-            collect_rollout_files(&self.codex_root, cutoff_ms, &mut found);
-            for root in discovery::cindy_codex_roots(&self.home_dir) {
-                if root != self.codex_root {
-                    collect_rollout_files(&root, cutoff_ms, &mut found);
-                }
+            let cindy = discovery::cindy_codex_roots(&self.home_dir);
+            let mut files = Vec::new();
+            g.candidate_files.clear();
+            // CODEX_HOME can already point into a Cindy account.
+            for root in std::iter::once(&self.codex_root)
+                .chain(cindy.iter().filter(|r| **r != self.codex_root))
+            {
+                let key = if cindy.contains(root) {
+                    discovery::cindy_key(&self.home_dir, root)
+                } else {
+                    "local".to_owned()
+                };
+                collect_rollout_files(root, cutoff_ms, &mut files);
+                g.candidate_files
+                    .extend(files.drain(..).map(|path| (path, key.clone())));
             }
-            g.candidate_files = found;
             g.last_discovery = Some(Instant::now());
         }
 
         let mut active: HashSet<PathBuf> = HashSet::new();
-        let candidates = discovery::newest_first(&g.candidate_files, PathBuf::as_path, cutoff_ms);
+        let candidates = discovery::newest_first(&g.candidate_files, |c| &c.0, cutoff_ms);
         let mut threads = HashSet::new();
         let mut names = HashSet::new();
-        for (modified, path, meta) in candidates {
+        for (modified, (path, account_key), meta) in candidates {
             let mtime_ms = system_time_to_epoch_ms(modified);
             let len = meta.len();
             active.insert(path.clone());
@@ -861,6 +871,7 @@ impl SessionMonitor {
             out.push(AgentSession {
                 id: format!("codex:{fname}"),
                 tool: "codex".to_string(),
+                account_key: Some(account_key),
                 name,
                 project,
                 status: status.to_string(),
@@ -932,6 +943,7 @@ impl SessionMonitor {
                 out.push(AgentSession {
                     id: format!("cursor:{sid}"),
                     tool: "cursor".to_string(),
+                    account_key: None,
                     name: format!("{}-{short_id}", proj_name.to_lowercase()),
                     project: proj_name.clone(),
                     status: if mtime_ms > now_ms - BUSY_WINDOW_MS {

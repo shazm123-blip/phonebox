@@ -160,3 +160,56 @@ public enum DinggaoSessionFormat {
         }
     }
 }
+
+/// An account is scoped to one provider. Older agents omit the key, so their
+/// sessions stay together without implying that they belong to the local login.
+public struct SessionAccountGroup: Identifiable, Sendable {
+    public let id: String
+    public let provider: String
+    public let account: String
+    public let sessions: [PanelValue]
+    public var title: String { account.isEmpty ? provider : provider + " · " + account }
+
+    public static func accountLabel(_ session: PanelValue) -> String {
+        let key = session["accountKey"].string
+        switch key {
+        case "local": return "本机"
+        case "local-ide": return "本机 IDE"
+        case "local-cli": return "本机 CLI"
+        default:
+            let code = key.dropFirst(6)
+            guard key.hasPrefix("cindy-"), code.count == 8, code.allSatisfy(\.isHexDigit) else { return "" }
+            return "Cindy " + code.uppercased()
+        }
+    }
+
+    public static func groups(_ sessions: [PanelValue]) -> [Self] {
+        func rank(_ s: PanelValue) -> Int { DinggaoSessionStatus(rawStatus: s["status"].string).sortRank }
+        let sorted = sessions.sorted {
+            let a = rank($0), b = rank($1)
+            return a == b ? $0["since"].int() > $1["since"].int() : a < b
+        }
+        var order: [String] = []
+        var buckets: [String: [PanelValue]] = [:]
+        for session in sorted {
+            let id = session["tool"].string.lowercased() + ":" + accountLabel(session)
+            if buckets[id] == nil { order.append(id) }
+            buckets[id, default: []].append(session)
+        }
+        return order.compactMap { id in
+            guard let items = buckets[id], let first = items.first else { return nil }
+            let name: String
+            switch first["tool"].string.lowercased() {
+            case "codex": name = "Codex"
+            case "antigravity": name = "Antigravity"
+            case "": name = "其他会话"
+            default: name = first["tool"].string
+            }
+            return Self(id: id, provider: name, account: accountLabel(first), sessions: items)
+        }
+    }
+
+    public var activeCount: Int {
+        sessions.filter { DinggaoSessionStatus(rawStatus: $0["status"].string).isActive }.count
+    }
+}

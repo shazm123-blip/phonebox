@@ -32,6 +32,7 @@ const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 #[derive(Debug, Clone)]
 struct AgyCandidate {
+    account_key: String,
     transcript_path: PathBuf,
     root_path: PathBuf,
     conv_id: String,
@@ -113,10 +114,22 @@ impl AntigravitySessionCache {
         if self.next_discovery.is_none_or(|t| now_inst >= t) {
             let mut found = Vec::new();
             let gemini = home.join(".gemini");
-            collect_candidates(&gemini.join("antigravity"), false, cutoff_ms, &mut found);
-            collect_candidates(&gemini.join("antigravity-cli"), true, cutoff_ms, &mut found);
-            for (root, cli) in discovery::cindy_antigravity_roots(home) {
-                collect_candidates(&root, cli, cutoff_ms, &mut found);
+            collect_candidates(
+                &gemini.join("antigravity"),
+                false,
+                "local-ide",
+                cutoff_ms,
+                &mut found,
+            );
+            collect_candidates(
+                &gemini.join("antigravity-cli"),
+                true,
+                "local-cli",
+                cutoff_ms,
+                &mut found,
+            );
+            for (root, cli, key) in discovery::cindy_antigravity_roots(home) {
+                collect_candidates(&root, cli, &key, cutoff_ms, &mut found);
             }
             self.candidates = found;
             self.next_discovery = Some(now_inst + AGY_DISCOVERY_TTL);
@@ -231,6 +244,7 @@ impl AntigravitySessionCache {
             emitted.push(AgentSession {
                 id: format!("antigravity:{}", cand.conv_id),
                 tool: "antigravity".to_string(),
+                account_key: Some(cand.account_key),
                 name: format!("{}-{short_id}", project.to_lowercase()),
                 project,
                 status: status.to_string(),
@@ -409,7 +423,13 @@ impl AntigravitySessionCache {
     }
 }
 
-fn collect_candidates(root: &Path, is_cli: bool, cutoff_ms: i64, dest: &mut Vec<AgyCandidate>) {
+fn collect_candidates(
+    root: &Path,
+    is_cli: bool,
+    account_key: &str,
+    cutoff_ms: i64,
+    dest: &mut Vec<AgyCandidate>,
+) {
     let brain_dir = root.join("brain");
     if !brain_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return;
@@ -443,6 +463,7 @@ fn collect_candidates(root: &Path, is_cli: bool, cutoff_ms: i64, dest: &mut Vec<
             continue;
         }
         dest.push(AgyCandidate {
+            account_key: account_key.to_owned(),
             transcript_path,
             root_path: root.to_path_buf(),
             conv_id: conv_id.to_string(),

@@ -20,13 +20,9 @@ struct WorkCard: View {
     }
 
     private var sessionsBody: some View {
-        let sessions = feed.value["sessions"].list.sorted { lhs, rhs in
-            let a = DinggaoSessionStatus(rawStatus: lhs["status"].string).sortRank
-            let b = DinggaoSessionStatus(rawStatus: rhs["status"].string).sortRank
-            return a == b ? lhs["since"].int() > rhs["since"].int() : a < b
-        }
-        let activeSessions = sessions.filter { DinggaoSessionStatus(rawStatus: $0["status"].string).isActive }
-        let idleSessions = sessions.filter { !DinggaoSessionStatus(rawStatus: $0["status"].string).isActive }
+        let sessions = feed.value["sessions"].list
+        let groups = SessionAccountGroup.groups(sessions)
+        let idleCount = sessions.count - groups.reduce(0) { $0 + $1.activeCount }
         let waitingCount = sessions.filter { DinggaoSessionStatus(rawStatus: $0["status"].string) == .waiting }.count
         let failedCount = sessions.filter { DinggaoSessionStatus(rawStatus: $0["status"].string) == .failed }.count
         let workingCount = sessions.filter {
@@ -42,7 +38,7 @@ struct WorkCard: View {
                 activeCount: workingCount,
                 waitingCount: waitingCount,
                 failedCount: failedCount,
-                idleCount: idleSessions.count
+                idleCount: idleCount
             )
 
             if sessions.isEmpty {
@@ -51,58 +47,33 @@ struct WorkCard: View {
             } else {
                 PanelList {
                     VStack(alignment: .leading, spacing: 8) {
-                        if !activeSessions.isEmpty {
-                            let activeColumns = listOnly
-                                ? [GridItem(.flexible())]
-                                : [GridItem(.adaptive(minimum: 280), spacing: 8)]
-                            LazyVGrid(columns: activeColumns, spacing: 8) {
-                                ForEach(activeSessions.indices, id: \.self) { i in
-                                    let s = activeSessions[i]
-                                    Button {
-                                        detail = s
-                                    } label: {
-                                        DinggaoSessionRowCard(
-                                            session: s,
-                                            now: now,
-                                            animationsEnabled: animationsEnabled
-                                        )
+                        ForEach(groups) { group in
+                            VStack(alignment: .leading, spacing: 8) {
+                                PanelRow(spacing: 8) {
+                                    Label(group.title, systemImage: group.account.isEmpty ? "terminal" : "person.crop.circle")
+                                        .panelFont(size: 13, weight: .semibold)
+                                        .foregroundColor(stage.inkPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                    Text("\(group.activeCount) 活跃 · \(group.sessions.count) 会话")
+                                        .panelFont(size: 11.5, weight: .medium)
+                                        .monospacedDigit()
+                                        .foregroundColor(stage.inkSecondary)
+                                }
+                                .accessibilityElement(children: .combine)
+                                .accessibilityAddTraits(.isHeader)
+                                let columns = listOnly ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum: 280), spacing: 8)]
+                                LazyVGrid(columns: columns, spacing: 8) {
+                                    ForEach(group.sessions.indices, id: \.self) { i in
+                                        let session = group.sessions[i]
+                                        Button { detail = session } label: {
+                                            DinggaoSessionRowCard(session: session, now: now, animationsEnabled: animationsEnabled)
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
-                        }
-
-                        if !activeSessions.isEmpty && !idleSessions.isEmpty {
-                            HStack(spacing: 8) {
-                                Text("近期空闲")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(stage.inkTertiary)
-                                Rectangle()
-                                    .fill(stage.hairline)
-                                    .frame(height: 0.75)
-                            }
-                            .padding(.top, 4)
-                        }
-
-                        if !idleSessions.isEmpty {
-                            let columns = listOnly
-                                ? [GridItem(.flexible())]
-                                : [GridItem(.adaptive(minimum: 245), spacing: 8)]
-                            LazyVGrid(columns: columns, spacing: 8) {
-                                ForEach(idleSessions.indices, id: \.self) { i in
-                                    let s = idleSessions[i]
-                                    Button {
-                                        detail = s
-                                    } label: {
-                                        DinggaoSessionRowCard(
-                                            session: s,
-                                            now: now,
-                                            animationsEnabled: animationsEnabled
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
+                            .padding(.vertical, 4)
                         }
                     }
                     .padding(.bottom, 2)
@@ -212,6 +183,8 @@ private struct SessionDetail: View {
         let claude = item["tool"].string.lowercased() == "claude"
         CompatNavigation {
             List {
+                let account = SessionAccountGroup.accountLabel(item)
+                if !account.isEmpty { InfoRow("账号", value: account) }
                 if live == nil { Text("此会话已结束或已从列表移除") }
                 ForEach(
                     [

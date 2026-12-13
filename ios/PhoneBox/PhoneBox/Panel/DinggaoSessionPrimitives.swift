@@ -311,6 +311,8 @@ struct DinggaoSessionRowCard: View {
 
     private var accessibilitySummary: String {
         var parts: [String] = [status.chineseLabel]
+        let account = SessionAccountGroup.accountLabel(session)
+        if !account.isEmpty { parts.append(account) }
         if !subtitleText.isEmpty { parts.append(subtitleText) }
         if let elapsedText { parts.append(elapsedText) }
         if let fill = contextFill { parts.append("上下文占用 \(Int((fill * 100).rounded()))%") }

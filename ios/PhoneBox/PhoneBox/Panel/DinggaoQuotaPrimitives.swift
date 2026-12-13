@@ -1073,3 +1073,107 @@ struct DinggaoQuotaProviderBar: View {
         }
     }
 }
+
+// MARK: - Antigravity service windows and independent local session counters
+
+struct AntigravityWindowRow: View {
+    let label: String
+    let percent: Double?
+    let severity: DinggaoQuotaSeverity
+    let elapsed: Double?
+    let status: String
+    let reset: String
+    @Environment(\.dinggaoStage) private var stage
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.panelReadingWidth) private var readingWidth
+
+    var body: some View {
+        let pct = min(100, max(0, percent ?? 0))
+        let tint = severity == .normal ? stage.inkPrimary : severity.tintColor(in: stage)
+        VStack(alignment: .leading, spacing: 4) {
+            PanelRow(spacing: 8) {
+                Text(label).panelFont(size: 13, weight: .medium).foregroundColor(stage.inkPrimary)
+                if readingWidth == nil { Spacer(minLength: 0) }
+                if let symbol = severity.symbolName { Image(systemName: symbol).foregroundColor(tint) }
+                if percent != nil {
+                    Text("已用 \(percentage(pct)) · 剩余 \(percentage(100 - pct))")
+                        .panelFont(size: 12, weight: .semibold).monospacedDigit().foregroundColor(tint)
+                } else {
+                    Text("暂无数据").foregroundColor(stage.inkSecondary)
+                }
+            }
+            if percent != nil {
+                DinggaoPrecisionCapBar(targetFraction: pct / 100, elapsedFraction: elapsed, severity: severity,
+                    stage: stage, reduceMotion: reduceMotion)
+                    .frame(height: 12)
+                    .accessibilityHidden(true)
+            }
+            Text(joined(status, reset))
+                .panelFont(size: 11.5, weight: .medium)
+                .monospacedDigit()
+                .foregroundColor(stage.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func percentage(_ value: Double) -> String {
+        String(format: value.rounded() == value ? "%.0f%%" : "%.1f%%", value)
+    }
+}
+
+struct AntigravitySessionSummary: View {
+    @ObservedObject var work: PanelFeed
+    @Environment(\.dinggaoStage) private var stage
+    @Environment(\.panelReadingWidth) private var readingWidth
+
+    var body: some View {
+        let groups = SessionAccountGroup.groups(work.value["sessions"].list.filter {
+            $0["tool"].string.lowercased() == "antigravity"
+        })
+        VStack(alignment: .leading, spacing: 8) {
+            Text("近期会话 · 本机统计")
+                .panelFont(size: 13, weight: .semibold)
+                .foregroundColor(stage.inkPrimary)
+                .accessibilityAddTraits(.isHeader)
+            if groups.isEmpty {
+                Text(work.value == .null ? "等待会话数据" : "暂无近期会话或未开启会话共享")
+                    .panelFont(size: 12, weight: .regular)
+            }
+            ForEach(groups) { group in
+                VStack(alignment: .leading, spacing: 5) {
+                    PanelRow(spacing: 6) {
+                        Text(group.account.isEmpty ? "账号未标识" : group.account)
+                            .foregroundColor(stage.inkPrimary)
+                        if readingWidth == nil { Spacer(minLength: 0) }
+                        Text("\(group.activeCount) 活跃 · \(group.sessions.count) 会话")
+                    }
+                    .panelFont(size: 12, weight: .semibold)
+                    if !group.modelNames.isEmpty {
+                        Text(group.modelNames.joined(separator: " · "))
+                            .panelFont(size: 12, weight: .medium, design: .monospaced)
+                    }
+                    if let total = group.tokenSum("totalTokens") {
+                        Text("会话累计 \(DinggaoQuotaFormat.tokens(total)) Token")
+                            .panelFont(size: 12, weight: .semibold)
+                            .foregroundColor(stage.inkPrimary)
+                        Text("输入 \(tokens(group, "inputTokens")) · 缓存 \(tokens(group, "cachedInputTokens")) · 输出 \(tokens(group, "outputTokens"))")
+                            .panelFont(size: 11.5, weight: .medium, design: .monospaced)
+                    } else {
+                        Text("会话 Token 统计不完整")
+                            .panelFont(size: 12, weight: .regular)
+                    }
+                }
+                .monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundColor(stage.inkSecondary)
+    }
+
+    private func tokens(_ group: SessionAccountGroup, _ field: String) -> String {
+        DinggaoQuotaFormat.tokens(group.tokenSum(field))
+    }
+}

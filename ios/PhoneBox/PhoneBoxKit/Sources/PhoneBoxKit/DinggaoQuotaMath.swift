@@ -126,3 +126,48 @@ public enum DinggaoQuotaFormat {
         !isSingleWidget && limitCount >= 4
     }
 }
+
+/// The service reports quota windows by model family, independently of the local
+/// session feed. Keep unrecognized and legacy model labels intact.
+public struct AntigravityQuotaFamily: Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let limits: [PanelValue]
+
+    public static func groups(_ limits: [PanelValue]) -> [Self] {
+        var names: [String] = []
+        var buckets: [String: [PanelValue]] = [:]
+        for limit in limits {
+            let label = limit["label"].string
+            var family = ""
+            var value = limit
+            if let start = label.range(of: " ("), label.hasSuffix(")"),
+                ["5-hour", "Weekly"].contains(String(label[..<start.lowerBound])),
+                case .object(var fields) = limit
+            {
+                family = String(label[start.upperBound...].dropLast())
+                if !family.isEmpty {
+                    fields["label"] = .text(String(label[..<start.lowerBound]))
+                    value = .object(fields)
+                }
+            }
+            if buckets[family] == nil { names.append(family) }
+            buckets[family, default: []].append(value)
+        }
+        return names.map { Self(name: $0, limits: buckets[$0] ?? []) }
+    }
+}
+
+public extension SessionAccountGroup {
+    /// Partial rollouts can lack counters. A missing counter must never look like zero usage.
+    func tokenSum(_ field: String) -> Double? {
+        let values = sessions.compactMap { $0[field].double }.filter { $0.isFinite && $0 >= 0 }
+        guard values.count == sessions.count, !values.isEmpty else { return nil }
+        return values.reduce(0, +)
+    }
+
+    var modelNames: [String] {
+        var seen = Set<String>()
+        return sessions.map { $0["model"].string }.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+}

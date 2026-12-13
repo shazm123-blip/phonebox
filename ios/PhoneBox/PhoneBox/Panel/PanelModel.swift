@@ -244,6 +244,16 @@ extension String {
         for (key, interval, kinds) in Self.feeds where !types.isDisjoint(with: kinds) && due(key, interval) {
             request(key)
         }
+        // Only the Antigravity summary needs session metadata on a quota-only page.
+        if due("work", 6), widgets.contains(where: { widget in
+            guard ["quotas", "codexbar"].contains(widget["type"].string),
+                widget["options"]["sessionDetails"].bool(true) else { return false }
+            let selected = widget["options"]["providers"]
+            let filter = selected == .null ? config["codexBar"]["providers"] : selected
+            return filter == .null || filter.list.contains { $0.string == "antigravity" }
+        }), feed("quotas").value["providers"].list.contains(where: { $0["id"].string == "antigravity" }) {
+            request("work")
+        }
         if !night && !types.isDisjoint(with: ["media", "lyrics"]) && due("media", 4) { request("media") }
         if !types.isDisjoint(with: ["weather", "forecast", "sun"])
             || widgets.contains(where: {

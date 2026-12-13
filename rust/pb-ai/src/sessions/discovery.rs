@@ -1,4 +1,5 @@
 //! Local session discovery. Only inspect known account layouts, never account registries or credentials.
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +55,14 @@ pub(crate) fn directory(base: &Path, relative: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+// Stable across restarts and changes to the set of active accounts. Never publish
+// local paths, owner IDs, login names or a directory enumeration index.
+pub(super) fn cindy_key(home: &Path, root: &Path) -> String {
+    let relative = root.strip_prefix(home).unwrap_or(root);
+    let digest = Sha256::digest(relative.as_os_str().as_encoded_bytes());
+    format!("cindy-{}", hex::encode(&digest[..4]))
+}
+
 pub(super) fn cindy_codex_roots(home: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(global) = directory(home, GLOBAL) {
@@ -70,7 +79,7 @@ pub(super) fn cindy_codex_roots(home: &Path) -> Vec<PathBuf> {
     roots
 }
 
-pub(crate) fn cindy_antigravity_roots(home: &Path) -> Vec<(PathBuf, bool)> {
+pub(crate) fn cindy_antigravity_roots(home: &Path) -> Vec<(PathBuf, bool, String)> {
     let mut roots = Vec::new();
     let Some(owners) = directory(home, GLOBAL).and_then(|g| directory(&g, "owners")) else {
         return roots;
@@ -88,7 +97,7 @@ pub(crate) fn cindy_antigravity_roots(home: &Path) -> Vec<(PathBuf, bool)> {
                 (".gemini/antigravity-cli", true),
             ] {
                 if let Some(root) = directory(&account, path) {
-                    roots.push((root, cli));
+                    roots.push((root, cli, cindy_key(home, &account)));
                 }
             }
         }
@@ -288,6 +297,51 @@ mod tests {
         assert!(monitor.snapshot().iter().all(|s| s.title.is_none()));
         set(false, false);
         assert!(monitor.snapshot().is_empty());
+    }
+
+    #[test]
+    fn account_keys_are_private_stable_and_follow_the_winning_copy() {
+        let home = Home::new();
+        let a = home.cli("one", "private-owner");
+        let b = home.cli("two", "private-owner");
+        chat(&a, "alpha", 1);
+        chat(&a, "beta", 5);
+        chat(&b, "beta", 2);
+        chat(&a, "gamma", 2);
+        chat(&home.0.join(".gemini/antigravity-cli"), "cli", 3);
+        rollout(&home.0.join(".codex"), "local", "local", 1);
+        let codex = home.0.join(".codex-cindy-private-codex");
+        rollout(&codex, "one", "one", 0);
+        let monitor = home.monitor(true);
+        let rows = monitor.snapshot();
+        let key = |id: &str| {
+            rows.iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .account_key
+                .as_deref()
+                .unwrap()
+        };
+        assert_eq!(key("antigravity:alpha"), key("antigravity:gamma"));
+        assert_ne!(key("antigravity:alpha"), key("antigravity:beta"));
+        assert_eq!(key("antigravity:cli"), "local-cli");
+        assert_eq!(key("codex:rollout-local.jsonl"), "local");
+        let first = key("codex:rollout-one.jsonl");
+        assert!(first.starts_with("cindy-"));
+        rollout(&home.0.join(".codex-cindy-earlier"), "two", "two", 1);
+        let other = SessionMonitor::with_paths(
+            monitor.config.clone(),
+            home.0.clone(),
+            codex.join("sessions"),
+        );
+        let refreshed = other.build_work_feed(false);
+        let sessions = refreshed["sessions"].as_array().unwrap();
+        let matched = sessions
+            .iter()
+            .find(|s| s["id"] == "codex:rollout-one.jsonl")
+            .unwrap();
+        assert_eq!(matched["accountKey"], first);
+        assert!(!refreshed.to_string().contains("private-"));
     }
 
     #[test]

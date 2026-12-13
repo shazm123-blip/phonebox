@@ -472,3 +472,58 @@ final class DinggaoKitTests: XCTestCase {
         XCTAssertFalse(DinggaoProcessFormat.isHighCPU(.infinity))
     }
 }
+
+final class SessionAccountTests: XCTestCase {
+    func testGroupsRespectUrgencyProviderAndAccountBoundaries() {
+        let rows = PanelValue.parse(Data("""
+            [
+              {"tool":"codex","accountKey":"cindy-1234abcd","status":"idle","since":9},
+              {"tool":"antigravity","accountKey":"cindy-1234abcd","status":"busy"},
+              {"tool":"codex","accountKey":"cindy-1234abcd","status":"waiting"},
+              {"tool":"codex","accountKey":"cindy-cafed00d","status":"failed"},
+              {"tool":"antigravity","accountKey":"local-cli","status":"idle"}
+            ]
+            """.utf8)).list
+        let groups = SessionAccountGroup.groups(rows)
+        XCTAssertEqual(groups.map(\.title), ["Codex · Cindy 1234ABCD", "Codex · Cindy CAFED00D",
+                                               "Antigravity · Cindy 1234ABCD", "Antigravity · 本机 CLI"])
+        XCTAssertEqual(groups[0].sessions.map { $0["status"].string }, ["waiting", "idle"])
+        XCTAssertEqual(groups.map(\.activeCount), [1, 1, 1, 0])
+    }
+
+    func testOlderAgentsAndInvalidKeysDoNotRevealIdentifiers() {
+        let old = PanelValue.object(["tool": .text("codex")])
+        let invalid = PanelValue.object(["tool": .text("codex"), "accountKey": .text("me@example.com")])
+        let groups = SessionAccountGroup.groups([old, invalid])
+        XCTAssertEqual(groups.map(\.title), ["Codex"])
+        XCTAssertEqual(groups.first?.sessions.count, 2)
+        XCTAssertTrue(SessionAccountGroup.groups([]).isEmpty)
+    }
+
+    func testQuotaFamiliesPreserveWindowsAndUnknownLimits() {
+        let limits = ["5-hour (Gemini)", "Weekly (Claude/GPT)", "Weekly (Gemini)", "Legacy"].map {
+            PanelValue.object(["label": .text($0), "percent": .number(25)])
+        }
+        let groups = AntigravityQuotaFamily.groups(limits)
+        XCTAssertEqual(groups.map(\.name), ["Gemini", "Claude/GPT", ""])
+        XCTAssertEqual(groups[0].limits.map { $0["label"].string }, ["5-hour", "Weekly"])
+        XCTAssertEqual(groups[1].limits.first?["percent"].int(), 25)
+        XCTAssertEqual(groups[2].limits.first, limits.last)
+    }
+
+    func testLocalUsageDoesNotMixAccountsOrInventMissingTokens() {
+        let rows = PanelValue.parse(Data("""
+            [
+              {"tool":"antigravity","accountKey":"local-ide","model":"Gemini","status":"busy","totalTokens":20},
+              {"tool":"antigravity","accountKey":"local-ide","model":"Gemini","totalTokens":12},
+              {"tool":"antigravity","accountKey":"local-cli","totalTokens":1},
+              {"tool":"antigravity","accountKey":"local-cli","model":"Claude"}
+            ]
+            """.utf8)).list
+        let groups = SessionAccountGroup.groups(rows)
+        XCTAssertEqual(groups[0].tokenSum("totalTokens"), 32)
+        XCTAssertEqual(groups[0].modelNames, ["Gemini"])
+        XCTAssertNil(groups[0].tokenSum("inputTokens"))
+        XCTAssertNil(groups[1].tokenSum("totalTokens"))
+    }
+}

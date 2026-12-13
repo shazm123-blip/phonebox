@@ -386,6 +386,7 @@ struct PanelRing: View {
 
 struct QuotaCard: View {
     @ObservedObject var feed: PanelFeed
+    let work: PanelFeed
     let options, defaults: Value
     let single: Bool
     @Environment(\.panelReadingWidth) private var readingWidth
@@ -475,7 +476,7 @@ struct QuotaCard: View {
                     if readingWidth != nil {
                         VStack(spacing: 12) {
                             ForEach(visible.indices, id: \.self) { i in
-                                QuotaProvider(p: visible[i], options: options, single: single)
+                                QuotaProvider(p: visible[i], work: work, options: options, single: single)
                             }
                         }
                     } else {
@@ -488,7 +489,7 @@ struct QuotaCard: View {
                             ZStack(alignment: .topLeading) {
                                 ForEach(visible.indices, id: \.self) { i in
                                     let provider = visible[i]
-                                    QuotaProvider(p: provider, options: options, single: single)
+                                    QuotaProvider(p: provider, work: work, options: options, single: single)
                                         .id(provider["id"].string + "-\(i)")
                                         .frame(width: w, height: h)
                                         .offset(x: wide ? CGFloat(i) * (w + gap) : 0, y: wide ? 0 : CGFloat(i) * (h + gap))
@@ -514,8 +515,13 @@ struct QuotaCard: View {
 }
 
 private struct QuotaProvider: View {
-    let p, options: Value
+    let p: Value
+    let work: PanelFeed
+    let options: Value
     let single: Bool
+    private var isAntigravity: Bool {
+        !single && p["id"].string.lowercased().split(separator: "@").first == "antigravity"
+    }
     @Environment(\.panelReadingWidth) private var readingWidth
     @Environment(\.dinggaoStage) private var stage
 
@@ -555,8 +561,12 @@ private struct QuotaProvider: View {
                     let age = p["updatedAt"].double.map { DinggaoQuotaFormat.relativeAge(now.timeIntervalSince1970 - $0 / 1000) }
                     let subtitle = joined(plan.lowercased() == name.lowercased() ? "" : plan, age ?? "")
                     if !subtitle.isEmpty { Text(subtitle).font(.caption).foregroundColor(stage.inkSecondary) }
-                    if limits.isEmpty && p["error"].string.isEmpty { CardEmpty("暂无数据") }
-                    horizontalMeters(limits, now: now)
+                    if isAntigravity {
+                        antigravityContent(limits, now: now)
+                    } else {
+                        if limits.isEmpty && p["error"].string.isEmpty { CardEmpty("暂无数据") }
+                        horizontalMeters(limits, now: now)
+                    }
                     if !single && options["sessionDetails"].bool(true) && p["codex"] != .null {
                         DinggaoCodexSessionFooter(codex: p["codex"])
                     }
@@ -631,7 +641,10 @@ private struct QuotaProvider: View {
                 .padding(.bottom, horizontal ? 12 : 8)
 
                 // Adaptive Scheme C Body: 1-3 limits -> #84/#04 Radial Dials | 4+ limits -> Monthly Budget Cap Meters
-                if limits.isEmpty {
+                if isAntigravity {
+                    antigravityContent(limits, now: now)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                } else if limits.isEmpty {
                     CardEmpty(p["error"].string.or("暂无数据"))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if horizontal {
@@ -723,6 +736,42 @@ private struct QuotaProvider: View {
             secondaryHint: secondaryHint,
             showDetails: showDetails
         )
+    }
+
+    private func antigravityContent(_ limits: [Value], now: Date) -> some View {
+        PanelList {
+            VStack(alignment: .leading, spacing: 12) {
+                if limits.isEmpty {
+                    Text("暂无额度数据").font(.callout).foregroundColor(stage.inkSecondary)
+                }
+                ForEach(AntigravityQuotaFamily.groups(limits)) { family in
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !family.name.isEmpty {
+                            Text(family.name)
+                                .panelFont(size: 14, weight: .semibold)
+                                .foregroundColor(stage.inkPrimary)
+                                .accessibilityAddTraits(.isHeader)
+                        }
+                        ForEach(family.limits.indices, id: \.self) { i in
+                            let limit = family.limits[i]
+                            let info = evaluateLimit(limit, now: now)
+                            let expired = (limit["resetsAt"].double ?? .infinity) <= now.timeIntervalSince1970 * 1000
+                            AntigravityWindowRow(
+                                label: info.label, percent: info.percent, severity: info.severity,
+                                elapsed: expired ? nil : info.elapsed, status: expired ? "" : info.statusText,
+                                reset: expired ? "等待额度更新" : (info.resetLine.isEmpty ? "未提供重置时间" : "重置 " + info.resetLine)
+                            )
+                        }
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(stage.insetSurface))
+                }
+                if options["sessionDetails"].bool(true) && p["id"].string.lowercased() == "antigravity" {
+                    AntigravitySessionSummary(work: work)
+                }
+            }
+            .padding(.vertical, 2)
+        }
     }
 
     private func horizontalMeters(_ limits: [Value], now: Date) -> some View {

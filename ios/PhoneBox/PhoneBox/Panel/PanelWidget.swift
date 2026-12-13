@@ -33,7 +33,7 @@ struct PanelWidget: View {
             WorkCard(type: type, feed: model.feed("work"), model: model, options: options)
         case "quotas", "quotaring", "codexbar":
             QuotaCard(
-                feed: model.feed("quotas"), options: options, defaults: model.config["codexBar"],
+                feed: model.feed("quotas"), work: model.feed("work"), options: options, defaults: model.config["codexBar"],
                 single: type == "quotaring")
         case "battery", "chargecare": BatteryLabel(feed: model.feed("battery")).font(.title)
         case "shortcuts", "button":
