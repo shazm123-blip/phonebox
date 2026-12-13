@@ -16,7 +16,7 @@ pub fn system_time_to_epoch_ms(t: SystemTime) -> i64 {
 }
 
 /// Howard Hinnant's exact civil-date to days-since-1970-01-01 algorithm.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u64;
@@ -25,6 +25,62 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Inverse of `days_from_civil`: days since 1970-01-01 -> `(year, month, day)`.
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// Parses `"YYYY-MM-DD"` into days since 1970-01-01.
+pub fn parse_ymd_days(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: u32 = s.get(5..7)?.parse().ok()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// Formats days since 1970-01-01 as `"YYYY-MM-DD"`.
+pub fn format_ymd_days(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Converts UTC epoch ms into `(local_days_since_epoch, local_hour_0_23, tz_offset_sec)`.
+pub fn local_day_and_hour(epoch_ms: i64) -> (i64, u8, i64) {
+    let secs = epoch_ms.div_euclid(1000) as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `localtime_r` writes into stack-owned `tm` and is thread-safe.
+    let ptr = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        let day = epoch_ms.div_euclid(86_400_000);
+        let hour = ((epoch_ms.rem_euclid(86_400_000)) / 3_600_000) as u8;
+        return (day, hour, 0);
+    }
+    // SAFETY: `localtime_r` returned non-null, initializing `tm`.
+    let tm = unsafe { tm.assume_init() };
+    let y = i64::from(tm.tm_year) + 1900;
+    let m = (tm.tm_mon + 1).clamp(1, 12) as u32;
+    let d = tm.tm_mday.clamp(1, 31) as u32;
+    let hour = tm.tm_hour.clamp(0, 23) as u8;
+    let offset = tm.tm_gmtoff as i64;
+    (days_from_civil(y, m, d), hour, offset)
 }
 
 /// Parses RFC 3339 / ISO-8601 timestamps (`2026-12-12T01:47:42.716Z`, `...+08:00`) to UTC epoch ms.

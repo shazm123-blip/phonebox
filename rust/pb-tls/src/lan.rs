@@ -278,6 +278,7 @@ pub fn allowed_over_lan(path: &str) -> bool {
         "/api/media",
         "/api/volume",
         "/api/quotas",
+        "/api/ai-usage",
         "/api/mqtt/action",
         "/api/work",
         "/api/procs",

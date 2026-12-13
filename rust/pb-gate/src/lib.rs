@@ -421,6 +421,7 @@ pub mod port {
             ("GET", "/api/push") => "GET /api/push",
             ("DELETE", "/api/push") => "DELETE /api/push",
             ("GET", "/api/quotas") => "GET /api/quotas",
+            ("GET", "/api/ai-usage") => "GET /api/ai-usage",
             ("POST", "/api/refresh") => "POST /api/refresh",
             ("POST", "/api/restart") => "POST /api/restart",
             ("POST", "/api/rules/pause") => "POST /api/rules/pause",

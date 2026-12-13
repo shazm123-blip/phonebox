@@ -35,6 +35,10 @@ struct PanelWidget: View {
             QuotaCard(
                 feed: model.feed("quotas"), work: model.feed("work"), options: options, defaults: model.config["codexBar"],
                 single: type == "quotaring")
+        case "ai-usage":
+            AIUsageCard(
+                feed: model.feed("ai-usage"), work: model.feed("work"), quotas: model.feed("quotas"),
+                model: model, options: options)
         case "battery", "chargecare": BatteryLabel(feed: model.feed("battery")).font(.title)
         case "shortcuts", "button":
             ShortcutCard(model: model, options: options, single: type == "button", feed: model.feed("state"))

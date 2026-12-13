@@ -1,0 +1,1542 @@
+import PhoneBoxKit
+import SwiftUI
+
+// MARK: - Main AI Usage Page Card (`ai-usage`)
+
+struct AIUsageCard: View {
+    @ObservedObject var feed: PanelFeed
+    @ObservedObject var work: PanelFeed
+    @ObservedObject var quotas: PanelFeed
+    let model: PanelModel
+    let options: Value
+
+    @Environment(\.dinggaoStage) private var stage
+    @Environment(\.panelReadingWidth) private var readingWidth
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var originFilter: DinggaoUsageOriginFilter = .all
+    @State private var timeRange: DinggaoUsageRange = .days30
+    @State private var breakdownMode: DinggaoUsageBreakdownMode = .tools
+    @State private var initializedDefaults = false
+    @State private var scrubbedBarIndex: Int?
+    @State private var scrubbedHeatmapCell: DinggaoUsageHeatmapCell?
+    @State private var selectedRow: DinggaoUsageBreakdownRow?
+    @State private var showingSources = false
+    @State private var cachedKey: ComputeKey?
+    @State private var cachedSummary: DinggaoUsageSummary?
+
+    private struct ComputeKey: Equatable {
+        let usageAt: Date
+        let workAt: Date
+        let quotasAt: Date
+        let hasUsage: Bool
+        let origin: DinggaoUsageOriginFilter
+        let range: DinggaoUsageRange
+        let breakdown: DinggaoUsageBreakdownMode
+        let hmWeeks: Int
+    }
+
+    private func computeSummary(hmWeeks: Int) -> DinggaoUsageSummary {
+        DinggaoUsageMath.compute(
+            usage: feed.value,
+            work: work.value,
+            quotas: quotas.value,
+            origin: originFilter,
+            range: timeRange,
+            breakdown: breakdownMode,
+            heatmapWeeks: hmWeeks,
+            now: Date()
+        )
+    }
+
+    private func refreshCacheIfNeeded(key: ComputeKey) {
+        guard cachedKey != key else { return }
+        cachedKey = key
+        cachedSummary = computeSummary(hmWeeks: key.hmWeeks)
+    }
+
+    private func clearPinnedInspectors() {
+        scrubbedBarIndex = nil
+        scrubbedHeatmapCell = nil
+    }
+
+    private func applyDefaultsIfNeeded() {
+        guard !initializedDefaults else { return }
+        initializedDefaults = true
+        if let r = DinggaoUsageRange(rawValue: options["defaultRange"].string) {
+            timeRange = r
+        }
+        if let o = DinggaoUsageOriginFilter(rawValue: options["defaultOrigin"].string) {
+            originFilter = o
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let isLandscapeRegular = readingWidth == nil && geo.size.width >= 820 && geo.size.width > geo.size.height
+            let hmWeeks = isLandscapeRegular ? 26 : 31
+            let key = ComputeKey(
+                usageAt: feed.receivedAt,
+                workAt: work.receivedAt,
+                quotasAt: quotas.receivedAt,
+                hasUsage: feed.value != .null,
+                origin: originFilter,
+                range: timeRange,
+                breakdown: breakdownMode,
+                hmWeeks: hmWeeks
+            )
+            let summary = (cachedKey == key ? cachedSummary : nil) ?? computeSummary(hmWeeks: hmWeeks)
+
+            Group {
+                if !summary.hasData && feed.value == .null {
+                    loadingState
+                } else if readingWidth != nil {
+                    readingLayout(summary: summary)
+                } else if isLandscapeRegular {
+                    landscapeLayout(summary: summary, size: geo.size)
+                } else {
+                    portraitLayout(summary: summary, size: geo.size)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .onAppear {
+                applyDefaultsIfNeeded()
+                refreshCacheIfNeeded(key: key)
+            }
+            .onChange(of: key) { newKey in
+                refreshCacheIfNeeded(key: newKey)
+            }
+        }
+        .onChange(of: timeRange) { _ in clearPinnedInspectors() }
+        .onChange(of: originFilter) { _ in clearPinnedInspectors() }
+        .sheet(item: $selectedRow) { row in
+            AIUsageDetailSheet(row: row, range: timeRange, mode: breakdownMode)
+                .environment(\.dinggaoStage, stage)
+        }
+        .sheet(isPresented: $showingSources) {
+            let snap = cachedSummary ?? computeSummary(hmWeeks: 26)
+            AIUsageSourcesSheet(sources: snap.sources, updatedAtMs: snap.updatedAtMs)
+                .environment(\.dinggaoStage, stage)
+        }
+    }
+
+    private var loadingState: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .tint(stage.focalAccent)
+            Text("正在扫描 Mac 本地 AI 用量日志…")
+                .font(.callout.weight(.medium))
+                .foregroundColor(stage.inkSecondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Landscape Layout (iPad mini 4 1024×768 primary desk stage)
+
+    private func landscapeLayout(summary: DinggaoUsageSummary, size: CGSize) -> some View {
+        let gap: CGFloat = 10
+        let leftWidth = max(360, ((size.width - gap) * 0.58).rounded())
+
+        return VStack(spacing: gap) {
+            headerBar(summary: summary, compact: false)
+
+            // Row 1: Asymmetric 4-card KPI strip (Lead Live Burn Rate 1.44fr + 3 balanced cards)
+            let totalUnit = 1.44 + 1.0 + 1.0 + 1.0
+            let availW = max(1, size.width - gap * 3)
+            let leadW = (availW * (1.44 / totalUnit)).rounded()
+            let subW = ((availW - leadW) / 3.0).rounded(.down)
+
+            HStack(spacing: gap) {
+                liveBurnKPICard(summary: summary, compact: false)
+                    .frame(width: leadW, height: 100)
+                todayKPICard(summary: summary)
+                    .frame(width: subW, height: 100)
+                periodKPICard(summary: summary)
+                    .frame(width: subW, height: 100)
+                cacheStreakKPICard(summary: summary)
+                    .frame(maxWidth: .infinity, minHeight: 100, maxHeight: 100)
+            }
+
+            // Row 2: Live Active Telemetry Strip
+            liveTelemetryStrip(summary: summary, compact: false)
+
+            // Row 3: Dual-Column Historical Analytics Stage
+            HStack(spacing: gap) {
+                VStack(spacing: gap) {
+                    dailyBarChartCard(summary: summary, compact: false)
+                        .frame(maxHeight: .infinity)
+                    heatmapCard(summary: summary, weeks: 26, compact: false)
+                        .frame(height: 158)
+                }
+                .frame(width: leftWidth)
+
+                breakdownCard(summary: summary, compact: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    // MARK: - Portrait Layout (iPad mini 4 768×1024 adaptive stage)
+
+    private func portraitLayout(summary: DinggaoUsageSummary, size: CGSize) -> some View {
+        let gap: CGFloat = 9
+        let compactHeader = size.width < 640
+
+        return VStack(spacing: gap) {
+            headerBar(summary: summary, compact: compactHeader)
+
+            // 2x2 KPI Grid so Live 60m Sparkline gets generous horizontal width
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    liveBurnKPICard(summary: summary, compact: true)
+                        .frame(maxWidth: .infinity, minHeight: 82, maxHeight: 82)
+                    todayKPICard(summary: summary)
+                        .frame(maxWidth: .infinity, minHeight: 82, maxHeight: 82)
+                }
+                HStack(spacing: 8) {
+                    periodKPICard(summary: summary)
+                        .frame(maxWidth: .infinity, minHeight: 82, maxHeight: 82)
+                    cacheStreakKPICard(summary: summary)
+                        .frame(maxWidth: .infinity, minHeight: 82, maxHeight: 82)
+                }
+            }
+
+            liveTelemetryStrip(summary: summary, compact: true)
+
+            dailyBarChartCard(summary: summary, compact: true)
+                .frame(height: min(214, max(168, size.height * 0.225)))
+
+            heatmapCard(summary: summary, weeks: 31, compact: true)
+                .frame(height: 148)
+
+            breakdownCard(summary: summary, compact: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: - Dynamic Type Reading Layout (`panelReadingWidth != nil`)
+
+    private func readingLayout(summary: DinggaoUsageSummary) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            headerBar(summary: summary, compact: true)
+            liveBurnKPICard(summary: summary, compact: false)
+            todayKPICard(summary: summary)
+            periodKPICard(summary: summary)
+            cacheStreakKPICard(summary: summary)
+            liveTelemetryStrip(summary: summary, compact: true)
+            dailyBarChartCard(summary: summary, compact: true)
+                .frame(height: 240)
+            heatmapCard(summary: summary, weeks: 26, compact: true)
+                .frame(height: 176)
+            breakdownCard(summary: summary, compact: true)
+        }
+    }
+
+    // MARK: - Header Bar
+
+    @ViewBuilder
+    private func headerBar(summary: DinggaoUsageSummary, compact: Bool) -> some View {
+        let titleBlock = HStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(stage.focalAccent.opacity(stage.isDark ? 0.34 : 0.24), lineWidth: 0.9)
+                    )
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(stage.accentPillForeground)
+            }
+            .frame(width: 30, height: 30)
+            .accessibilityHidden(true)
+
+            Text("AI 用量")
+                .panelFont(size: 18, weight: .bold)
+                .foregroundColor(stage.inkPrimary)
+                .lineLimit(1)
+
+            liveStatusMetaPill(summary: summary, compact: compact)
+
+            Button {
+                showingSources = true
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(stage.inkSecondary)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(stage.surface))
+                    .overlay(Circle().strokeBorder(stage.hairline, lineWidth: 0.85))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("查看本机 AI 数据源说明")
+        }
+
+        let filtersBlock = HStack(spacing: 8) {
+            segmentedControl(
+                items: DinggaoUsageOriginFilter.allCases,
+                selection: $originFilter,
+                label: \.label,
+                accessibilityName: "来源范围"
+            )
+            segmentedControl(
+                items: DinggaoUsageRange.allCases,
+                selection: $timeRange,
+                label: \.label,
+                accessibilityName: "时间范围"
+            )
+        }
+
+        if readingWidth != nil || compact {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    titleBlock
+                    Spacer(minLength: 4)
+                    if readingWidth == nil {
+                        filtersBlock
+                    }
+                }
+                if readingWidth != nil {
+                    filtersBlock
+                }
+            }
+            .frame(minHeight: 36)
+        } else {
+            HStack(spacing: 10) {
+                titleBlock
+                Spacer(minLength: 8)
+                filtersBlock
+            }
+            .frame(height: 38)
+        }
+    }
+
+    private func liveStatusMetaPill(summary: DinggaoUsageSummary, compact: Bool) -> some View {
+        let activeCount = summary.liveAgents.count
+        let isBurning = activeCount > 0 || summary.burnRatePerMin >= 100
+        let text: String = {
+            if compact {
+                return activeCount > 0 ? "\(activeCount) 运行中 · \(summary.syncedSourceCount) 源" : "闲置 · \(summary.syncedSourceCount) 源"
+            }
+            if summary.waitingAgentsCount > 0 {
+                return "待确认 \(summary.waitingAgentsCount) · \(activeCount) 活跃 · Mac 全机 \(summary.syncedSourceCount) 源"
+            }
+            if activeCount > 0 {
+                return "实时 · \(activeCount) 运行中 · Mac 全机 \(summary.syncedSourceCount) 源"
+            }
+            return "闲置 · Mac 全机 \(summary.syncedSourceCount) 源已同步"
+        }()
+
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(summary.waitingAgentsCount > 0 ? stage.warning : (isBurning ? stage.focalAccent : stage.inkTertiary))
+                .frame(width: 6.5, height: 6.5)
+            Text(text)
+                .panelFont(size: 11.5, weight: .medium)
+                .monospacedDigit()
+                .foregroundColor(stage.inkSecondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Capsule(style: .continuous).fill(stage.surface))
+        .overlay(Capsule(style: .continuous).strokeBorder(stage.hairline, lineWidth: 0.85))
+    }
+
+    // MARK: - Row 1 KPI Cards
+
+    private func liveBurnKPICard(summary: DinggaoUsageSummary, compact: Bool) -> some View {
+        let isActive = summary.burnRatePerMin >= 1 || !summary.liveAgents.isEmpty
+        let rateParts = DinggaoUsageFormat.splitRatePerMin(summary.burnRatePerMin)
+        let cacheLow = summary.isLiveCacheLow
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(isActive ? stage.focalAccent : stage.inkTertiary)
+                    .frame(width: 6.5, height: 6.5)
+                Text(compact ? "实时速率 · 60m" : "实时速率 · 近 60 分钟")
+                    .panelFont(size: 12, weight: .semibold)
+                    .foregroundColor(stage.inkSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let liveCache = summary.lastHourCacheHitPct {
+                    HStack(spacing: 3) {
+                        if cacheLow {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        Text("实时缓存 \(DinggaoUsageFormat.percent(liveCache))")
+                            .panelFont(size: 11, weight: .semibold)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(cacheLow ? stage.warning : DinggaoUsagePalette.okForeground(in: stage))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill((cacheLow ? stage.warning : DinggaoUsagePalette.okForeground(in: stage)).opacity(stage.isDark ? 0.14 : 0.10))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder((cacheLow ? stage.warning : DinggaoUsagePalette.okForeground(in: stage)).opacity(0.32), lineWidth: 0.8)
+                    )
+                } else {
+                    Text(isActive ? "实时监测中" : "当前闲置")
+                        .panelFont(size: 11, weight: .medium)
+                        .foregroundColor(stage.inkTertiary)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(isActive ? rateParts.number : "0")
+                        .font(.system(size: compact ? 23 : 26, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(stage.inkPrimary)
+                    Text(isActive ? rateParts.unit : "/分")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(stage.inkSecondary)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+
+                Spacer(minLength: 4)
+
+                DinggaoUsageSparkline60m(samples: summary.sparkline60m, isActive: isActive)
+                    .frame(minWidth: compact ? 110 : 124, maxWidth: compact ? 168 : 150, minHeight: 34, maxHeight: 34)
+            }
+
+            if !compact {
+                Spacer(minLength: 4)
+                Text("近 1 小时 \(DinggaoUsageFormat.tokens(summary.lastHourTokens)) · 峰值 \(DinggaoUsageFormat.ratePerMin(summary.peakRatePerMin60m)) · 每 2s 更新")
+                    .panelFont(size: 11.5, weight: .medium)
+                    .monospacedDigit()
+                    .foregroundColor(stage.inkTertiary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, compact ? 10 : 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .dinggaoChrome(cornerRadius: 18)
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(stage.focalAccent.opacity(isActive ? (stage.isDark ? 0.34 : 0.24) : 0), lineWidth: 1.0)
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("实时 Token 消耗速率")
+        .accessibilityValue(
+            isActive
+                ? "\(DinggaoUsageFormat.ratePerMin(summary.burnRatePerMin))，近 1 小时 \(DinggaoUsageFormat.tokens(summary.lastHourTokens))"
+                : "当前闲置"
+        )
+    }
+
+    private func todayKPICard(summary: DinggaoUsageSummary) -> some View {
+        let hero = DinggaoUsageFormat.splitHeroValue(summary.todayTotal)
+        let extPct = Int(summary.todayExternalPct.rounded())
+        let originSharePct = Int(summary.todayOriginSharePct.rounded())
+        let todayAll = max(1, summary.todayCindy + summary.todayExternal)
+        let cindyFrac = summary.todayTotal > 0 ? CGFloat(summary.todayCindy) / CGFloat(todayAll) : 0
+        let extFrac = summary.todayTotal > 0 ? CGFloat(summary.todayExternal) / CGFloat(todayAll) : 0
+        let singleShareFrac = summary.todayTotal > 0 ? CGFloat(summary.todayTotal) / CGFloat(todayAll) : 0
+        let singleAccent = originFilter == .cindy
+            ? DinggaoUsagePalette.seriesColor(for: .antigravity, in: stage)
+            : DinggaoUsagePalette.seriesColor(for: .codex, in: stage)
+        let subLine = originFilter == .all
+            ? "Cindy \(DinggaoUsageFormat.tokens(summary.todayCindy)) · 外部 \(DinggaoUsageFormat.tokens(summary.todayExternal))"
+            : "入 \(DinggaoUsageFormat.tokens(summary.todayTotals.input)) · 出 \(DinggaoUsageFormat.tokens(summary.todayTotals.output))"
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text("今日 Token")
+                    .panelFont(size: 12, weight: .semibold)
+                    .foregroundColor(stage.inkSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if summary.todayTotal > 0 {
+                    if originFilter == .all {
+                        Text("外部 \(extPct)%")
+                            .panelFont(size: 11, weight: .semibold)
+                            .monospacedDigit()
+                            .foregroundColor(stage.accentPillForeground)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule(style: .continuous).fill(stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.10)))
+                            .overlay(Capsule(style: .continuous).strokeBorder(stage.focalAccent.opacity(stage.isDark ? 0.32 : 0.24), lineWidth: 0.75))
+                    } else {
+                        Text("占全机 \(originSharePct)%")
+                            .panelFont(size: 11, weight: .semibold)
+                            .monospacedDigit()
+                            .foregroundColor(originFilter == .cindy ? stage.accentPillForeground : DinggaoUsagePalette.externalPillForeground(in: stage))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule(style: .continuous).fill(originFilter == .cindy ? stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.10) : DinggaoUsagePalette.externalPillBackground(in: stage)))
+                            .overlay(Capsule(style: .continuous).strokeBorder(originFilter == .cindy ? stage.focalAccent.opacity(stage.isDark ? 0.32 : 0.24) : DinggaoUsagePalette.externalPillBorder(in: stage), lineWidth: 0.75))
+                    }
+                }
+            }
+
+            Spacer(minLength: 3)
+
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(hero.number)
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(stage.inkPrimary)
+                if !hero.unit.isEmpty {
+                    Text(hero.unit)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(stage.inkSecondary)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+
+            Spacer(minLength: 4)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(subLine)
+                    .panelFont(size: 11.5, weight: .medium)
+                    .monospacedDigit()
+                    .foregroundColor(stage.inkTertiary)
+                    .lineLimit(1)
+                if originFilter == .all {
+                    splitHairlineBar(
+                        primaryFraction: cindyFrac,
+                        secondaryFraction: extFrac,
+                        primaryColor: DinggaoUsagePalette.seriesColor(for: .antigravity, in: stage),
+                        secondaryColor: DinggaoUsagePalette.seriesColor(for: .codex, in: stage)
+                    )
+                } else {
+                    splitHairlineBar(
+                        primaryFraction: singleShareFrac,
+                        secondaryFraction: 0,
+                        primaryColor: singleAccent,
+                        secondaryColor: .clear
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .dinggaoChrome(cornerRadius: 18)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("今日 Token 消耗")
+        .accessibilityValue("\(DinggaoUsageFormat.tokens(summary.todayTotal))，\(subLine)")
+    }
+
+    private func periodKPICard(summary: DinggaoUsageSummary) -> some View {
+        // When `今日` is selected, Card 2 already shows Today Total — repurpose Card 3 into
+        // Today Non-Cached (Effective) Tokens so both KPI slots carry distinct, high-value telemetry.
+        if timeRange == .today {
+            let eff = summary.todayTotals.nonCached
+            let hero = DinggaoUsageFormat.splitHeroValue(eff)
+            let effDenom = max(1, eff)
+            let inFrac = eff > 0 ? CGFloat(summary.todayTotals.input + summary.todayTotals.cacheWrite) / CGFloat(effDenom) : 0
+            let outFrac = eff > 0 ? CGFloat(summary.todayTotals.output) / CGFloat(effDenom) : 0
+            let nonCachedPct = summary.todayTotal > 0 ? Double(eff) * 100.0 / Double(summary.todayTotal) : 0
+            let subLine = summary.todayTotals.cacheWrite > 0
+                ? "入 \(DinggaoUsageFormat.tokens(summary.todayTotals.input)) · 缓写 \(DinggaoUsageFormat.tokens(summary.todayTotals.cacheWrite))"
+                : "入 \(DinggaoUsageFormat.tokens(summary.todayTotals.input)) · 占总计 \(DinggaoUsageFormat.percent(nonCachedPct))"
+
+            return AnyView(
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        Text("今日有效 Token")
+                            .panelFont(size: 12, weight: .semibold)
+                            .foregroundColor(stage.inkSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("输出 \(DinggaoUsageFormat.tokens(summary.todayTotals.output))")
+                            .panelFont(size: 11.5, weight: .medium)
+                            .monospacedDigit()
+                            .foregroundColor(stage.inkTertiary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 3)
+
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text(hero.number)
+                            .font(.system(size: 25, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundColor(stage.inkPrimary)
+                        if !hero.unit.isEmpty {
+                            Text(hero.unit)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(stage.inkSecondary)
+                        }
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                    Spacer(minLength: 4)
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(subLine)
+                            .panelFont(size: 11.5, weight: .medium)
+                            .monospacedDigit()
+                            .foregroundColor(stage.inkTertiary)
+                            .lineLimit(1)
+                        splitHairlineBar(
+                            primaryFraction: inFrac,
+                            secondaryFraction: outFrac,
+                            primaryColor: DinggaoUsagePalette.seriesColor(for: .antigravity, in: stage),
+                            secondaryColor: DinggaoUsagePalette.seriesColor(for: .plugin, in: stage)
+                        )
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .dinggaoChrome(cornerRadius: 18)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("今日有效非缓存 Token")
+                .accessibilityValue("\(DinggaoUsageFormat.tokens(eff))，输出 \(DinggaoUsageFormat.tokens(summary.todayTotals.output))，\(subLine)")
+            )
+        }
+
+        let hero = DinggaoUsageFormat.splitHeroValue(summary.periodTotals.total)
+        let denom = max(1, summary.periodCindy + summary.periodExternal)
+        let cindyFrac = summary.periodTotals.total > 0 ? CGFloat(summary.periodCindy) / CGFloat(denom) : 0
+        let extFrac = summary.periodTotals.total > 0 ? CGFloat(summary.periodExternal) / CGFloat(denom) : 0
+        let singleShareFrac = summary.periodTotals.total > 0 ? CGFloat(summary.periodTotals.total) / CGFloat(denom) : 0
+        let singleAccent = originFilter == .cindy
+            ? DinggaoUsagePalette.seriesColor(for: .antigravity, in: stage)
+            : DinggaoUsagePalette.seriesColor(for: .codex, in: stage)
+        let subLine = originFilter == .all
+            ? "Cindy \(DinggaoUsageFormat.tokens(summary.periodCindy)) · 外部 \(DinggaoUsageFormat.tokens(summary.periodExternal))"
+            : "占全机 \(DinggaoUsageFormat.percent(summary.periodOriginSharePct)) · 入 \(DinggaoUsageFormat.tokens(summary.periodTotals.input)) · 出 \(DinggaoUsageFormat.tokens(summary.periodTotals.output))"
+
+        return AnyView(
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Text(timeRange.windowTitle)
+                        .panelFont(size: 12, weight: .semibold)
+                        .foregroundColor(stage.inkSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("日均 \(DinggaoUsageFormat.tokens(summary.periodDailyAverage))")
+                        .panelFont(size: 11.5, weight: .medium)
+                        .monospacedDigit()
+                        .foregroundColor(stage.inkTertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 3)
+
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(hero.number)
+                        .font(.system(size: 25, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(stage.inkPrimary)
+                    if !hero.unit.isEmpty {
+                        Text(hero.unit)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(stage.inkSecondary)
+                    }
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+
+                Spacer(minLength: 4)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(subLine)
+                        .panelFont(size: 11.5, weight: .medium)
+                        .monospacedDigit()
+                        .foregroundColor(stage.inkTertiary)
+                        .lineLimit(1)
+                    if originFilter == .all {
+                        splitHairlineBar(
+                            primaryFraction: cindyFrac,
+                            secondaryFraction: extFrac,
+                            primaryColor: DinggaoUsagePalette.seriesColor(for: .antigravity, in: stage),
+                            secondaryColor: DinggaoUsagePalette.seriesColor(for: .codex, in: stage)
+                        )
+                    } else {
+                        splitHairlineBar(
+                            primaryFraction: singleShareFrac,
+                            secondaryFraction: 0,
+                            primaryColor: singleAccent,
+                            secondaryColor: .clear
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .dinggaoChrome(cornerRadius: 18)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(timeRange.windowTitle)
+            .accessibilityValue("\(DinggaoUsageFormat.tokens(summary.periodTotals.total))，日均 \(DinggaoUsageFormat.tokens(summary.periodDailyAverage))，\(subLine)")
+        )
+    }
+
+    private func cacheStreakKPICard(summary: DinggaoUsageSummary) -> some View {
+        let hitPct = summary.periodTotals.cacheHitPct
+        let hitFrac = CGFloat(min(1, max(0, (hitPct ?? 0) / 100.0)))
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text("缓存与活跃")
+                    .panelFont(size: 12, weight: .semibold)
+                    .foregroundColor(stage.inkSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("连续 \(summary.activeStreakDays) 天")
+                    .panelFont(size: 11.5, weight: .medium)
+                    .monospacedDigit()
+                    .foregroundColor(stage.inkTertiary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 3)
+
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(hitPct.map { String(format: "%.1f", $0) } ?? "—")
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(stage.inkPrimary)
+                if hitPct != nil {
+                    Text("%")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(stage.inkSecondary)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+
+            Spacer(minLength: 4)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("缓读 \(DinggaoUsageFormat.tokens(summary.periodTotals.cacheRead)) · \(summary.distinctModelCount) 模型")
+                    .panelFont(size: 11.5, weight: .medium)
+                    .monospacedDigit()
+                    .foregroundColor(stage.inkTertiary)
+                    .lineLimit(1)
+                splitHairlineBar(
+                    primaryFraction: hitFrac,
+                    secondaryFraction: 0,
+                    primaryColor: DinggaoUsagePalette.seriesColor(for: .plugin, in: stage),
+                    secondaryColor: .clear
+                )
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .dinggaoChrome(cornerRadius: 18)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("缓存命中率与连续活跃天数")
+        .accessibilityValue("\(hitPct.map(DinggaoUsageFormat.percent) ?? "无数据")，连续活跃 \(summary.activeStreakDays) 天，最长 \(summary.longestStreakDays) 天")
+    }
+
+    private func splitHairlineBar(
+        primaryFraction: CGFloat,
+        secondaryFraction: CGFloat,
+        primaryColor: Color,
+        secondaryColor: Color
+    ) -> some View {
+        GeometryReader { g in
+            let w = max(1, g.size.width)
+            let p = min(1, max(0, primaryFraction))
+            let s = min(1 - p, max(0, secondaryFraction))
+            let gap: CGFloat = (p > 0.01 && s > 0.01) ? 1.5 : 0
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(stage.isDark ? Color.white.opacity(0.07) : Color(panelHex: "0F172A").opacity(0.07))
+                HStack(spacing: gap) {
+                    if p > 0.005 {
+                        Capsule(style: .continuous)
+                            .fill(primaryColor)
+                            .frame(width: max(3, (w - gap) * p))
+                    }
+                    if s > 0.005 {
+                        Capsule(style: .continuous)
+                            .fill(secondaryColor)
+                            .frame(width: max(3, (w - gap) * s))
+                    }
+                }
+            }
+        }
+        .frame(height: 3)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - Row 2 Live Active Telemetry Strip
+
+    private func liveTelemetryStrip(summary: DinggaoUsageSummary, compact: Bool) -> some View {
+        let visibleAgents = Array(summary.liveAgents.prefix(2))
+        let overflowCount = max(0, summary.liveAgents.count - visibleAgents.count)
+
+        return HStack(spacing: 8) {
+            // Left tag
+            HStack(spacing: 5) {
+                Image(systemName: summary.liveAgents.isEmpty ? "waveform.path" : "waveform.path.ecg")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(summary.liveAgents.isEmpty ? stage.inkTertiary : stage.focalAccent)
+                Text("活跃")
+                    .panelFont(size: 11.5, weight: .semibold)
+                    .foregroundColor(stage.inkSecondary)
+            }
+            .padding(.trailing, 6)
+            .overlay(alignment: .trailing) {
+                Rectangle().fill(stage.hairline).frame(width: 1, height: 16)
+            }
+
+            if visibleAgents.isEmpty {
+                Text(summary.recentIdleNote)
+                    .panelFont(size: 12, weight: .medium)
+                    .foregroundColor(stage.inkSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            } else {
+                HStack(spacing: 7) {
+                    ForEach(visibleAgents) { agent in
+                        liveAgentChip(agent: agent, compact: compact)
+                    }
+                    if overflowCount > 0 {
+                        Text("+\(overflowCount)")
+                            .panelFont(size: 11, weight: .semibold)
+                            .monospacedDigit()
+                            .foregroundColor(stage.inkSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Capsule(style: .continuous).fill(stage.insetSurface))
+                            .overlay(Capsule(style: .continuous).strokeBorder(stage.hairline, lineWidth: 0.8))
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+
+            if let quota = summary.tightestQuota {
+                tightestQuotaPill(quota: quota, compact: compact)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: compact ? 40 : 44)
+        .dinggaoChrome(cornerRadius: 14)
+    }
+
+    private func liveAgentChip(agent: DinggaoUsageLiveAgent, compact: Bool) -> some View {
+        let isWaiting = agent.status == .waiting
+        let accent = isWaiting ? stage.warning : DinggaoUsagePalette.seriesColor(for: agent.family, in: stage)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+        let metaParts: [String] = {
+            var p: [String] = []
+            if isWaiting {
+                p.append("待确认")
+            } else if !compact && !agent.model.isEmpty {
+                p.append(agent.model)
+            }
+            if let ctx = agent.contextFill {
+                p.append("\(Int((ctx * 100).rounded()))%")
+            }
+            if let rate = agent.ratePerMin, rate >= 100 {
+                p.append(DinggaoUsageFormat.ratePerMin(rate))
+            } else if !compact && !agent.lastTool.isEmpty && !isWaiting {
+                p.append("\(agent.lastTool)()")
+            }
+            return p
+        }()
+
+        let canJumpWork = model.pages.contains { $0.id == "work" }
+        let chipBody = VStack(spacing: 0) {
+            HStack(spacing: 5) {
+                Image(systemName: isWaiting ? "exclamationmark.circle.fill" : agent.family.symbolName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(accent)
+
+                Text(agent.title)
+                    .panelFont(size: 12, weight: .semibold)
+                    .foregroundColor(stage.inkPrimary)
+                    .lineLimit(1)
+
+                originCapsule(agent.isCindy ? "Cindy" : "外部", isCindy: agent.isCindy)
+
+                if !metaParts.isEmpty {
+                    Text(metaParts.joined(separator: " · "))
+                        .panelFont(size: 11, weight: .medium)
+                        .monospacedDigit()
+                        .foregroundColor(isWaiting ? stage.warning : stage.inkSecondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 5)
+            .padding(.bottom, 4)
+
+            // 2.5pt context window hairline along bottom edge of chip
+            GeometryReader { g in
+                let fill = CGFloat(min(1, max(0, agent.contextFill ?? 0)))
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(stage.isDark ? Color.white.opacity(0.06) : Color(panelHex: "0F172A").opacity(0.06))
+                    if fill > 0.01 {
+                        Rectangle()
+                            .fill(fill >= 0.90 ? stage.danger : accent)
+                            .frame(width: max(3, g.size.width * fill))
+                    }
+                }
+            }
+            .frame(height: 2.5)
+        }
+        .background(shape.fill(stage.insetSurface))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(isWaiting ? stage.warning.opacity(0.40) : stage.hairline, lineWidth: 0.85))
+        .contentShape(Rectangle())
+
+        return Button {
+            if canJumpWork {
+                model.select("work", manual: true)
+            }
+        } label: {
+            chipBody
+        }
+        .buttonStyle(.plain)
+        .disabled(!canJumpWork)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(agent.title)，\(agent.isCindy ? "Cindy" : "外部")")
+        .accessibilityValue(metaParts.joined(separator: "，"))
+        .accessibilityHint(canJumpWork ? "点按前往会话页" : "")
+    }
+
+    private func tightestQuotaPill(quota: DinggaoUsageTightestQuota, compact: Bool) -> some View {
+        let isAlert = quota.severity != .normal
+        let canJumpQuotas = model.pages.contains { $0.id == "ai" }
+        let tint: Color = {
+            switch quota.severity {
+            case .normal: return stage.inkSecondary
+            case .warning: return stage.warning
+            case .critical: return stage.danger
+            }
+        }()
+        let pctStr = String(format: "%.0f%%", quota.percent.rounded())
+        let label = compact
+            ? "\(quota.providerName) \(quota.limitLabel) · \(pctStr)"
+            : "最紧额度 \(quota.providerName) \(quota.limitLabel) · \(pctStr)"
+
+        let pillBody = HStack(spacing: 5) {
+            Image(systemName: isAlert ? "exclamationmark.triangle.fill" : "gauge")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(tint)
+            Text(label)
+                .panelFont(size: 11.5, weight: .semibold)
+                .monospacedDigit()
+                .foregroundColor(isAlert ? tint : stage.inkPrimary)
+                .lineLimit(1)
+            if !quota.resetShort.isEmpty {
+                Text(quota.resetShort)
+                    .panelFont(size: 11, weight: .medium)
+                    .monospacedDigit()
+                    .foregroundColor(isAlert ? tint.opacity(0.9) : stage.inkTertiary)
+                    .lineLimit(1)
+            }
+            if canJumpQuotas {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(isAlert ? tint.opacity(0.75) : stage.inkTertiary)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isAlert ? tint.opacity(stage.isDark ? 0.14 : 0.10) : stage.insetSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(isAlert ? tint.opacity(stage.isDark ? 0.36 : 0.28) : stage.hairline, lineWidth: 0.85)
+        )
+        .contentShape(Rectangle())
+
+        return Button {
+            if canJumpQuotas {
+                model.select("ai", manual: true)
+            }
+        } label: {
+            pillBody
+        }
+        .buttonStyle(.plain)
+        .disabled(!canJumpQuotas)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("最紧额度提示")
+        .accessibilityValue("\(quota.providerName) \(quota.limitLabel) 已用 \(pctStr)\(quota.resetShort.isEmpty ? "" : "，\(quota.resetShort) 后重置")")
+        .accessibilityHint(canJumpQuotas ? "点按前往额度页" : "")
+    }
+
+    // MARK: - Row 3 Left Top: Stacked Bar Chart Card
+
+    private func dailyBarChartCard(summary: DinggaoUsageSummary, compact: Bool) -> some View {
+        let scrubbedCol: DinggaoUsageBarColumn? = scrubbedBarIndex.flatMap {
+            summary.barColumns.indices.contains($0) ? summary.barColumns[$0] : nil
+        }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(summary.isHourlyBars ? "今日分时 Token 消耗" : "每日 Token 消耗")
+                        .panelFont(size: 14, weight: .semibold)
+                        .foregroundColor(stage.inkPrimary)
+                    Text("按工具堆叠")
+                        .panelFont(size: 11.5, weight: .medium)
+                        .foregroundColor(stage.inkTertiary)
+                }
+                Spacer(minLength: 4)
+
+                if let col = scrubbedCol {
+                    HStack(spacing: 6) {
+                        Text(col.fullLabel)
+                            .foregroundColor(stage.accentPillForeground)
+                        Text(DinggaoUsageFormat.tokens(col.total))
+                            .foregroundColor(stage.inkPrimary)
+                        if !compact && !col.topSummary.isEmpty {
+                            Text(col.topSummary)
+                                .foregroundColor(stage.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .panelFont(size: 11.5, weight: .semibold)
+                    .monospacedDigit()
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Capsule(style: .continuous).fill(stage.insetSurface))
+                    .overlay(Capsule(style: .continuous).strokeBorder(stage.focalAccent.opacity(0.35), lineWidth: 0.85))
+                } else {
+                    Text(
+                        summary.barPeakTotal > 0
+                            ? (summary.isHourlyBars
+                                ? "峰值 \(DinggaoUsageFormat.tokens(summary.barPeakTotal)) · 时均 \(DinggaoUsageFormat.tokens(summary.barAverage)) · \(summary.barActiveBuckets)h"
+                                : "峰值 \(DinggaoUsageFormat.tokens(summary.barPeakTotal)) · 日均 \(DinggaoUsageFormat.tokens(summary.barAverage))")
+                            : "暂无数据"
+                    )
+                    .panelFont(size: 11.5, weight: .medium)
+                    .monospacedDigit()
+                    .foregroundColor(stage.inkTertiary)
+                    .lineLimit(1)
+                }
+            }
+
+            DinggaoUsageStackedBarChart(
+                columns: summary.barColumns,
+                ceiling: summary.barCeiling,
+                isHourly: summary.isHourlyBars,
+                scrubbedIndex: $scrubbedBarIndex
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // Series Legend
+            HStack(spacing: 10) {
+                HStack(spacing: 11) {
+                    ForEach(DinggaoUsageFamily.allCases, id: \.self) { fam in
+                        HStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                .fill(DinggaoUsagePalette.seriesColor(for: fam, in: stage))
+                                .frame(width: 8, height: 8)
+                            Text(fam.legendTitle)
+                                .panelFont(size: 11, weight: .medium)
+                                .foregroundColor(stage.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                Spacer(minLength: 4)
+                if !compact {
+                    Text(summary.isHourlyBars ? "点按或滑动查分时明细" : "点按或滑动查单日明细")
+                        .panelFont(size: 11, weight: .medium)
+                        .foregroundColor(stage.inkTertiary)
+                }
+            }
+            .padding(.top, 5)
+            .overlay(alignment: .top) {
+                Rectangle().fill(stage.hairline).frame(height: 0.75)
+            }
+        }
+        .padding(.horizontal, 15)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .dinggaoChrome(cornerRadius: 18)
+    }
+
+    // MARK: - Row 3 Left Bottom: Activity Heatmap Card
+
+    private func heatmapCard(summary: DinggaoUsageSummary, weeks: Int, compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("活跃热力图")
+                        .panelFont(size: 14, weight: .semibold)
+                        .foregroundColor(stage.inkPrimary)
+                    if let hit = scrubbedHeatmapCell {
+                        Text("\(DinggaoUsageFormat.chineseDayLabel(hit.day)) · \(DinggaoUsageFormat.tokens(hit.tokens))")
+                            .panelFont(size: 11.5, weight: .semibold)
+                            .monospacedDigit()
+                            .foregroundColor(stage.accentPillForeground)
+                    } else {
+                        Text("近 \(weeks) 周 · 每日总消耗强度")
+                            .panelFont(size: 11.5, weight: .medium)
+                            .foregroundColor(stage.inkTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 3.5) {
+                    Text("少")
+                        .panelFont(size: 11, weight: .medium)
+                        .foregroundColor(stage.inkTertiary)
+                    ForEach(0..<5, id: \.self) { lvl in
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(DinggaoUsagePalette.heatmapColor(level: lvl, in: stage))
+                            .frame(width: 9, height: 9)
+                    }
+                    Text("多")
+                        .panelFont(size: 11, weight: .medium)
+                        .foregroundColor(stage.inkTertiary)
+                }
+                .accessibilityHidden(true)
+            }
+
+            DinggaoUsageHeatmapView(
+                cells: summary.heatmapCells,
+                selectedCell: $scrubbedHeatmapCell
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, compact ? 10 : 11)
+        .dinggaoChrome(cornerRadius: 18)
+    }
+
+    // MARK: - Row 3 Right: Breakdown Card (By Tool / By Model)
+
+    private func breakdownCard(summary: DinggaoUsageSummary, compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("消耗构成")
+                    .panelFont(size: 14, weight: .semibold)
+                    .foregroundColor(stage.inkPrimary)
+                Spacer(minLength: 4)
+                segmentedControl(
+                    items: DinggaoUsageBreakdownMode.allCases,
+                    selection: $breakdownMode,
+                    label: \.label,
+                    accessibilityName: "统计维度",
+                    slim: true
+                )
+            }
+            .padding(.bottom, 9)
+
+            // Proportional Composition Bar
+            GeometryReader { g in
+                let w = max(1, g.size.width)
+                let shares = summary.familyShares
+                let totalGap = CGFloat(max(0, shares.count - 1)) * 2.0
+                let usableW = max(1, w - totalGap)
+                HStack(spacing: 2) {
+                    if shares.isEmpty {
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(stage.isDark ? Color.white.opacity(0.07) : Color(panelHex: "0F172A").opacity(0.07))
+                    } else {
+                        ForEach(shares.indices, id: \.self) { i in
+                            let item = shares[i]
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(DinggaoUsagePalette.seriesColor(for: item.family, in: stage))
+                                .frame(width: max(3, usableW * CGFloat(item.sharePct / 100.0)))
+                        }
+                    }
+                }
+            }
+            .frame(height: 8)
+            .padding(.bottom, 9)
+            .accessibilityHidden(true)
+
+            // Column micro-header
+            HStack {
+                Text(breakdownMode == .tools ? "工具 / 归属（蓝点 = 活跃）" : "模型 / 归属（蓝点 = 活跃）")
+                Spacer()
+                Text("\(timeRange.shortPeriodLabel) / 占比")
+            }
+            .panelFont(size: 11, weight: .semibold)
+            .foregroundColor(stage.inkTertiary)
+            .padding(.bottom, 5)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(stage.hairline).frame(height: 0.75)
+            }
+
+            if summary.breakdownRows.isEmpty {
+                CardEmpty("当前筛选条件下暂无消耗记录", "tray")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                PanelList {
+                    LazyVStack(spacing: compact ? 6 : 7) {
+                        ForEach(summary.breakdownRows) { row in
+                            Button {
+                                selectedRow = row
+                            } label: {
+                                breakdownRowView(row: row, maxSharePct: summary.maxBreakdownSharePct)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                }
+            }
+
+            // Footer hint
+            HStack {
+                Text("已按会话 ID 去重 · 区分 Cindy 与外部工具")
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("点按看明细 ›")
+            }
+            .panelFont(size: 11, weight: .medium)
+            .foregroundColor(stage.inkTertiary)
+            .padding(.top, 6)
+            .overlay(alignment: .top) {
+                Rectangle().fill(stage.hairline).frame(height: 0.75)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .dinggaoChrome(cornerRadius: 18)
+    }
+
+    private func breakdownRowView(row: DinggaoUsageBreakdownRow, maxSharePct: Double) -> some View {
+        let color = DinggaoUsagePalette.seriesColor(for: row.family, in: stage)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let cacheText = row.totals.cacheHitPct.map { "缓存 \(DinggaoUsageFormat.percent($0))" } ?? "无缓存"
+        let subLine: String = {
+            if breakdownMode == .tools {
+                return "今日 \(DinggaoUsageFormat.tokens(row.todayTokens)) · \(cacheText) · \(row.secondaryCount) 模型"
+            }
+            let hitSuffix = row.totals.cacheHitPct.map { " (\(DinggaoUsageFormat.percent($0)))" } ?? ""
+            return "入 \(DinggaoUsageFormat.tokens(row.totals.input)) · 出 \(DinggaoUsageFormat.tokens(row.totals.output)) · 缓读 \(DinggaoUsageFormat.tokens(row.totals.cacheRead))\(hitSuffix)"
+        }()
+
+        return HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(color.opacity(stage.isDark ? 0.14 : 0.10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(color.opacity(0.32), lineWidth: 0.8)
+                    )
+                Image(systemName: row.family.symbolName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(color)
+            }
+            .frame(width: 28, height: 28)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    if row.isLiveActive {
+                        Circle()
+                            .fill(stage.focalAccent)
+                            .frame(width: 5.5, height: 5.5)
+                    }
+                    Text(row.name)
+                        .panelFont(size: 13.5, weight: .semibold)
+                        .foregroundColor(stage.inkPrimary)
+                        .lineLimit(1)
+                    originCapsule(row.originTag, isCindy: row.isCindyOrigin)
+                    Spacer(minLength: 4)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(DinggaoUsageFormat.tokens(row.totals.total))
+                            .panelFont(size: 13.5, weight: .bold, design: .monospaced)
+                            .monospacedDigit()
+                            .foregroundColor(stage.inkPrimary)
+                        Text(DinggaoUsageFormat.percent(row.sharePct))
+                            .panelFont(size: 11.5, weight: .semibold)
+                            .monospacedDigit()
+                            .foregroundColor(stage.inkSecondary)
+                            .frame(minWidth: 38, alignment: .trailing)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(subLine)
+                        .panelFont(size: 11.5, weight: .medium)
+                        .monospacedDigit()
+                        .foregroundColor(stage.inkTertiary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    GeometryReader { g in
+                        let fill = min(1.0, max(0.04, row.sharePct / max(1.0, maxSharePct)))
+                        ZStack(alignment: .leading) {
+                            Capsule(style: .continuous)
+                                .fill(stage.isDark ? Color.white.opacity(0.07) : Color(panelHex: "0F172A").opacity(0.07))
+                            Capsule(style: .continuous)
+                                .fill(color)
+                                .frame(width: max(3, g.size.width * CGFloat(fill)))
+                        }
+                    }
+                    .frame(width: 48, height: 4)
+                    .accessibilityHidden(true)
+                }
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(stage.inkTertiary.opacity(0.75))
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(minHeight: 56)
+        .background(shape.fill(stage.insetSurface))
+        .overlay(shape.strokeBorder(stage.hairline, lineWidth: 0.8))
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(row.name)，\(row.originTag)\(row.isLiveActive ? "，当前活跃" : "")")
+        .accessibilityValue("\(DinggaoUsageFormat.tokens(row.totals.total))，占比 \(DinggaoUsageFormat.percent(row.sharePct))，\(subLine)")
+        .accessibilityHint("点按查看输入、输出与缓存详情")
+    }
+
+    // MARK: - Shared Small Controls
+
+    private func originCapsule(_ text: String, isCindy: Bool) -> some View {
+        let fg = isCindy ? stage.accentPillForeground : DinggaoUsagePalette.externalPillForeground(in: stage)
+        let bg = isCindy
+            ? stage.focalAccent.opacity(stage.isDark ? 0.14 : 0.09)
+            : DinggaoUsagePalette.externalPillBackground(in: stage)
+        let bd = isCindy
+            ? stage.focalAccent.opacity(stage.isDark ? 0.34 : 0.24)
+            : DinggaoUsagePalette.externalPillBorder(in: stage)
+
+        return Text(text)
+            .panelFont(size: 10.5, weight: .semibold)
+            .foregroundColor(fg)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Capsule(style: .continuous).fill(bg))
+            .overlay(Capsule(style: .continuous).strokeBorder(bd, lineWidth: 0.75))
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func segmentedControl<T: Hashable>(
+        items: [T],
+        selection: Binding<T>,
+        label: @escaping (T) -> String,
+        accessibilityName: String,
+        slim: Bool = false
+    ) -> some View {
+        let outerShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let innerShape = RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+        let segBg = stage.isDark ? stage.insetSurface : Color(panelHex: "E9EDF4")
+        let activeBg = stage.isDark ? Color(panelHex: "161D2B") : Color.white
+        let activeBd = stage.isDark ? stage.focalAccent.opacity(0.28) : Color(panelHex: "0F172A").opacity(0.08)
+
+        return HStack(spacing: 2) {
+            ForEach(items, id: \.self) { item in
+                let active = selection.wrappedValue == item
+                Button {
+                    if reduceMotion {
+                        selection.wrappedValue = item
+                    } else {
+                        withAnimation(.easeOut(duration: 0.16)) { selection.wrappedValue = item }
+                    }
+                } label: {
+                    Text(label(item))
+                        .panelFont(size: slim ? 12 : 12.5, weight: active ? .semibold : .medium)
+                        .foregroundColor(active ? stage.inkPrimary : stage.inkSecondary)
+                        .padding(.horizontal, slim ? 10 : 11)
+                        .frame(height: slim ? 24 : 26)
+                        .background {
+                            if active {
+                                innerShape.fill(activeBg)
+                                    .overlay(innerShape.strokeBorder(activeBd, lineWidth: 0.8))
+                                    .shadow(color: .black.opacity(stage.isDark ? 0.18 : 0.06), radius: 2, x: 0, y: 1)
+                            }
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(accessibilityName)：\(label(item))")
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 3)
+        .frame(height: slim ? 30 : 34)
+        .background(outerShape.fill(segBg))
+        .overlay(outerShape.strokeBorder(stage.hairline, lineWidth: 0.85))
+    }
+}
+
+// MARK: - Progressive Disclosure Sheet 1: Tool / Model Detail Sheet
+
+private struct AIUsageDetailSheet: View {
+    let row: DinggaoUsageBreakdownRow
+    let range: DinggaoUsageRange
+    let mode: DinggaoUsageBreakdownMode
+
+    @Environment(\.dinggaoStage) private var stage
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        CompatNavigation {
+            List {
+                Section("\(range.shortPeriodLabel)汇总") {
+                    InfoRow("总 Token", value: DinggaoUsageFormat.tokens(row.totals.total))
+                    InfoRow("有效输入（非缓存）", value: DinggaoUsageFormat.tokens(row.totals.input))
+                    InfoRow("输出 Token", value: DinggaoUsageFormat.tokens(row.totals.output))
+                    InfoRow("缓存读取", value: DinggaoUsageFormat.tokens(row.totals.cacheRead))
+                    InfoRow("缓存写入", value: DinggaoUsageFormat.tokens(row.totals.cacheWrite))
+                    InfoRow(
+                        "缓存命中率",
+                        value: row.totals.cacheHitPct.map(DinggaoUsageFormat.percent) ?? "—"
+                    )
+                    InfoRow("占比", value: DinggaoUsageFormat.percent(row.sharePct))
+                }
+
+                if !row.subSplits.isEmpty {
+                    Section(mode == .models ? "按调用来源拆分（自动去重）" : "按模型拆分") {
+                        ForEach(row.subSplits) { sub in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sub.title)
+                                        .font(.body.weight(.medium))
+                                    let hit = sub.totals.cacheHitPct.map { "缓存 \(DinggaoUsageFormat.percent($0))" } ?? ""
+                                    Text("入 \(DinggaoUsageFormat.tokens(sub.totals.input)) · 出 \(DinggaoUsageFormat.tokens(sub.totals.output))\(hit.isEmpty ? "" : " · \(hit)")")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text(DinggaoUsageFormat.tokens(sub.totals.total))
+                                        .font(.body.weight(.semibold).monospacedDigit())
+                                    Text(DinggaoUsageFormat.percent(sub.sharePct))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                Section("实时与峰值") {
+                    InfoRow(
+                        "当前实时速率",
+                        value: row.liveRatePerMin >= 1 ? DinggaoUsageFormat.ratePerMin(row.liveRatePerMin) : "当前闲置"
+                    )
+                    InfoRow("今日累计", value: DinggaoUsageFormat.tokens(row.todayTokens))
+                    if !row.peakDayLabel.isEmpty && row.peakDayTokens > 0 {
+                        InfoRow(
+                            "单日峰值",
+                            value: "\(DinggaoUsageFormat.tokens(row.peakDayTokens)) (\(row.peakDayLabel))"
+                        )
+                    }
+                    InfoRow(
+                        "估算 API 成本",
+                        value: row.totals.costUsd > 0.005
+                            ? String(format: "$%.2f", row.totals.costUsd)
+                            : "订阅制 · 暂无估值"
+                    )
+                }
+            }
+            .navigationTitle("\(row.name) · \(row.originTag)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .compatMediumLargeDetents()
+    }
+}
+
+// MARK: - Progressive Disclosure Sheet 2: Data Sources Transparency Sheet
+
+private struct AIUsageSourcesSheet: View {
+    let sources: [DinggaoUsageSourceInfo]
+    let updatedAtMs: Double?
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        CompatNavigation {
+            List {
+                Section("本机扫描数据源（Mac）") {
+                    ForEach(sources) { src in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(src.name)
+                                    .font(.body.weight(.medium))
+                                let detail: String = {
+                                    if src.id == "cindy" {
+                                        if src.sessionsCount > 0 || src.recordsCount > 0 {
+                                            return "\(src.note) · \(src.sessionsCount) 份账本 / \(src.recordsCount) 条日记录"
+                                        }
+                                        return src.note
+                                    }
+                                    return src.sessionsCount > 0
+                                        ? "\(src.note) · \(src.sessionsCount) 个会话"
+                                        : src.note
+                                }()
+                                Text(detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Label(
+                                src.isSynced ? "已同步" : "暂无日志",
+                                systemImage: src.isSynced ? "checkmark.circle.fill" : "clock"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(src.isSynced ? Color.green : Color.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                Section("实时流与隐私边界") {
+                    Label(
+                        "实时消耗速率、60 分钟脉冲曲线、活跃会话与最紧额度直接复用 Mac 本地 2s 增量流，空闲时 0% 后台轮询。",
+                        systemImage: "waveform.path.ecg"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                    Label(
+                        "仅在 Mac 本地增量解析 Token 计数、模型名与时间戳，绝不读取或发送任何对话正文至 iPad。纯浏览器网页聊天无本地日志，暂不纳入自动统计。",
+                        systemImage: "hand.raised.fill"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                    if let ms = updatedAtMs, ms > 0 {
+                        InfoRow(
+                            "最近同步",
+                            value: Date(timeIntervalSince1970: ms / 1000.0)
+                                .formatted(date: .omitted, time: .standard)
+                        )
+                    }
+                }
+            }
+            .navigationTitle("本机 AI 数据源")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .compatMediumLargeDetents()
+    }
+}

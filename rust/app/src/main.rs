@@ -432,6 +432,8 @@ async fn run_server(
         config_dir.join("github-stars.json"),
     );
     let quota_monitor = pb_ai::quotas::QuotaMonitor::with_config(config_store.clone());
+    let usage_monitor =
+        pb_ai::usage::UsageMonitor::new(Some(config_dir.join("ai-usage-cache.json")));
     let approval_store =
         pb_ai::approvals::ApprovalStore::new(push_store.clone(), config_store.clone());
     let copilot_approvals = pb_ai::copilot::CopilotApprovals::new(
@@ -739,6 +741,7 @@ async fn run_server(
     let ai = units::pb_ai::AiState {
         sessions: session_monitor.clone(),
         quotas: quota_monitor,
+        usage: usage_monitor,
         github_stars,
         approvals: approval_store.clone(),
         copilot: copilot_approvals,

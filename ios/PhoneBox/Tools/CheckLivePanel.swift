@@ -60,6 +60,12 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
                 }
             }
             return "\(providers.count) providers, \(n) measured limits"
+        case "ai-usage":
+            guard case .array(let daily) = data["daily"],
+                case .array(let heatmap) = data["heatmap"],
+                case .array(let sources) = data["sources"]
+            else { return nil }
+            return "\(daily.count) days, \(heatmap.count) heatmap cells, \(sources.count) sources"
         case "controls/state":
             guard case .array(let players) = data["media"] else { return nil }
             for p in players {
@@ -111,7 +117,7 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
         }
         let types = Set(widgets.map { $0["type"].string })
         var paths = Set(PanelRuntime.endpoints.values).union([
-            "controls/state", "controls/levels", "state", "work", "quotas", "calendar", "push", "ha/states?ids=",
+            "controls/state", "controls/levels", "state", "work", "quotas", "ai-usage", "calendar", "push", "ha/states?ids=",
         ])
         paths.remove("clipboard")
         if !types.contains("stocks") { paths.remove("stocks") }

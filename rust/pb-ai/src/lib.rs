@@ -18,6 +18,7 @@ pub mod http_pool;
 pub mod quotas;
 pub mod sessions;
 pub mod time_util;
+pub mod usage;
 pub mod vibe_quota;
 
 #[cfg(test)]

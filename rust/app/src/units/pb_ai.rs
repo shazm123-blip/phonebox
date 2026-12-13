@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 pub struct AiState {
     pub sessions: Arc<pb_ai::sessions::SessionMonitor>,
     pub quotas: Arc<pb_ai::quotas::QuotaMonitor>,
+    pub usage: Arc<pb_ai::usage::UsageMonitor>,
     pub github_stars: Arc<pb_ai::github_stars::GitHubStarsMonitor>,
     pub approvals: Arc<pb_ai::approvals::ApprovalStore>,
     pub copilot: Arc<pb_ai::copilot::CopilotApprovals>,
@@ -109,6 +110,14 @@ pub async fn get_quotas(State(st): State<AiState>) -> Response {
     let payload = tokio::task::spawn_blocking(move || quotas.api_response())
         .await
         .unwrap_or_else(|_| json!({ "providers": [], "overview": Value::Null }));
+    json_resp(StatusCode::OK, &payload)
+}
+
+pub async fn get_ai_usage(State(st): State<AiState>) -> Response {
+    let usage = st.usage.clone();
+    let payload = tokio::task::spawn_blocking(move || usage.api_response())
+        .await
+        .unwrap_or_else(|_| json!({ "daily": [], "heatmap": [], "sources": [] }));
     json_resp(StatusCode::OK, &payload)
 }
 

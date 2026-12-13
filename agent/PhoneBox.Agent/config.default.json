@@ -185,6 +185,7 @@
   "pages": [
     { "template": "home" },
     { "template": "ai" },
+    { "template": "ai-usage" },
     { "template": "work" },
     { "template": "system" },
     { "template": "procs" },

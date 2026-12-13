@@ -24,8 +24,9 @@ pub(crate) fn newest_first<T: Clone>(
 }
 
 const GLOBAL: &str = "Library/Application Support/CindyGlobal";
+const LEGACY_CINDY: &str = "Library/Application Support/Cindy";
 
-fn subdirs(parent: &Path, prefix: &str) -> Vec<PathBuf> {
+pub(crate) fn subdirs(parent: &Path, prefix: &str) -> Vec<PathBuf> {
     let mut dirs: Vec<_> = fs::read_dir(parent)
         .into_iter()
         .flatten()
@@ -63,7 +64,7 @@ pub(super) fn cindy_key(home: &Path, root: &Path) -> String {
     format!("cindy-{}", hex::encode(&digest[..4]))
 }
 
-pub(super) fn cindy_codex_roots(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn cindy_codex_roots(home: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(global) = directory(home, GLOBAL) {
         roots.extend(directory(&global, "codex-home/sessions"));
@@ -77,6 +78,41 @@ pub(super) fn cindy_codex_roots(home: &Path) -> Vec<PathBuf> {
         roots.extend(directory(&account, "sessions"));
     }
     roots
+}
+
+pub(crate) fn cindy_usage_ledger_files(home: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for base in [GLOBAL, LEGACY_CINDY] {
+        let Some(owners) = directory(home, base).and_then(|g| directory(&g, "owners")) else {
+            continue;
+        };
+        for owner in subdirs(&owners, "") {
+            let p = owner.join("provider-usage-by-party.json");
+            if p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                files.push(p);
+            }
+        }
+    }
+    files
+}
+
+/// Collects Cindy's non-credential briefing watermark maps (`sessions: { <conv-uuid>: ... }`)
+/// so Antigravity conversations run by Cindy inside `~/.gemini/antigravity-cli/brain` can be
+/// attributed to Cindy without double-counting into external CLI usage.
+pub(crate) fn cindy_agy_watermark_files(home: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for base in [GLOBAL, LEGACY_CINDY] {
+        let Some(owners) = directory(home, base).and_then(|g| directory(&g, "owners")) else {
+            continue;
+        };
+        for owner in subdirs(&owners, "") {
+            let p = owner.join("plugin-engine-briefing-watermarks.json");
+            if p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                files.push(p);
+            }
+        }
+    }
+    files
 }
 
 pub(crate) fn cindy_antigravity_roots(home: &Path) -> Vec<(PathBuf, bool, String)> {
