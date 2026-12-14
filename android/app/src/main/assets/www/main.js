@@ -36,6 +36,7 @@ import './widgets/octoprint.js';
 import './widgets/websites.js';
 import './widgets/jellyfin.js';
 import './widgets/computer-time.js';
+import './widgets/ai-usage.js';
 import './widgets/pet.js';
 import './widgets/phoneapps.js';
 import './widgets/ha-voice.js';

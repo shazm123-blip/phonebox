@@ -2110,10 +2110,16 @@ W.note = {
       const wrap = h('div', 'note-edit');
       // where the browser makes the visible area shorter for the keyboard, the editor stays inside it
       const vv = window.visualViewport;
+      let attached = false;
+      const detach = () => {
+        if (!attached) return;
+        attached = false;
+        vv?.removeEventListener('resize', fit);
+        vv?.removeEventListener('scroll', fit);
+      };
       const fit = () => {
         if (!vv || !wrap.isConnected) {
-          vv?.removeEventListener('resize', fit);
-          vv?.removeEventListener('scroll', fit);
+          detach();
           return;
         }
         const top = vv.height >= window.innerHeight - 2
@@ -2124,12 +2130,14 @@ W.note = {
         wrap.style.bottom = 'auto';
         wrap.classList.toggle('compact', vv.height < 180);
       };
-      vv?.addEventListener('resize', fit);
-      vv?.addEventListener('scroll', fit);
+      if (vv) {
+        attached = true;
+        vv.addEventListener('resize', fit);
+        vv.addEventListener('scroll', fit);
+      }
       // every way out closes through here, so no resize/scroll listener outlives the editor
       const close = () => {
-        vv?.removeEventListener('resize', fit);
-        vv?.removeEventListener('scroll', fit);
+        detach();
         wrap.remove();
       };
       wrap.close = close; // Escape and Back (main.js) close through it too

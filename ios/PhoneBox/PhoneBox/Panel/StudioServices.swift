@@ -217,7 +217,10 @@ struct MusicQueue: View {
         let playing = d["playing"].bool()
         let modes = ["off", "context", "track"]
         let start = modes.firstIndex(of: d["repeat"].string) ?? 0
-        let next = [1, 2].map { modes[(start + $0) % 3] }.first { $0 == "off" || !no.contains("toggling_repeat_" + $0) }
+        let candidates: [String] = [modes[(start + 1) % 3], modes[(start + 2) % 3]]
+        let next: String? = candidates.first { mode in
+            mode == "off" || !no.contains("toggling_repeat_\(mode)")
+        }
         return LazyVGrid(columns: [GridItem(.adaptive(minimum: 42), spacing: 4)]) {
             Button {
                 send("shuffle", String(!d["shuffle"].bool()))

@@ -79,7 +79,7 @@ pub fn local_day_and_hour(epoch_ms: i64) -> (i64, u8, i64) {
     let m = (tm.tm_mon + 1).clamp(1, 12) as u32;
     let d = tm.tm_mday.clamp(1, 31) as u32;
     let hour = tm.tm_hour.clamp(0, 23) as u8;
-    let offset = tm.tm_gmtoff as i64;
+    let offset = tm.tm_gmtoff;
     (days_from_civil(y, m, d), hour, offset)
 }
 

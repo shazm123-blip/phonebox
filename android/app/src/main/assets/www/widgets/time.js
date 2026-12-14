@@ -549,10 +549,16 @@ W.checklist = {
       let shown = [...items], version = cfgVersion, busy = false;
       const wrap = h('div', 'note-edit cl-edit'); // .note-edit: Escape and Back close it (main.js)
       const vv = window.visualViewport;
+      let attached = false;
+      const detach = () => {
+        if (!attached) return;
+        attached = false;
+        vv?.removeEventListener('resize', fit);
+        vv?.removeEventListener('scroll', fit);
+      };
       const fit = () => {
         if (!vv || !wrap.isConnected) {
-          vv?.removeEventListener('resize', fit);
-          vv?.removeEventListener('scroll', fit);
+          detach();
           return;
         }
         const top = vv.height >= window.innerHeight - 2
@@ -563,11 +569,13 @@ W.checklist = {
         wrap.style.bottom = 'auto';
         wrap.classList.toggle('compact', vv.height < 180);
       };
-      vv?.addEventListener('resize', fit);
-      vv?.addEventListener('scroll', fit);
+      if (vv) {
+        attached = true;
+        vv.addEventListener('resize', fit);
+        vv.addEventListener('scroll', fit);
+      }
       const close = () => {
-        vv?.removeEventListener('resize', fit);
-        vv?.removeEventListener('scroll', fit);
+        detach();
         wrap.remove();
       };
       wrap.close = close;

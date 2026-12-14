@@ -26,7 +26,7 @@
     ['snip', 'Snip', '✂️', '#14b8a6'], ['taskmgr', 'Task Manager', '📊', '#22c55e'], ['mute', 'Mute', '🔇', '#f59e0b'],
     ['screenoff', 'Screen Off', '🌙', '#8b5cf6'], ['lock', 'Lock', '🔒', '#ef4444'], ['settings', 'Settings', '⚙️', '#94a3b8'],
   ].map(([id, label, icon, color]) => ({ id, label, icon, color, cmd: id === 'mute' ? 'builtin:mute' : 'demo', args: null, toggle: false }));
-  const PAGES = ['home', 'dashboard', 'ai', 'work', 'system', 'procs', 'deck', 'music', 'status', 'ambient', 'world', 'daily', 'markets', 'feeds', 'focus', 'calm', 'clock', 'automation', 'planner', 'nightstand', 'weekend', 'focuswork',
+  const PAGES = ['home', 'dashboard', 'ai', 'ai-usage', 'work', 'system', 'procs', 'deck', 'music', 'status', 'ambient', 'world', 'daily', 'markets', 'feeds', 'focus', 'calm', 'clock', 'automation', 'planner', 'nightstand', 'weekend', 'focuswork',
     'codexbar', 'devops', 'audio-deck', 'stream-deck', 'meeting-deck', 'development-deck', 'music-deck', 'system-deck', 'desktop', 'music-visualizer', 'hermes'];
 
   let catalog = null;
@@ -486,6 +486,67 @@
       // off by default, so it shows only where a widget or the shared list picks Cline
       { id: 'cline', name: 'Cline', plan: '$12.40 left', updatedAt: n - 130e3, extra: 'Pro', error: null, codex: null, source: 'local', limits: [] },
     ] };
+  }
+
+  function aiUsage() {
+    const todayDate = new Date();
+    const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const todayStr = ymd(todayDate);
+    const daily = [];
+    for (let i = 29; i >= 0; i--) {
+      const d = new Date(todayDate);
+      d.setDate(d.getDate() - i);
+      const scale = 0.6 + ((29 - i) % 7) * 0.12;
+      daily.push({
+        day: ymd(d),
+        entries: [
+          { toolId: 'cindy-claude', toolName: 'Cindy · Claude', family: 'claude', origin: 'cindy', model: 'Claude Opus', input: Math.round(180_000 * scale), output: Math.round(42_000 * scale), cacheRead: Math.round(920_000 * scale), cacheWrite: Math.round(65_000 * scale), turns: 28, costUsd: Number((2.4 * scale).toFixed(2)) },
+          { toolId: 'codex-cli', toolName: 'Codex CLI', family: 'codex', origin: 'external', model: 'GPT-5 Codex', input: Math.round(120_000 * scale), output: Math.round(31_000 * scale), cacheRead: Math.round(540_000 * scale), cacheWrite: Math.round(28_000 * scale), turns: 19, costUsd: Number((1.35 * scale).toFixed(2)) },
+          { toolId: 'antigravity-ide', toolName: 'Antigravity', family: 'antigravity', origin: 'external', model: 'Gemini Pro', input: Math.round(95_000 * scale), output: Math.round(24_000 * scale), cacheRead: Math.round(410_000 * scale), cacheWrite: Math.round(19_000 * scale), turns: 14, costUsd: Number((0.95 * scale).toFixed(2)) },
+        ],
+      });
+    }
+    const hourlyToday = Array.from({ length: 24 }, (_, hour) => ({
+      hour,
+      entries: hour >= 9 && hour <= 20
+        ? [
+            { toolId: 'cindy-claude', family: 'claude', origin: 'cindy', total: 85_000 + (hour % 4) * 32_000, input: 14_000, output: 4_200, cacheRead: 62_000, cacheWrite: 4_800 },
+            { toolId: 'codex-cli', family: 'codex', origin: 'external', total: 48_000 + (hour % 3) * 18_000, input: 9_000, output: 2_600, cacheRead: 34_000, cacheWrite: 2_400 },
+          ]
+        : [],
+    }));
+    const heatmap = daily.map((d, idx) => ({
+      day: d.day,
+      all: 1_950_000 + (idx % 5) * 320_000,
+      cindy: 1_210_000 + (idx % 5) * 200_000,
+      external: 740_000 + (idx % 5) * 120_000,
+    }));
+    const spark = Array.from({ length: 30 }, (_, i) => Math.round(18_000 + Math.sin(i / 4) * 9_000 + (i % 3) * 3_500));
+    return {
+      updatedAt: now(),
+      today: todayStr,
+      timezoneOffsetSec: -todayDate.getTimezoneOffset() * 60,
+      live: {
+        burnRatePerMin: { all: 42_600, cindy: 26_400, external: 16_200 },
+        peakRatePerMin60m: { all: 58_400, cindy: 36_100, external: 22_300 },
+        lastHourTokens: { all: 1_840_000, cindy: 1_140_000, external: 700_000 },
+        lastHourCacheHitPct: { all: 79.4, cindy: 82.1, external: 74.8 },
+        sparkline60m: { all: spark, cindy: spark.map((v) => Math.round(v * 0.62)), external: spark.map((v) => Math.round(v * 0.38)) },
+        activeToolIds: ['cindy-claude', 'codex-cli', 'antigravity-ide'],
+        activeModels: ['Claude Opus', 'GPT-5 Codex', 'Gemini Pro'],
+        modelRates: { 'Claude Opus': 26_400, 'GPT-5 Codex': 10_800, 'Gemini Pro': 5_400 },
+        toolRates: { 'cindy-claude': 26_400, 'codex-cli': 10_800, 'antigravity-ide': 5_400 },
+        sessionRates: {},
+      },
+      hourlyToday,
+      daily,
+      heatmap,
+      streak: { currentAll: 14, longestAll: 21, currentCindy: 14, longestCindy: 21, currentExternal: 9, longestExternal: 16 },
+      sources: [
+        { id: 'cindy', name: 'Cindy', origin: 'cindy', note: 'Demo ledger', status: 'synced', sessionsCount: 12, recordsCount: 30, lastSyncedAt: now() },
+        { id: 'codex', name: 'Codex CLI', origin: 'external', note: 'Demo logs', status: 'synced', sessionsCount: 8, recordsCount: 30, lastSyncedAt: now() },
+      ],
+    };
   }
 
   function work() {
@@ -1567,6 +1628,7 @@
       return json({ ok: true });
     }
     if (path === '/api/work') return json(work());
+    if (path === '/api/ai-usage') return json(aiUsage());
     if (path === '/api/procs') return json(procs());
     if (path === '/api/procs/detail') return json(procDetail(q.get('name')));
     if (path.startsWith('/api/widget/')) return json({ output: String(3 + Math.floor(Math.random() * 3)), at: now() - 8000, ok: true, running: false, durationMs: 412 });

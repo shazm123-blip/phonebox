@@ -628,10 +628,12 @@ fn normalize_pages(raw_pages: Option<&Value>) -> Value {
         Some(Value::Array(arr)) if !arr.is_empty() => {
             arr.iter().filter(|p| p.is_object()).cloned().collect()
         }
-        _ => ["home", "ai", "ai-usage", "work", "system", "procs", "deck", "music"]
-            .into_iter()
-            .map(|t| json!({ "template": t }))
-            .collect(),
+        _ => [
+            "home", "ai", "ai-usage", "work", "system", "procs", "deck", "music",
+        ]
+        .into_iter()
+        .map(|t| json!({ "template": t }))
+        .collect(),
     };
 
     let bounds = widget_bounds();

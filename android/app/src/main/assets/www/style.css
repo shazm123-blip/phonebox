@@ -2172,6 +2172,42 @@ button.tb-row { cursor: pointer; }
 body[data-theme="white"] .w-computer-time { --q: #1d4ed8; }
 body[data-theme="white"] .cpt-bar { background: var(--line); }
 
+/* ---------- AI usage (widgets/ai-usage.js): live burn rate, period totals, trend bars and top tools ---------- */
+.w-ai-usage { --aiu: #2dd4bf; padding: 9px 12px; display: flex; flex-direction: column; gap: 6px; }
+.w-ai-usage .w-title { align-items: center; overflow: visible; gap: 6px; }
+.aiu-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aiu-controls { margin-inline-start: auto; display: flex; align-items: center; gap: 6px; flex: none; }
+.aiu-live { font-size: 11px; font-weight: 600; color: var(--aiu); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.aiu-chip { flex: none; padding: 3px 7px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); font-size: 11px; font-weight: 600; letter-spacing: 0; text-transform: none; white-space: nowrap; cursor: pointer; }
+.aiu-chip:active { background: var(--card-hi); }
+.aiu-body { flex: 1; min-height: 0; display: grid; gap: 8px 14px; grid-template: "summary list" auto "chart list" minmax(0, 1fr) / minmax(0, 56fr) minmax(0, 44fr); }
+.aiu-summary { grid-area: summary; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.aiu-kpi { padding: 6px 8px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); min-width: 0; }
+.aiu-val { font-size: clamp(14px, min(11cqh, 9cqw), 24px); font-weight: 600; line-height: 1.15; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.aiu-lbl { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.aiu-chart { grid-area: chart; min-height: 0; display: flex; align-items: flex-end; gap: 3px; padding: 6px 8px 2px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); }
+.aiu-col { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 2px; }
+.aiu-bar-wrap { flex: 1; min-height: 0; width: 100%; display: flex; align-items: flex-end; }
+.aiu-bar-wrap i { display: block; width: 100%; min-height: 2px; border-radius: 3px 3px 0 0; background: var(--aiu); opacity: .55; }
+.aiu-col.now .aiu-bar-wrap i { opacity: 1; }
+.aiu-col.now .aiu-lbl { color: var(--text); font-weight: 700; }
+.aiu-list { grid-area: list; min-height: 0; display: flex; flex-direction: column; gap: 7px; overflow-y: auto; touch-action: pan-x pan-y; scrollbar-width: none; }
+.aiu-list::-webkit-scrollbar { display: none; }
+.aiu-row { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; align-items: baseline; font-size: 12px; }
+.aiu-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.aiu-num { font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.aiu-track { grid-column: 1 / -1; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, .08); overflow: hidden; }
+.aiu-track i { display: block; height: 100%; border-radius: inherit; background: var(--aiu); }
+@container (max-width: 360px) {
+  .aiu-body { grid-template: "summary" auto "list" minmax(0, 1fr) / minmax(0, 1fr); }
+  .aiu-chart { display: none; }
+}
+body[data-theme="white"] .w-ai-usage { --aiu: #0f7067; }
+body[data-theme="white"] .aiu-kpi,
+body[data-theme="white"] .aiu-chart,
+body[data-theme="white"] .aiu-chip { background: var(--bg); }
+body[data-theme="white"] .aiu-track { background: var(--line); }
+
 /* ---------- hacker news, exchange rates, crypto ---------- */
 .w-hackernews { padding: 9px 12px; display: flex; flex-direction: column; gap: 4px; }
 .hn-list { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 3px; overflow: hidden; }

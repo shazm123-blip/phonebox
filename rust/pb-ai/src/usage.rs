@@ -153,6 +153,7 @@ struct SourceCounter {
     last_synced_ms: Option<i64>,
 }
 
+#[derive(Default)]
 struct UsageCacheState {
     last_refresh: Option<Instant>,
     last_discovery: Option<Instant>,
@@ -165,24 +166,6 @@ struct UsageCacheState {
     file_summaries: HashMap<PathBuf, CachedFileSummary>,
     disk_loaded: bool,
     disk_dirty: bool,
-}
-
-impl Default for UsageCacheState {
-    fn default() -> Self {
-        Self {
-            last_refresh: None,
-            last_discovery: None,
-            cached_response: None,
-            last_payload_body: None,
-            last_changed_ms: 0,
-            discovered_files: Vec::new(),
-            cindy_ledgers: Vec::new(),
-            cindy_agy_watermarks: Vec::new(),
-            file_summaries: HashMap::new(),
-            disk_loaded: false,
-            disk_dirty: false,
-        }
-    }
 }
 
 pub struct UsageMonitor {
@@ -262,11 +245,7 @@ fn load_disk_cache(path: &Path, out: &mut HashMap<PathBuf, CachedFileSummary>) {
     }
 }
 
-fn save_disk_cache(
-    path: &Path,
-    summaries: &HashMap<PathBuf, CachedFileSummary>,
-    now_ms: i64,
-) {
+fn save_disk_cache(path: &Path, summaries: &HashMap<PathBuf, CachedFileSummary>, now_ms: i64) {
     let cutoff = now_ms - IMMUTABLE_AGE_MS;
     let mut files = HashMap::new();
     for (p, s) in summaries {
@@ -664,108 +643,112 @@ fn parse_antigravity_transcript(
     let mut is_cindy_originator = false;
     let mut spawned_set: HashSet<String> = HashSet::new();
 
-    let mut parse_file =
-        |file_path: &Path, max_step_exclusive: Option<i64>, check_markers: bool| -> Option<i64> {
-            let mut first_step: Option<i64> = None;
-            let mut line_idx: usize = 0;
-            let Ok(mut f) = File::open(file_path) else {
-                return None;
-            };
-            for_each_line(&mut f, MAX_LINE_BYTES, |raw| {
-                let line = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-                if check_markers && line_idx < 20 && !is_cindy_originator {
-                    if has_cindy_transcript_marker(line) {
-                        is_cindy_originator = true;
-                    }
-                }
-                if bytes_contains(line, b"invoke_subagent")
-                    || bytes_contains(line, b"conversationId")
-                {
-                    extract_uuids_into(line, conv_id, &mut spawned_set);
-                }
-                line_idx += 1;
-                if !line.windows(16).any(|w| w == b"PLANNER_RESPONSE") {
-                    if first_step.is_none()
-                        && let Ok(v) = serde_json::from_slice::<Value>(line)
-                        && let Some(idx) = v.get("step_index").and_then(Value::as_i64)
-                    {
-                        first_step = Some(idx);
-                    }
-                    return;
-                }
-                let Ok(v) = serde_json::from_slice::<Value>(line) else {
-                    return;
-                };
-                if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
-                    return;
-                }
-                if let Some(idx) = v.get("step_index").and_then(Value::as_i64) {
-                    if first_step.is_none() {
-                        first_step = Some(idx);
-                    }
-                    if let Some(bound) = max_step_exclusive
-                        && idx >= bound
-                    {
-                        return;
-                    }
-                    if !seen_steps.insert(idx) {
-                        return;
-                    }
-                }
-                let input = v
-                    .get("input_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    .max(0);
-                let output = v
-                    .get("output_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    .max(0);
-                let cache_read = v
-                    .get("cache_read_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    .max(0);
-                let cache_write = v
-                    .get("cache_creation_tokens")
-                    .or_else(|| v.get("cache_write_tokens"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    .max(0);
-                if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
-                    return;
-                }
-                let ts_ms = v
-                    .get("created_at")
-                    .and_then(Value::as_str)
-                    .and_then(parse_iso_ms)
-                    .unwrap_or(mtime_ms);
-                let (day, hour, _) = local_day_and_hour(ts_ms);
-                let model = normalize_model_name(
-                    v.get("model").and_then(Value::as_str).unwrap_or("unknown"),
-                );
-                let t = TokenTotals {
-                    input,
-                    output,
-                    cache_read,
-                    cache_write,
-                    turns: 1,
-                    cost_usd: 0.0,
-                };
-                by_day_model.entry((day, model.clone())).or_default().add(&t);
-                if ts_ms >= live_cutoff {
-                    recent_turns.push(RecentTurn {
-                        ts_ms,
-                        day,
-                        hour,
-                        model,
-                        totals: t,
-                    });
-                }
-            });
-            first_step
+    let mut parse_file = |file_path: &Path,
+                          max_step_exclusive: Option<i64>,
+                          check_markers: bool|
+     -> Option<i64> {
+        let mut first_step: Option<i64> = None;
+        let mut line_idx: usize = 0;
+        let Ok(mut f) = File::open(file_path) else {
+            return None;
         };
+        for_each_line(&mut f, MAX_LINE_BYTES, |raw| {
+            let line = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+            if check_markers
+                && line_idx < 20
+                && !is_cindy_originator
+                && has_cindy_transcript_marker(line)
+            {
+                is_cindy_originator = true;
+            }
+            if bytes_contains(line, b"invoke_subagent") || bytes_contains(line, b"conversationId") {
+                extract_uuids_into(line, conv_id, &mut spawned_set);
+            }
+            line_idx += 1;
+            if !line.windows(16).any(|w| w == b"PLANNER_RESPONSE") {
+                if first_step.is_none()
+                    && let Ok(v) = serde_json::from_slice::<Value>(line)
+                    && let Some(idx) = v.get("step_index").and_then(Value::as_i64)
+                {
+                    first_step = Some(idx);
+                }
+                return;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                return;
+            };
+            if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+                return;
+            }
+            if let Some(idx) = v.get("step_index").and_then(Value::as_i64) {
+                if first_step.is_none() {
+                    first_step = Some(idx);
+                }
+                if let Some(bound) = max_step_exclusive
+                    && idx >= bound
+                {
+                    return;
+                }
+                if !seen_steps.insert(idx) {
+                    return;
+                }
+            }
+            let input = v
+                .get("input_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let output = v
+                .get("output_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let cache_read = v
+                .get("cache_read_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let cache_write = v
+                .get("cache_creation_tokens")
+                .or_else(|| v.get("cache_write_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
+                return;
+            }
+            let ts_ms = v
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(parse_iso_ms)
+                .unwrap_or(mtime_ms);
+            let (day, hour, _) = local_day_and_hour(ts_ms);
+            let model =
+                normalize_model_name(v.get("model").and_then(Value::as_str).unwrap_or("unknown"));
+            let t = TokenTotals {
+                input,
+                output,
+                cache_read,
+                cache_write,
+                turns: 1,
+                cost_usd: 0.0,
+            };
+            by_day_model
+                .entry((day, model.clone()))
+                .or_default()
+                .add(&t);
+            if ts_ms >= live_cutoff {
+                recent_turns.push(RecentTurn {
+                    ts_ms,
+                    day,
+                    hour,
+                    model,
+                    totals: t,
+                });
+            }
+        });
+        first_step
+    };
 
     let first_main_step = parse_file(path, None, true);
 
@@ -1018,9 +1001,8 @@ fn parse_claude_project_jsonl(
                 .and_then(parse_iso_ms)
                 .unwrap_or(mtime_ms);
             let (day, hour, _) = local_day_and_hour(ts_ms);
-            let model = normalize_model_name(
-                msg.get("model").and_then(Value::as_str).unwrap_or("Claude"),
-            );
+            let model =
+                normalize_model_name(msg.get("model").and_then(Value::as_str).unwrap_or("Claude"));
             let t = TokenTotals {
                 input,
                 output,
@@ -1052,8 +1034,11 @@ fn parse_claude_project_jsonl(
 
     let mut by_day_model: HashMap<(i64, String), TokenTotals> = HashMap::new();
     let mut recent_turns: Vec<RecentTurn> = Vec::new();
-    for (ts_ms, day, hour, model, t) in by_msg_id.into_values().chain(anon_turns.into_iter()) {
-        by_day_model.entry((day, model.clone())).or_default().add(&t);
+    for (ts_ms, day, hour, model, t) in by_msg_id.into_values().chain(anon_turns) {
+        by_day_model
+            .entry((day, model.clone()))
+            .or_default()
+            .add(&t);
         if ts_ms >= live_cutoff {
             recent_turns.push(RecentTurn {
                 ts_ms,
@@ -1150,7 +1135,9 @@ fn read_cindy_ledgers(
             let kind = row.get("kind").and_then(Value::as_str).unwrap_or_default();
             let (tool_id, tool_name, family) = map_cindy_tool(provider_id, kind);
             let model = normalize_model_name(
-                row.get("model").and_then(Value::as_str).unwrap_or("unknown"),
+                row.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
             );
             let t = TokenTotals {
                 input: row
@@ -1351,8 +1338,10 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
         }
 
         if let Some(summary) = st.file_summaries.get(&df.path).cloned() {
-            if matches!(df.kind, FileKind::AntigravityCli | FileKind::CindyAntigravity)
-                && summary.is_cindy_originator
+            if matches!(
+                df.kind,
+                FileKind::AntigravityCli | FileKind::CindyAntigravity
+            ) && summary.is_cindy_originator
                 && let Some(ref cid) = df.conv_id
             {
                 cindy_agy_direct.insert(cid.clone());
@@ -1372,7 +1361,10 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
     while changed {
         changed = false;
         for (df, summary, _) in &raw_entries {
-            if !matches!(df.kind, FileKind::AntigravityCli | FileKind::CindyAntigravity) {
+            if !matches!(
+                df.kind,
+                FileKind::AntigravityCli | FileKind::CindyAntigravity
+            ) {
                 continue;
             }
             let Some(ref cid) = df.conv_id else {
@@ -1380,7 +1372,8 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
             };
             if cindy_agy_direct.contains(cid) || cindy_agy_subagents.contains(cid) {
                 for child in &summary.spawned_conv_ids {
-                    if !cindy_agy_direct.contains(child) && cindy_agy_subagents.insert(child.clone())
+                    if !cindy_agy_direct.contains(child)
+                        && cindy_agy_subagents.insert(child.clone())
                     {
                         changed = true;
                     }
@@ -1462,10 +1455,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
         if let Some(c) = counter {
             c.sessions_count += 1;
             c.records_count += summary.day_buckets.len();
-            c.last_synced_ms = Some(
-                c.last_synced_ms
-                    .map_or(mtime_ms, |prev| prev.max(mtime_ms)),
-            );
+            c.last_synced_ms = Some(c.last_synced_ms.map_or(mtime_ms, |prev| prev.max(mtime_ms)));
         } else if is_cindy {
             src_cindy.last_synced_ms = Some(
                 src_cindy
@@ -1485,10 +1475,19 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
     }
 
     // 3. Aggregate daily (day, tool_id, tool_name, family, origin, model) -> TokenTotals
-    type AggKey = (i64, &'static str, &'static str, &'static str, &'static str, String);
+    type AggKey = (
+        i64,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        String,
+    );
     let mut daily_agg: HashMap<AggKey, TokenTotals> = HashMap::new();
-    let mut cindy_today_live: HashMap<(&'static str, &'static str, &'static str, String), TokenTotals> =
-        HashMap::new();
+    let mut cindy_today_live: HashMap<
+        (&'static str, &'static str, &'static str, String),
+        TokenTotals,
+    > = HashMap::new();
 
     // Seed Cindy ledger rows
     for ((day, tool_id, tool_name, family, model), totals) in cindy_ledger_rows {
@@ -1864,7 +1863,10 @@ mod tests {
         assert_eq!(normalize_model_name("gemini-4-neon-high"), "Gemini 4 Neon");
         assert_eq!(normalize_model_name("gemini-4-neon"), "Gemini 4 Neon");
         assert_eq!(normalize_model_name("gpt-6.2-sol"), "GPT-6.2 Sol");
-        assert_eq!(normalize_model_name("claude-opus-5-5-medium"), "Claude Opus 5.5");
+        assert_eq!(
+            normalize_model_name("claude-opus-5-5-medium"),
+            "Claude Opus 5.5"
+        );
         assert_eq!(
             normalize_model_name("qwen4-35b-a3b-ud-q4_k_xl"),
             "Qwen4 35B A3B"
@@ -1993,7 +1995,13 @@ mod tests {
             snap["live"]["sessionRates"]["antigravity:conv-1111"],
             10_000.0
         );
-        assert_eq!(snap["live"]["sparkline60m"]["all"].as_array().unwrap().len(), 30);
+        assert_eq!(
+            snap["live"]["sparkline60m"]["all"]
+                .as_array()
+                .unwrap()
+                .len(),
+            30
+        );
 
         // Sources report synced for all 4
         let sources = snap["sources"].as_array().unwrap();
