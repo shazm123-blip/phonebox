@@ -284,6 +284,7 @@ extension String {
         ("quotas", 30, ["clock", "quotas", "codexbar", "quotaring", "ai-usage"]),
         ("work", 6, ["clock", "sessions", "github", "hermes-office", "ai-usage"]),
         ("ai-usage", 2, ["ai-usage"]),
+        ("thermal", 2, ["thermal"]),
         ("procs?top=200", 2, ["processes", "topprocs"]),
         ("calendar", 120, ["agenda", "nextup", "calendar"]),
         ("push", 10, ["push", "onair", "meeting-status", "mqtt"]),

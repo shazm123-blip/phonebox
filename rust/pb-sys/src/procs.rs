@@ -515,6 +515,62 @@ impl ProcessMonitor {
             .clone()
     }
 
+    /// Captures a baseline CPU timestamp pass if cold, without waking the 2s background loop.
+    pub fn prime_if_cold(&self) {
+        let cold = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_ts
+            .is_none();
+        if cold {
+            self.sample_now();
+        }
+    }
+
+    /// Returns cached process groups when fresh within `max_age`, or runs one synchronous sample
+    /// in place without waking the 2s background loop (lets lower-frequency callers like Thermal
+    /// sample every 4s with zero extra background wakeups, while sharing `/api/procs` data when open).
+    pub fn snapshot_or_sample_with_ttl(&self, max_age: Duration) -> Vec<ProcGroup> {
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ts) = st.last_ts
+                && ts.elapsed() < max_age
+                && !st.groups.is_empty()
+            {
+                return st.groups.clone();
+            }
+        }
+        self.sample_now();
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .groups
+            .clone()
+    }
+
+    /// Releases transient process maps and the `KERN_PROC_ALL` buffer when no `/api/procs` reader is active.
+    pub fn release_if_idle(&self) {
+        if self.active() {
+            return;
+        }
+        let released = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.last_ts.is_some() {
+                st.last_cpu = HashMap::new();
+                st.pid_cpu = HashMap::new();
+                st.last_ts = None;
+                st.groups = Vec::new();
+                true
+            } else {
+                false
+            }
+        };
+        if released {
+            release_proc_buf();
+        }
+    }
+
     /// Runs one synchronous sample pass (zero subprocesses).
     /// Runs all `proc_pidpath` / Info.plist lookups outside `self.state` so `/api/procs`
     /// readers never contend with metadata cache misses.

@@ -68,7 +68,9 @@ fn new_run_id() -> String {
 }
 
 fn temp_wanted(live: &serde_json::Map<String, Value>) -> bool {
-    const TEMP_WIDGETS: &[&str] = &["stat", "gauge", "chart", "meters", "gpu", "pet", "html"];
+    const TEMP_WIDGETS: &[&str] = &[
+        "stat", "gauge", "chart", "meters", "gpu", "thermal", "pet", "html",
+    ];
     if let Some(rules) = live.get("rules").and_then(Value::as_array) {
         for r in rules {
             if r.get("enabled").and_then(Value::as_bool) == Some(true)
@@ -229,7 +231,8 @@ impl SystemMonitor {
         let (swap_used, swap_total) = cpu_mem::swap_bytes();
         let (swap_u, swap_t) = cpu_mem::swap_gb(swap_used, swap_total);
         let smc_temps = if temp_wanted(&live) {
-            AppleSmc::open().and_then(|s| s.read())
+            crate::smc::recent_shared_temps(Duration::from_secs(3))
+                .or_else(|| AppleSmc::open().and_then(|s| s.read()))
         } else {
             None
         };
@@ -345,22 +348,32 @@ impl SystemMonitor {
                         }
                         if st.tick.is_multiple_of(2) {
                             if !st.smc_unavailable && temp_wanted(&live) {
-                                if st.smc.is_none() {
-                                    st.smc = AppleSmc::open();
+                                // Reuse fresh SMC readings published by ThermalMonitor to avoid
+                                // opening a second AppleSMC connection and double-trapping keys.
+                                if let Some((ct, gt)) =
+                                    crate::smc::recent_shared_temps(Duration::from_secs(3))
+                                {
+                                    st.cached_cpu_temp = ct;
+                                    st.cached_gpu_temp = gt;
+                                    st.smc = None;
+                                } else {
                                     if st.smc.is_none() {
-                                        st.smc_unavailable = true;
-                                    }
-                                }
-                                if let Some(ref s) = st.smc {
-                                    match s.read() {
-                                        Some((ct, gt)) => {
-                                            st.cached_cpu_temp = ct;
-                                            st.cached_gpu_temp = gt;
+                                        st.smc = AppleSmc::open();
+                                        if st.smc.is_none() {
+                                            st.smc_unavailable = true;
                                         }
-                                        None => {
-                                            st.cached_cpu_temp = None;
-                                            st.cached_gpu_temp = None;
-                                            st.smc = None;
+                                    }
+                                    if let Some(ref s) = st.smc {
+                                        match s.read() {
+                                            Some((ct, gt)) => {
+                                                st.cached_cpu_temp = ct;
+                                                st.cached_gpu_temp = gt;
+                                            }
+                                            None => {
+                                                st.cached_cpu_temp = None;
+                                                st.cached_gpu_temp = None;
+                                                st.smc = None;
+                                            }
                                         }
                                     }
                                 }

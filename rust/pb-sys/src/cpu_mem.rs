@@ -8,10 +8,24 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const HOST_CPU_LOAD_INFO: i32 = 3;
+const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
+const CPU_STATE_MAX: usize = 4;
 const HOST_VM_INFO64: i32 = 4;
 const HOST_VM_INFO64_COUNT: u32 = 104;
 const CACHE_TTL: Duration = Duration::from_secs(5);
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MemoryBreakdown {
+    pub used_gb: f64,
+    pub total_gb: f64,
+    pub active_gb: f64,
+    pub wired_gb: f64,
+    pub compressed_gb: f64,
+    pub cached_gb: f64,
+    pub free_gb: f64,
+    pub pressure_pct: f64,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -27,9 +41,18 @@ const _: () = assert!(size_of::<XswUsage>() == 32);
 
 unsafe extern "C" {
     fn mach_host_self() -> u32;
+    fn mach_task_self() -> u32;
     fn host_statistics(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
     fn host_statistics64(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
     fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
+    fn host_processor_info(
+        host: u32,
+        flavor: i32,
+        out_processor_count: *mut u32,
+        out_processor_info: *mut *mut i32,
+        out_processor_info_cnt: *mut u32,
+    ) -> i32;
+    fn vm_deallocate(target_task: u32, address: usize, size: usize) -> i32;
 }
 
 fn mac_host() -> u32 {
@@ -70,6 +93,121 @@ pub fn cpu_times() -> (u64, u64) {
     let total =
         u64::from(ticks[0]) + u64::from(ticks[1]) + u64::from(ticks[2]) + u64::from(ticks[3]);
     (u64::from(ticks[2]), total)
+}
+
+/// Per-core cumulative CPU ticks `(idle, total)` via Mach `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`.
+pub fn per_core_cpu_times() -> Vec<(u64, u64)> {
+    let mut cpu_count: u32 = 0;
+    let mut info_ptr: *mut i32 = ptr::null_mut();
+    let mut info_cnt: u32 = 0;
+    // SAFETY: Mach fills `cpu_count`, `info_ptr`, and `info_cnt`; we deallocate `info_ptr` via `vm_deallocate`.
+    let rc = unsafe {
+        host_processor_info(
+            mac_host(),
+            PROCESSOR_CPU_LOAD_INFO,
+            &mut cpu_count,
+            &mut info_ptr,
+            &mut info_cnt,
+        )
+    };
+    if rc != 0 || info_ptr.is_null() || cpu_count == 0 {
+        return Vec::new();
+    }
+    let count = (cpu_count as usize).min((info_cnt as usize) / CPU_STATE_MAX);
+    let mut out = Vec::with_capacity(count);
+    // SAFETY: `info_ptr` points to at least `count * CPU_STATE_MAX` `i32` ticks.
+    let slice = unsafe { std::slice::from_raw_parts(info_ptr, count * CPU_STATE_MAX) };
+    for core in 0..count {
+        let base = core * CPU_STATE_MAX;
+        let user = slice[base] as u32;
+        let sys = slice[base + 1] as u32;
+        let idle = slice[base + 2] as u32;
+        let nice = slice[base + 3] as u32;
+        let total = u64::from(user) + u64::from(sys) + u64::from(idle) + u64::from(nice);
+        out.push((u64::from(idle), total));
+    }
+    // SAFETY: Mach allocated `info_cnt * sizeof(i32)` bytes at `info_ptr` in our task VM map.
+    unsafe {
+        vm_deallocate(
+            mach_task_self(),
+            info_ptr as usize,
+            (info_cnt as usize) * size_of::<i32>(),
+        );
+    }
+    out
+}
+
+fn sysctl_u32(key: &CStr) -> Option<u32> {
+    let mut n: u32 = 0;
+    let mut size = size_of::<u32>();
+    // SAFETY: `n` is a 4-byte `u32` matching `size`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            key.as_ptr(),
+            (&mut n as *mut u32).cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == size_of::<u32>()).then_some(n)
+}
+
+/// `(p_cores, e_cores)` via Apple Silicon `hw.perflevel{0,1}.logicalcpu` (falls back cleanly on Intel).
+pub fn perf_core_counts() -> (usize, usize) {
+    static COUNTS: OnceLock<(usize, usize)> = OnceLock::new();
+    *COUNTS.get_or_init(|| {
+        let total = logical_cpus();
+        let p = sysctl_u32(c"hw.perflevel0.logicalcpu").unwrap_or(0) as usize;
+        let e = sysctl_u32(c"hw.perflevel1.logicalcpu").unwrap_or(0) as usize;
+        if p > 0 || e > 0 {
+            (p.min(total), e.min(total.saturating_sub(p.min(total))))
+        } else {
+            (total, 0)
+        }
+    })
+}
+
+/// Hardware model identifier via `sysctlbyname("hw.model")` (e.g. `"Mac17,12"`).
+pub fn host_model() -> &'static str {
+    static MODEL: OnceLock<String> = OnceLock::new();
+    MODEL.get_or_init(|| {
+        let mut len: usize = 0;
+        let key = c"hw.model";
+        // SAFETY: querying length with NULL buffer.
+        if unsafe {
+            libc::sysctlbyname(key.as_ptr(), ptr::null_mut(), &mut len, ptr::null_mut(), 0)
+        } != 0
+            || len == 0
+            || len > 256
+        {
+            return "Mac".to_string();
+        }
+        let mut buf = vec![0u8; len];
+        // SAFETY: `buf` has `len` writable bytes.
+        if unsafe {
+            libc::sysctlbyname(
+                key.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return "Mac".to_string();
+        }
+        let end = buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(len.min(buf.len()));
+        let s = std::str::from_utf8(&buf[..end]).unwrap_or("").trim();
+        if s.is_empty() {
+            "Mac".to_string()
+        } else {
+            s.to_string()
+        }
+    })
 }
 
 /// CPU brand string via `sysctlbyname("machdep.cpu.brand_string")` (cached once, zero subprocesses).
@@ -214,6 +352,45 @@ pub fn memory_bytes() -> (f64, f64) {
     g.at = Some(now);
     g.val = (used, total);
     g.val
+}
+
+/// Detailed memory composition (App/Active, Wired, Compressed, Cached, Free) for segmented memory HUDs.
+pub fn memory_breakdown() -> MemoryBreakdown {
+    let total_bytes = total_memory_bytes() as f64;
+    if total_bytes <= 0.0 {
+        return MemoryBreakdown::default();
+    }
+    let ps = page_size() as f64;
+    let Some(info) = read_vm_stats64() else {
+        return MemoryBreakdown {
+            total_gb: bytes_to_gb_round1(total_bytes),
+            free_gb: bytes_to_gb_round1(total_bytes),
+            ..MemoryBreakdown::default()
+        };
+    };
+    let app_pages = if info[35] > 0 {
+        f64::from(info[35]).saturating_sub_f64(f64::from(info[22]))
+    } else {
+        f64::from(info[1])
+    };
+    let active_bytes = (app_pages * ps).min(total_bytes);
+    let wired_bytes = (f64::from(info[3]) * ps).min(total_bytes);
+    let compressed_bytes = (f64::from(info[32]) * ps).min(total_bytes);
+    let used_bytes = (active_bytes + wired_bytes + compressed_bytes).min(total_bytes);
+    let cached_raw = (f64::from(info[34]) + f64::from(info[22])) * ps;
+    let cached_bytes = cached_raw.min((total_bytes - used_bytes).max(0.0));
+    let free_bytes = (total_bytes - used_bytes - cached_bytes).max(0.0);
+    let pressure_pct = round1(((used_bytes / total_bytes) * 100.0).clamp(0.0, 100.0));
+    MemoryBreakdown {
+        used_gb: bytes_to_gb_round1(used_bytes),
+        total_gb: bytes_to_gb_round1(total_bytes),
+        active_gb: bytes_to_gb_round1(active_bytes),
+        wired_gb: bytes_to_gb_round1(wired_bytes),
+        compressed_gb: bytes_to_gb_round1(compressed_bytes),
+        cached_gb: bytes_to_gb_round1(cached_bytes),
+        free_gb: bytes_to_gb_round1(free_bytes),
+        pressure_pct,
+    }
 }
 
 /// Wired kernel memory in bytes via Mach `HOST_VM_INFO64` (replaces `vm_stat` subprocess for PID 0).

@@ -135,6 +135,7 @@ pub fn router(u: AppUnits) -> Router {
         .route("/api/apps/icon", get(pb_sys::get_apps_icon))
         .route("/api/apps/open", post(pb_sys::post_apps_open))
         .route("/api/network/adapters", get(pb_sys::get_network_adapters))
+        .route("/api/thermal", get(pb_sys::get_thermal))
         .with_state(sys);
 
     let ai_router = Router::new()

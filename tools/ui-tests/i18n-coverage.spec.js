@@ -8,7 +8,7 @@ const path = require('path');
 // Names the demo config carries, so they are data rather than interface text. Read from the demo server so the list
 // stays right when the sample config changes.
 const DEMO_NAMES = [
-  '🏠 Home', '🧭 Dashboard', '✳️ AI quotas', '📊 AI usage', '🤖 Sessions', '📊 System', '⚙️ Processes', '🎛️ Shortcuts',
+  '🏠 Home', '🧭 Dashboard', '✳️ AI quotas', '📊 AI usage', '🤖 Sessions', '📊 System', '🌡️ Thermal', '⚙️ Processes', '🎛️ Shortcuts',
   '🎵 Music', '🎯 Status', '🌅 Ambient', '🌍 World', '✅ Daily', '💱 Markets', '📡 Feeds', '🍅 Focus',
   '🫁 Calm', '🕰️ Clock', '⚡ Automation', '🗓️ Planner', '🛏️ Nightstand', '🏖️ Weekend', '🎧 Deep work',
   '🧭 CodexBar', '🛠️ DevOps', '🎛️ Audio deck', '🎛️ Streaming deck', '🎛️ Meeting deck',
@@ -25,7 +25,7 @@ const DEMO_NAMES = [
   'samsung SM-X200 · seen 2 min ago over Wi-Fi · WebView 134',
   '0.9.16 (up to date)',
   // deck controls, radio slots and shortcut sample data the demo config carries
-  'AI quotas', 'AI usage', 'Deep work', 'Audio deck', 'Streaming deck', 'Meeting deck', 'Development deck',
+  'AI quotas', 'AI usage', 'Thermal', 'Deep work', 'Audio deck', 'Streaming deck', 'Meeting deck', 'Development deck',
   'Music deck', 'Music visualizer', 'Computer controls', 'Hacker News', 'Smart Stack', 'Workflow GitHub',
   'Radio internet', 'Mixer OBS', 'Screen Off', 'Run tests', 'Web dev server', 'API dev server',
   'Mute in meeting', 'Raise hand',

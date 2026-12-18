@@ -491,7 +491,7 @@ private struct NativePage: View {
 
     private static let flexibleCards: Set<String> = [
         "clock", "media", "stat", "chart", "meters", "sessions", "github",
-        "quotas", "quotaring", "codexbar", "ai-usage", "forecast", "processes", "topprocs",
+        "quotas", "quotaring", "codexbar", "ai-usage", "thermal", "forecast", "processes", "topprocs",
     ]
 
     var body: some View {
@@ -541,7 +541,7 @@ private struct NativePage: View {
         let type = cell.widget["type"].string
         let bare = [
             "clock", "analog", "wordclock", "button", "note", "pagebuttons", "label",
-            "quotas", "quotaring", "codexbar", "ai-usage", "processes", "topprocs",
+            "quotas", "quotaring", "codexbar", "ai-usage", "thermal", "processes", "topprocs",
         ].contains(type)
         let inset: CGFloat = Self.flexibleCards.contains(type) ? 0 : min(16, min(w, h ?? w) * 0.075)
         let radius = CGFloat(max(0, min(32, cell.widget["appearance"]["radius"].int(20))))

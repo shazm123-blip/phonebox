@@ -26,7 +26,7 @@
     ['snip', 'Snip', '✂️', '#14b8a6'], ['taskmgr', 'Task Manager', '📊', '#22c55e'], ['mute', 'Mute', '🔇', '#f59e0b'],
     ['screenoff', 'Screen Off', '🌙', '#8b5cf6'], ['lock', 'Lock', '🔒', '#ef4444'], ['settings', 'Settings', '⚙️', '#94a3b8'],
   ].map(([id, label, icon, color]) => ({ id, label, icon, color, cmd: id === 'mute' ? 'builtin:mute' : 'demo', args: null, toggle: false }));
-  const PAGES = ['home', 'dashboard', 'ai', 'ai-usage', 'work', 'system', 'procs', 'deck', 'music', 'status', 'ambient', 'world', 'daily', 'markets', 'feeds', 'focus', 'calm', 'clock', 'automation', 'planner', 'nightstand', 'weekend', 'focuswork',
+  const PAGES = ['home', 'dashboard', 'ai', 'ai-usage', 'work', 'system', 'thermal', 'procs', 'deck', 'music', 'status', 'ambient', 'world', 'daily', 'markets', 'feeds', 'focus', 'calm', 'clock', 'automation', 'planner', 'nightstand', 'weekend', 'focuswork',
     'codexbar', 'devops', 'audio-deck', 'stream-deck', 'meeting-deck', 'development-deck', 'music-deck', 'system-deck', 'desktop', 'music-visualizer', 'hermes'];
 
   let catalog = null;
@@ -546,6 +546,70 @@
         { id: 'cindy', name: 'Cindy', origin: 'cindy', note: 'Demo ledger', status: 'synced', sessionsCount: 12, recordsCount: 30, lastSyncedAt: now() },
         { id: 'codex', name: 'Codex CLI', origin: 'external', note: 'Demo logs', status: 'synced', sessionsCount: 8, recordsCount: 30, lastSyncedAt: now() },
       ],
+    };
+  }
+
+  function thermal() {
+    const t0 = Math.floor(Date.now() / 1000);
+    const mkSeries = (n, step) => Array.from({ length: n }, (_, i) => {
+      const wave = Math.sin(i / 5) * 4 + (i / n) * 5;
+      const cpu = Number((43 + wave).toFixed(1));
+      const gpu = Number((41 + wave * 0.9).toFixed(1));
+      return {
+        t: t0 - (n - 1 - i) * step,
+        cpu,
+        gpu,
+        ssd: Number((28 + (i % 3) * 0.3).toFixed(1)),
+        battery: Number((29.8 + (i % 4) * 0.1).toFixed(1)),
+        fanRpm: Math.round(2400 + wave * 90),
+        fanPct: Number((34 + wave * 2.1).toFixed(1)),
+      };
+    });
+    const cores = Array.from({ length: 18 }, (_, i) => ({
+      index: i,
+      kind: i < 12 ? 'e' : 'p',
+      load: i < 12 ? (6 + ((i * 7) % 18)) : (36 + ((i * 11) % 42)),
+    }));
+    return {
+      updatedAt: t0,
+      host: { model: 'Mac17,12', chip: 'Apple M5 Pro', readOnly: true },
+      fanMode: 'auto',
+      fans: [
+        { id: 'fan0', name: 'Left fan', rpm: 2861, minRpm: 1350, maxRpm: 5349, targetRpm: 2876, mode: 'auto', pct: 37.8 },
+        { id: 'fan1', name: 'Right fan', rpm: 3073, minRpm: 1458, maxRpm: 5777, targetRpm: 3106, mode: 'auto', pct: 37.4 },
+      ],
+      temps: { cpu: 51.0, gpu: 49.0, ssd: 28.0, battery: 30.0, peak: 54.0, status: 'normal', dominantSensor: 'cpu', dominantTemp: 51.0 },
+      cpu: { pct: 21.0, freqGhz: 3.97, maxFreqGhz: 4.61, pCoreCount: 6, eCoreCount: 12, cores },
+      memory: { usedGb: 34.8, totalGb: 128.0, activeGb: 20.4, wiredGb: 8.2, compressedGb: 6.2, cachedGb: 14.0, freeGb: 79.2, pressurePct: 27.2 },
+      network: {
+        downBps: 2_100_000,
+        upBps: 27_400,
+        historyDown: Array.from({ length: 24 }, (_, i) => Math.round(200_000 + Math.abs(Math.sin(i / 3)) * 2_200_000)),
+        historyUp: Array.from({ length: 24 }, (_, i) => Math.round(8_000 + Math.abs(Math.cos(i / 4)) * 38_000)),
+      },
+      gpu: { name: 'Apple M5 Pro', pct: 51.0, temp: 49.0, history: Array.from({ length: 48 }, (_, i) => Number((18 + (i > 22 ? 28 + Math.sin(i / 2) * 8 : Math.sin(i / 4) * 4)).toFixed(1))) },
+      storage: {
+        name: 'Macintosh HD',
+        usedGb: 1380,
+        totalGb: 4000,
+        readBps: 4_800_000,
+        writeBps: 1_900_000,
+        historyRead: Array.from({ length: 32 }, (_, i) => (i % 4 === 0 ? 4_800_000 : 120_000)),
+        historyWrite: Array.from({ length: 32 }, (_, i) => (i % 3 === 0 ? 2_200_000 : 64_000)),
+      },
+      power: { hasBattery: true, batteryPct: 80.0, externalConnected: true, isCharging: false, fullyCharged: false, adapterWatts: 42.0, systemWatts: 42.0, batteryWatts: 0.0, adapterRatedWatts: 140.0 },
+      topApps: {
+        appCount: 13,
+        totalCpuPct: 21.0,
+        apps: [
+          { name: 'WindowServer', title: 'WindowServer', cpu: 4.0, memMb: 340, count: 1 },
+          { name: 'OrbStack', title: 'OrbStack', cpu: 3.0, memMb: 1620, count: 5 },
+          { name: 'PhoneBoxAgent', title: 'PhoneBox', cpu: 3.0, memMb: 19, count: 1 },
+          { name: 'Xcode', title: 'Xcode', cpu: 2.2, memMb: 2140, count: 3 },
+        ],
+      },
+      uptimeSec: 5 * 86400 + 21 * 3600 + 31 * 60 + 46,
+      series: { '10m': mkSeries(48, 12), '30m': mkSeries(48, 36), '1h': mkSeries(48, 72) },
     };
   }
 
@@ -1629,6 +1693,7 @@
     }
     if (path === '/api/work') return json(work());
     if (path === '/api/ai-usage') return json(aiUsage());
+    if (path === '/api/thermal') return json(thermal());
     if (path === '/api/procs') return json(procs());
     if (path === '/api/procs/detail') return json(procDetail(q.get('name')));
     if (path.startsWith('/api/widget/')) return json({ output: String(3 + Math.floor(Math.random() * 3)), at: now() - 8000, ok: true, running: false, durationMs: 412 });
