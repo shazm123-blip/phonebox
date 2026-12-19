@@ -248,6 +248,7 @@ public struct DinggaoUsageFamilyShare: Equatable, Sendable {
 }
 
 public struct DinggaoUsageSummary: Equatable, Sendable {
+    public let requestsToday: [UsageRequest]?
     public let hasData: Bool
     public let updatedAtMs: Double?
     public let todayStr: String
@@ -484,7 +485,11 @@ public enum DinggaoUsageMath {
 
         // 2. Live active sessions from `work` + per-session live rates
         let sessionRates = live["sessionRates"]
+        let requests = UsageRequest.decode(usage, work: work, origin: .all)
+        var origins: [String: String] = [:]
+        for row in requests ?? [] { origins[row.session] = row.origin }
         let (liveAgents, waitingCount, idleNote) = buildLiveAgents(
+            origins: origins,
             work: work,
             sessionRates: sessionRates,
             originFilter: origin,
@@ -819,6 +824,7 @@ public enum DinggaoUsageMath {
         let maxBreakdownSharePct = max(1.0, breakdownRows.map(\.sharePct).max() ?? 100.0)
 
         return DinggaoUsageSummary(
+            requestsToday: requests?.filter { origin == .all || $0.origin == origin.rawValue },
             hasData: hasData,
             updatedAtMs: updatedAtMs,
             todayStr: todayStr,
@@ -869,6 +875,7 @@ public enum DinggaoUsageMath {
     }
 
     private static func buildLiveAgents(
+        origins: [String: String],
         work: PanelValue,
         sessionRates: PanelValue,
         originFilter: DinggaoUsageOriginFilter,
@@ -882,7 +889,8 @@ public enum DinggaoUsageMath {
         for s in sessions {
             let st = DinggaoSessionStatus(rawStatus: s["status"].string)
             let acct = s["accountKey"].string.lowercased()
-            let isCindy = acct.hasPrefix("cindy-")
+            let source = origins[UsageRequest.sessionKey(s["id"].string)]
+            let isCindy = source.map { $0 == "cindy" } ?? acct.hasPrefix("cindy-")
             if originFilter == .cindy && !isCindy { continue }
             if originFilter == .external && isCindy { continue }
 

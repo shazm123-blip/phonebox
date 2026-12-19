@@ -216,8 +216,9 @@ struct DinggaoUsageStackedBarChart: View {
                     guard size.width > 40, size.height > 32 else { return }
 
                     // 1. Horizontal gridlines & trailing Y-axis labels (Apple HIG charts.md)
-                    for step in 0...4 {
-                        let frac = Double(step) / 4.0
+                    let divisions = plotH < 66 ? 2 : 4
+                    for step in 0...divisions {
+                        let frac = Double(step) / Double(divisions)
                         let y = padT + plotH * CGFloat(1.0 - frac)
                         var gridLine = Path()
                         gridLine.move(to: CGPoint(x: padL, y: y))
@@ -229,7 +230,7 @@ struct DinggaoUsageStackedBarChart: View {
                         )
                         let val = Int64((Double(safeCeiling) * frac).rounded())
                         let txt = Text(DinggaoUsageFormat.axisTokens(val))
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
                             .foregroundColor(stage.inkTertiary)
                         context.draw(
                             context.resolve(txt),
@@ -303,7 +304,7 @@ struct DinggaoUsageStackedBarChart: View {
                         if ticks.contains(idx) {
                             let isLast = idx == columns.count - 1
                             let labelTxt = Text(col.axisLabel)
-                                .font(.system(size: 11, weight: isLast ? .semibold : .medium, design: .monospaced))
+                                .font(.system(size: 12, weight: isLast ? .semibold : .medium, design: .monospaced))
                                 .foregroundColor(isLast ? stage.inkSecondary : stage.inkTertiary)
                             let anchor: UnitPoint = idx == 0 ? .leading : (isLast ? .trailing : .center)
                             let tx = idx == 0 ? x : (isLast ? x + barW : cx)
@@ -440,12 +441,13 @@ struct DinggaoUsageHeatmapView: View {
             let weeks = max(1, cols.count)
             let availW = max(1, geo.size.width - leftW)
             let availH = max(1, geo.size.height - topH)
-            let gapY: CGFloat = 2.8
+            let gapY: CGFloat = availH < 70 ? 2 : 2.8
             let maxCellFromH = (availH - 6 * gapY) / 7.0
             let maxCellFromW = (availW - CGFloat(max(0, weeks - 1)) * 2.5) / CGFloat(weeks)
-            let cellSize = max(5.0, min(13.0, min(maxCellFromH, maxCellFromW)))
-            let gapX: CGFloat = weeks > 1 ? max(1.8, (availW - CGFloat(weeks) * cellSize) / CGFloat(weeks - 1)) : 0
-            let stepX = cellSize + gapX
+            let cellSize = max(2, min(13.0, min(maxCellFromH, maxCellFromW)))
+            let cellWidth = min(28, max(cellSize, maxCellFromW))
+            let gapX: CGFloat = weeks > 1 ? min(4, max(1.8, (availW - CGFloat(weeks) * cellWidth) / CGFloat(weeks - 1))) : 0
+            let stepX = cellWidth + gapX
             let stepY = cellSize + gapY
 
             Canvas { context, _ in
@@ -455,7 +457,7 @@ struct DinggaoUsageHeatmapView: View {
                 for (wi, col) in cols.enumerated() {
                     guard let sample = col.compactMap({ $0 }).first else { continue }
                     if sample.month != lastMonth {
-                        let x = leftW + CGFloat(wi) * stepX
+                        let x = min(geo.size.width - 28, leftW + CGFloat(wi) * stepX)
                         if x - lastLabelX >= 34 {
                             let label = Text("\(sample.month)月")
                                 .font(.system(size: 11, weight: .medium))
@@ -483,7 +485,7 @@ struct DinggaoUsageHeatmapView: View {
                         guard let cell = col[di] else { continue }
                         let x = leftW + CGFloat(wi) * stepX
                         let y = topH + CGFloat(di) * stepY
-                        let rect = CGRect(x: x, y: y, width: cellSize, height: cellSize)
+                        let rect = CGRect(x: x, y: y, width: cellWidth, height: cellSize)
                         let path = Path(roundedRect: rect, cornerRadius: corner)
                         context.fill(path, with: .color(DinggaoUsagePalette.heatmapColor(level: cell.level, in: stage)))
                         if selectedCell?.id == cell.id {

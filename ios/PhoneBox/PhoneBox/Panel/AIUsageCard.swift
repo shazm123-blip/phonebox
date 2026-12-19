@@ -111,6 +111,22 @@ struct AIUsageCard: View {
     }
 
     var body: some View {
+        Group {
+            if readingWidth != nil {
+                readingLayout(summary: computeSummary(hmWeeks: 26))
+            } else {
+                dashboard
+            }
+        }
+        .onAppear { applyDefaultsIfNeeded() }
+        .onChange(of: timeRange) { _ in clearPinnedInspectors() }
+        .onChange(of: originFilter) { _ in clearPinnedInspectors() }
+        .sheet(item: $activeSheet) { sheet in
+            sheetContent(sheet)
+        }
+    }
+
+    private var dashboard: some View {
         GeometryReader { geo in
             let isLandscapeRegular = readingWidth == nil && geo.size.width >= 820 && geo.size.width > geo.size.height
             let hmWeeks = isLandscapeRegular ? 26 : 31
@@ -129,39 +145,39 @@ struct AIUsageCard: View {
             Group {
                 if !summary.hasData && feed.value == .null {
                     loadingState
-                } else if readingWidth != nil {
-                    readingLayout(summary: summary)
                 } else if isLandscapeRegular {
-                    landscapeLayout(summary: summary, size: geo.size)
+                    if geo.size.height < 610 {
+                        ScrollView { landscapeLayout(summary: summary, size: geo.size).frame(height: 690) }
+                    } else {
+                        landscapeLayout(summary: summary, size: geo.size)
+                    }
                 } else {
-                    portraitLayout(summary: summary, size: geo.size)
+                    ScrollView {
+                        portraitLayout(summary: summary, size: geo.size)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .onAppear {
-                applyDefaultsIfNeeded()
                 refreshCacheIfNeeded(key: key)
             }
             .onChange(of: key) { newKey in
                 refreshCacheIfNeeded(key: newKey)
             }
         }
-        .onChange(of: timeRange) { _ in clearPinnedInspectors() }
-        .onChange(of: originFilter) { _ in clearPinnedInspectors() }
-        // Keep a single .sheet modifier on iOS 15+; chaining multiple .sheet modifiers on the same
-        // view causes the outer sheet to shadow the inner one on iPadOS 15.
-        .sheet(item: $activeSheet) { sheet in
-            switch sheet {
-            case .rowDetail(let row, let range, let mode):
-                AIUsageDetailSheet(row: row, range: range, mode: mode)
-                    .environment(\.dinggaoStage, stage)
-            case .fullBreakdown(let snapshot):
-                AIUsageBreakdownSheet(snapshot: snapshot)
-                    .environment(\.dinggaoStage, stage)
-            case .sources(let sources, let updatedAtMs):
-                AIUsageSourcesSheet(sources: sources, updatedAtMs: updatedAtMs)
-                    .environment(\.dinggaoStage, stage)
-            }
+    }
+
+    @ViewBuilder private func sheetContent(_ sheet: ActiveSheet) -> some View {
+        switch sheet {
+        case .rowDetail(let row, let range, let mode):
+            AIUsageDetailSheet(row: row, range: range, mode: mode)
+                .environment(\.dinggaoStage, stage)
+        case .fullBreakdown(let snapshot):
+            AIUsageBreakdownSheet(snapshot: snapshot)
+                .environment(\.dinggaoStage, stage)
+        case .sources(let sources, let updatedAtMs):
+            AIUsageSourcesSheet(sources: sources, updatedAtMs: updatedAtMs)
+                .environment(\.dinggaoStage, stage)
         }
     }
 
@@ -179,7 +195,10 @@ struct AIUsageCard: View {
     // MARK: - Landscape Layout (iPad mini 4 1024×768 primary desk stage)
 
     private func landscapeLayout(summary: DinggaoUsageSummary, size: CGSize) -> some View {
-        let gap: CGFloat = 10
+        let gap: CGFloat = size.height < 724 ? 6 : 8
+        let kpiHeight: CGFloat = size.height < 724 ? 90 : 96
+        // Keep five 44-point rows below the toolbar and column headings on iPad mini.
+        let chartsHeight = min(310, max(202, size.height - 38 - kpiHeight - 40 - 4 * gap - 300))
         let leftWidth = max(360, ((size.width - gap) * 0.58).rounded())
 
         return VStack(spacing: gap) {
@@ -193,32 +212,35 @@ struct AIUsageCard: View {
 
             HStack(spacing: gap) {
                 liveBurnKPICard(summary: summary, compact: false)
-                    .frame(width: leadW, height: 100)
+                    .frame(width: leadW, height: kpiHeight)
                 todayKPICard(summary: summary)
-                    .frame(width: subW, height: 100)
+                    .frame(width: subW, height: kpiHeight)
                 periodKPICard(summary: summary)
-                    .frame(width: subW, height: 100)
+                    .frame(width: subW, height: kpiHeight)
                 cacheStreakKPICard(summary: summary)
-                    .frame(maxWidth: .infinity, minHeight: 100, maxHeight: 100)
+                    .frame(maxWidth: .infinity, minHeight: kpiHeight, maxHeight: kpiHeight)
             }
 
             // Row 2: Live Active Telemetry Strip
-            liveTelemetryStrip(summary: summary, compact: false)
+            liveTelemetryStrip(summary: summary, compact: false, counts: true)
 
             // Row 3: Dual-Column Historical Analytics Stage
             HStack(spacing: gap) {
                 VStack(spacing: gap) {
-                    dailyBarChartCard(summary: summary, compact: false)
+                    dashboardBars(summary)
                         .frame(maxHeight: .infinity)
-                    heatmapCard(summary: summary, weeks: 26, compact: false)
-                        .frame(height: 158)
+                    heatmapCard(summary: summary, weeks: 26, compact: true)
+                        .frame(height: min(130, chartsHeight * 0.445))
                 }
                 .frame(width: leftWidth)
 
-                breakdownCard(summary: summary, compact: false)
+                dashboardBreakdown(summary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxHeight: .infinity)
+            .frame(height: chartsHeight)
+            UsageRequestTable(requests: summary.requestsToday)
+                .id(originFilter)
+                .frame(maxHeight: .infinity)
         }
     }
 
@@ -256,7 +278,9 @@ struct AIUsageCard: View {
                 .frame(height: 148)
 
             breakdownCard(summary: summary, compact: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(height: 265)
+            UsageRequestTable(requests: summary.requestsToday).id(originFilter)
+                .frame(height: max(350, size.height * 0.42))
         }
     }
 
@@ -275,6 +299,7 @@ struct AIUsageCard: View {
             heatmapCard(summary: summary, weeks: 26, compact: true)
                 .frame(height: 176)
             breakdownCard(summary: summary, compact: true)
+            UsageRequestTable(requests: summary.requestsToday).id(originFilter).frame(height: 440)
         }
     }
 
@@ -404,7 +429,7 @@ struct AIUsageCard: View {
                     .fill(isActive ? stage.focalAccent : stage.inkTertiary)
                     .frame(width: 6.5, height: 6.5)
                 Text(compact ? "实时速率 · 60m" : "实时速率 · 近 60 分钟")
-                    .panelFont(size: 12, weight: .semibold)
+                    .panelFont(size: 14, weight: .semibold)
                     .foregroundColor(stage.inkSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -455,20 +480,20 @@ struct AIUsageCard: View {
                 Spacer(minLength: 4)
 
                 DinggaoUsageSparkline60m(samples: summary.sparkline60m, isActive: isActive)
-                    .frame(minWidth: compact ? 110 : 124, maxWidth: compact ? 168 : 150, minHeight: 34, maxHeight: 34)
+                    .frame(minWidth: compact ? 86 : 90, maxWidth: compact ? 168 : 150, minHeight: 34, maxHeight: 34)
             }
 
             if !compact {
                 Spacer(minLength: 4)
-                Text("近 1 小时 \(DinggaoUsageFormat.tokens(summary.lastHourTokens)) · 峰值 \(DinggaoUsageFormat.ratePerMin(summary.peakRatePerMin60m)) · 每 2s 更新")
-                    .panelFont(size: 11.5, weight: .medium)
+                Text("近 1 小时 \(DinggaoUsageFormat.tokens(summary.lastHourTokens)) · 每 2 秒更新")
+                    .panelFont(size: 13, weight: .medium)
                     .monospacedDigit()
                     .foregroundColor(stage.inkTertiary)
                     .lineLimit(1)
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, compact ? 10 : 12)
+        .padding(.vertical, compact ? 7 : 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .dinggaoChrome(cornerRadius: 18)
         .overlay(
@@ -502,7 +527,7 @@ struct AIUsageCard: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text("今日 Token")
-                    .panelFont(size: 12, weight: .semibold)
+                    .panelFont(size: 14, weight: .semibold)
                     .foregroundColor(stage.inkSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -533,7 +558,7 @@ struct AIUsageCard: View {
 
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(hero.number)
-                    .font(.system(size: 25, weight: .bold, design: .rounded))
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundColor(stage.inkPrimary)
                 if !hero.unit.isEmpty {
@@ -549,7 +574,8 @@ struct AIUsageCard: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(subLine)
-                    .panelFont(size: 11.5, weight: .medium)
+                        .minimumScaleFactor(0.78)
+                    .panelFont(size: 13, weight: .medium)
                     .monospacedDigit()
                     .foregroundColor(stage.inkTertiary)
                     .lineLimit(1)
@@ -571,7 +597,7 @@ struct AIUsageCard: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.vertical, 7)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .dinggaoChrome(cornerRadius: 18)
         .accessibilityElement(children: .ignore)
@@ -597,12 +623,12 @@ struct AIUsageCard: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {
                         Text("今日有效 Token")
-                            .panelFont(size: 12, weight: .semibold)
+                            .panelFont(size: 14, weight: .semibold)
                             .foregroundColor(stage.inkSecondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         Text("输出 \(DinggaoUsageFormat.tokens(summary.todayTotals.output))")
-                            .panelFont(size: 11.5, weight: .medium)
+                            .panelFont(size: 13, weight: .medium)
                             .monospacedDigit()
                             .foregroundColor(stage.inkTertiary)
                             .lineLimit(1)
@@ -612,7 +638,7 @@ struct AIUsageCard: View {
 
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
                         Text(hero.number)
-                            .font(.system(size: 25, weight: .bold, design: .rounded))
+                            .font(.system(size: 28, weight: .bold, design: .rounded))
                             .monospacedDigit()
                             .foregroundColor(stage.inkPrimary)
                         if !hero.unit.isEmpty {
@@ -628,7 +654,8 @@ struct AIUsageCard: View {
 
                     VStack(alignment: .leading, spacing: 5) {
                         Text(subLine)
-                            .panelFont(size: 11.5, weight: .medium)
+                        .minimumScaleFactor(0.78)
+                            .panelFont(size: 13, weight: .medium)
                             .monospacedDigit()
                             .foregroundColor(stage.inkTertiary)
                             .lineLimit(1)
@@ -641,7 +668,7 @@ struct AIUsageCard: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .dinggaoChrome(cornerRadius: 18)
                 .accessibilityElement(children: .ignore)
@@ -666,12 +693,12 @@ struct AIUsageCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 6) {
                     Text(timeRange.windowTitle)
-                        .panelFont(size: 12, weight: .semibold)
+                        .panelFont(size: 14, weight: .semibold)
                         .foregroundColor(stage.inkSecondary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Text("日均 \(DinggaoUsageFormat.tokens(summary.periodDailyAverage))")
-                        .panelFont(size: 11.5, weight: .medium)
+                        .panelFont(size: 13, weight: .medium)
                         .monospacedDigit()
                         .foregroundColor(stage.inkTertiary)
                         .lineLimit(1)
@@ -681,7 +708,7 @@ struct AIUsageCard: View {
 
                 HStack(alignment: .firstTextBaseline, spacing: 2) {
                     Text(hero.number)
-                        .font(.system(size: 25, weight: .bold, design: .rounded))
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(stage.inkPrimary)
                     if !hero.unit.isEmpty {
@@ -697,7 +724,8 @@ struct AIUsageCard: View {
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text(subLine)
-                        .panelFont(size: 11.5, weight: .medium)
+                        .minimumScaleFactor(0.78)
+                        .panelFont(size: 13, weight: .medium)
                         .monospacedDigit()
                         .foregroundColor(stage.inkTertiary)
                         .lineLimit(1)
@@ -719,7 +747,7 @@ struct AIUsageCard: View {
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.vertical, 7)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .dinggaoChrome(cornerRadius: 18)
             .accessibilityElement(children: .ignore)
@@ -734,13 +762,13 @@ struct AIUsageCard: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Text("缓存与活跃")
-                    .panelFont(size: 12, weight: .semibold)
+                Text("缓存命中率")
+                    .panelFont(size: 14, weight: .semibold)
                     .foregroundColor(stage.inkSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Text("连续 \(summary.activeStreakDays) 天")
-                    .panelFont(size: 11.5, weight: .medium)
+                    .panelFont(size: 13, weight: .medium)
                     .monospacedDigit()
                     .foregroundColor(stage.inkTertiary)
                     .lineLimit(1)
@@ -750,7 +778,7 @@ struct AIUsageCard: View {
 
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(hitPct.map { String(format: "%.1f", $0) } ?? "—")
-                    .font(.system(size: 25, weight: .bold, design: .rounded))
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundColor(stage.inkPrimary)
                 if hitPct != nil {
@@ -766,7 +794,7 @@ struct AIUsageCard: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Text("缓读 \(DinggaoUsageFormat.tokens(summary.periodTotals.cacheRead)) · \(summary.distinctModelCount) 模型")
-                    .panelFont(size: 11.5, weight: .medium)
+                    .panelFont(size: 13, weight: .medium)
                     .monospacedDigit()
                     .foregroundColor(stage.inkTertiary)
                     .lineLimit(1)
@@ -779,7 +807,7 @@ struct AIUsageCard: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.vertical, 7)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .dinggaoChrome(cornerRadius: 18)
         .accessibilityElement(children: .ignore)
@@ -821,8 +849,8 @@ struct AIUsageCard: View {
 
     // MARK: - Row 2 Live Active Telemetry Strip
 
-    private func liveTelemetryStrip(summary: DinggaoUsageSummary, compact: Bool) -> some View {
-        let visibleAgents = Array(summary.liveAgents.prefix(2))
+    private func liveTelemetryStrip(summary: DinggaoUsageSummary, compact: Bool, counts: Bool = false) -> some View {
+        let visibleAgents = Array(summary.liveAgents.prefix(counts ? 1 : 2))
         let overflowCount = max(0, summary.liveAgents.count - visibleAgents.count)
 
         return HStack(spacing: 8) {
@@ -831,7 +859,7 @@ struct AIUsageCard: View {
                 Image(systemName: summary.liveAgents.isEmpty ? "waveform.path" : "waveform.path.ecg")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(summary.liveAgents.isEmpty ? stage.inkTertiary : stage.focalAccent)
-                Text("活跃")
+                Text(counts ? "活跃 \(summary.liveAgents.count)" : "活跃")
                     .panelFont(size: 11.5, weight: .semibold)
                     .foregroundColor(stage.inkSecondary)
             }
@@ -865,12 +893,24 @@ struct AIUsageCard: View {
                 Spacer(minLength: 4)
             }
 
+            if counts, let rows = summary.requestsToday {
+                HStack(spacing: 12) {
+                    Text("今日请求 \(rows.count)")
+                    Text("慢请求 \(RequestFilter.slow.count(rows))")
+                        .foregroundColor(stage.warning)
+                    Text("失败 \(RequestFilter.failed.count(rows))")
+                        .foregroundColor(stage.danger)
+                }
+                .font(.system(size: 14, weight: .medium)).monospacedDigit()
+                .foregroundColor(stage.inkPrimary).lineLimit(1).minimumScaleFactor(0.8)
+                .layoutPriority(1)
+            }
             if let quota = summary.tightestQuota {
                 tightestQuotaPill(quota: quota, compact: compact)
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: compact ? 40 : 44)
+        .frame(height: compact || counts ? 40 : 44)
         .dinggaoChrome(cornerRadius: 14)
     }
 
@@ -1121,16 +1161,16 @@ struct AIUsageCard: View {
             HStack(spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("活跃热力图")
-                        .panelFont(size: 14, weight: .semibold)
+                        .panelFont(size: 16, weight: .semibold)
                         .foregroundColor(stage.inkPrimary)
                     if let hit = scrubbedHeatmapCell {
                         Text("\(DinggaoUsageFormat.chineseDayLabel(hit.day)) · \(DinggaoUsageFormat.tokens(hit.tokens))")
-                            .panelFont(size: 11.5, weight: .semibold)
+                            .panelFont(size: 13, weight: .semibold)
                             .monospacedDigit()
                             .foregroundColor(stage.accentPillForeground)
                     } else {
                         Text("近 \(weeks) 周 · 每日总消耗强度")
-                            .panelFont(size: 11.5, weight: .medium)
+                            .panelFont(size: 13, weight: .medium)
                             .foregroundColor(stage.inkTertiary)
                             .lineLimit(1)
                     }
@@ -1159,7 +1199,7 @@ struct AIUsageCard: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(.horizontal, 15)
-        .padding(.vertical, compact ? 10 : 11)
+        .padding(.vertical, compact ? 7 : 11)
         .dinggaoChrome(cornerRadius: 18)
     }
 
@@ -1340,6 +1380,7 @@ struct AIUsageCard: View {
 
                 HStack(spacing: 8) {
                     Text(subLine)
+                        .minimumScaleFactor(0.78)
                         .panelFont(size: 11.5, weight: .medium)
                         .monospacedDigit()
                         .foregroundColor(stage.inkTertiary)
@@ -1422,7 +1463,7 @@ struct AIUsageCard: View {
                     }
                 } label: {
                     Text(label(item))
-                        .panelFont(size: slim ? 12 : 12.5, weight: active ? .semibold : .medium)
+                        .panelFont(size: slim ? 13 : 14, weight: active ? .semibold : .medium)
                         .foregroundColor(active ? stage.inkPrimary : stage.inkSecondary)
                         .padding(.horizontal, slim ? 10 : 11)
                         .frame(height: slim ? 24 : 26)
@@ -1767,5 +1808,101 @@ private struct AIUsageSourcesSheet: View {
             }
         }
         .compatMediumLargeDetents()
+    }
+}
+
+private extension AIUsageCard {
+    func dashboardBars(_ summary: DinggaoUsageSummary) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 10) {
+                Text(summary.isHourlyBars ? "今日分时消耗" : "每日 Token 消耗")
+                    .font(.system(size: 16, weight: .semibold)).foregroundColor(stage.inkPrimary)
+                Spacer(minLength: 2)
+                if let index = scrubbedBarIndex, summary.barColumns.indices.contains(index) {
+                    let column = summary.barColumns[index]
+                    Text("\(column.fullLabel) · \(DinggaoUsageFormat.tokens(column.total)) · \(column.topSummary)")
+                        .foregroundColor(stage.accentPillForeground)
+                } else {
+                    ForEach(summary.familyShares, id: \.family) { share in
+                        HStack(spacing: 4) {
+                            Circle().fill(DinggaoUsagePalette.seriesColor(for: share.family, in: stage))
+                                .frame(width: 8, height: 8)
+                            Text(share.family.legendTitle)
+                        }
+                    }
+                }
+            }
+            .lineLimit(1).minimumScaleFactor(0.8).font(.system(size: 13, weight: .medium))
+            .foregroundColor(stage.inkSecondary)
+            DinggaoUsageStackedBarChart(columns: summary.barColumns, ceiling: summary.barCeiling,
+                                        isHourly: summary.isHourlyBars, scrubbedIndex: $scrubbedBarIndex)
+        }
+        .padding(.horizontal, 13).padding(.vertical, 8)
+        .dinggaoChrome(cornerRadius: 16)
+    }
+
+    func dashboardBreakdown(_ summary: DinggaoUsageSummary) -> some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text("消耗构成").font(.system(size: 16, weight: .semibold)).foregroundColor(stage.inkPrimary)
+                Button { openFullBreakdown(currentSummary: summary) } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").foregroundColor(stage.accentPillForeground)
+                }.accessibilityLabel("全部消耗明细")
+                Spacer(minLength: 0)
+                segmentedControl(items: DinggaoUsageBreakdownMode.allCases, selection: $breakdownMode,
+                                 label: \.label, accessibilityName: "统计维度", slim: true)
+            }
+            GeometryReader { geo in
+                HStack(spacing: 2) {
+                    ForEach(summary.familyShares, id: \.family) { part in
+                        let width = geo.size.width - CGFloat(max(0, summary.familyShares.count - 1)) * 2
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(DinggaoUsagePalette.seriesColor(for: part.family, in: stage))
+                            .frame(width: max(0, width * CGFloat(part.sharePct / 100)))
+                    }
+                }
+            }.frame(height: 8)
+            breakdownLine(nil)
+            if summary.breakdownRows.isEmpty {
+                CardEmpty("暂无消耗记录", "tray").frame(maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(summary.breakdownRows) { row in
+                            Button { activeSheet = .rowDetail(row, timeRange, breakdownMode) } label: {
+                                breakdownLine(row).frame(height: 34).contentShape(Rectangle())
+                                    .overlay(alignment: .top) { Rectangle().fill(stage.hairline).frame(height: 1) }
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 13).padding(.vertical, 9)
+        .dinggaoChrome(cornerRadius: 16)
+    }
+
+    func breakdownLine(_ row: DinggaoUsageBreakdownRow?) -> some View {
+        HStack(spacing: 4) {
+            if let row {
+                Circle().fill(DinggaoUsagePalette.seriesColor(for: row.family, in: stage))
+                    .frame(width: 8, height: 8)
+                Text(row.name)
+                if !row.originTag.isEmpty {
+                    Text(row.originTag).font(.system(size: 11)).foregroundColor(stage.inkSecondary)
+                }
+            } else { Text(breakdownMode == .tools ? "工具" : "模型") }
+            Spacer(minLength: 0)
+            Text(row.map { DinggaoUsageFormat.tokens($0.totals.total) } ?? timeRange.shortPeriodLabel)
+                .frame(width: 68, alignment: .trailing)
+            Text(row.map { DinggaoUsageFormat.percent($0.sharePct) } ?? "占比")
+                .frame(width: 52, alignment: .trailing)
+            Text(row.map { $0.totals.cacheHitPct.map(DinggaoUsageFormat.percent) ?? "—" } ?? "命中率")
+                .frame(width: 58, alignment: .trailing)
+                .foregroundColor(row?.totals.cacheHitPct == nil ? stage.inkSecondary : DinggaoUsagePalette.okForeground(in: stage))
+        }
+        .font(.system(size: row == nil ? 13 : 14, weight: .medium)).monospacedDigit()
+        .lineLimit(1).minimumScaleFactor(0.8)
+        .foregroundColor(row == nil ? stage.inkSecondary : stage.inkPrimary)
     }
 }

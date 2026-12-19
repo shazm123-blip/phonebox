@@ -7,13 +7,16 @@
 //! - External Antigravity IDE (`~/.gemini/antigravity/brain`)
 //! - External Antigravity CLI (`~/.gemini/antigravity-cli/brain`)
 //! - External Codex CLI/App (`~/.codex/sessions` + `~/.codex/archived_sessions`)
+//! - Pi sessions (external and Cindy)
 //! - External Claude Code (`~/.claude/projects`)
 //!
-//! Privacy: only reads token counts, model names, and timestamps; never retains or emits
+//! Privacy: extracts usage, timings and coarse status; never retains or emits
 //! prompts, replies, titles, owner IDs, or host file paths.
 //! Efficiency: demand-cached (2 s TTL, zero idle background wakeups) with `(mtime, len)` file
 //! summary cache persisted to `ai-usage-cache.json` for historical files.
 
+mod details;
+use details::Detail;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -40,7 +43,7 @@ const BURN_WINDOW_MS: i64 = 5 * 60 * 1000;
 const HOUR_WINDOW_MS: i64 = 60 * 60 * 1000;
 const SPARK_BUCKETS: usize = 30;
 const SPARK_BUCKET_MS: i64 = 120_000; // 2 minutes per bucket -> 60 minutes total
-const CACHE_SCHEMA_VERSION: u32 = 4;
+const CACHE_SCHEMA_VERSION: u32 = 5;
 const IMMUTABLE_AGE_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -93,6 +96,7 @@ struct DayModelBucket {
 
 #[derive(Debug, Clone)]
 struct RecentTurn {
+    detail: Detail,
     ts_ms: i64,
     day: i64,
     hour: u8,
@@ -129,6 +133,8 @@ enum FileKind {
     ClaudeCode,
     CindyAntigravity,
     CindyCodex,
+    CindyPi,
+    Pi,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +168,7 @@ struct UsageCacheState {
     last_changed_ms: i64,
     discovered_files: Vec<DiscoveredFile>,
     cindy_ledgers: Vec<PathBuf>,
+    cindy_claude: HashSet<String>,
     cindy_agy_watermarks: Vec<PathBuf>,
     file_summaries: HashMap<PathBuf, CachedFileSummary>,
     disk_loaded: bool,
@@ -211,6 +218,7 @@ impl UsageMonitor {
             .last_discovery
             .is_none_or(|t| now_inst.saturating_duration_since(t) >= DISCOVERY_TTL);
         if need_discovery {
+            st.cindy_claude = details::claude_sessions(&self.home);
             st.cindy_ledgers = discovery::cindy_usage_ledger_files(&self.home);
             st.cindy_agy_watermarks = discovery::cindy_agy_watermark_files(&self.home);
             st.discovered_files = discover_all_log_files(&self.home, now_ms);
@@ -458,9 +466,9 @@ fn collect_jsonl_recursive(
         if ft.is_dir() {
             collect_jsonl_recursive(&p, depth - 1, min_mtime_ms, out);
         } else if ft.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+            && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("jsonl") || p.to_string_lossy().ends_with(".jsonl.zst")
+            })
         {
             if let Some(cutoff) = min_mtime_ms {
                 let mtime = entry
@@ -519,7 +527,7 @@ fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
                         path: p,
                         kind: FileKind::Codex,
                         tool_id: "ext-codex",
-                        tool_name: "Codex CLI",
+                        tool_name: "Codex CLI / App",
                         family: "codex",
                         origin: "external",
                         conv_id: None,
@@ -534,6 +542,9 @@ fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
         let mut paths = Vec::new();
         collect_jsonl_recursive(&claude_proj, 4, None, &mut paths);
         for p in paths {
+            if p.extension().is_some_and(|ext| ext == "zst") {
+                continue;
+            }
             out.push(DiscoveredFile {
                 path: p,
                 kind: FileKind::ClaudeCode,
@@ -575,6 +586,41 @@ fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
         }
     }
 
+    for (dir, cindy) in [
+        (".pi/agent/sessions", false),
+        (
+            "Library/Application Support/CindyGlobal/pi-agent-home/sessions",
+            true,
+        ),
+        (
+            "Library/Application Support/CindyGlobal/pi-agent-home/runtime",
+            true,
+        ),
+    ] {
+        let Some(root) = discovery::directory(home, dir) else {
+            continue;
+        };
+        let mut paths = Vec::new();
+        collect_jsonl_recursive(&root, 6, cindy.then_some(live_cutoff), &mut paths);
+        for path in paths
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+        {
+            out.push(DiscoveredFile {
+                path,
+                kind: if cindy {
+                    FileKind::CindyPi
+                } else {
+                    FileKind::Pi
+                },
+                tool_id: if cindy { "cindy-pi" } else { "ext-pi" },
+                tool_name: "Pi",
+                family: "pi",
+                origin: if cindy { "cindy" } else { "external" },
+                conv_id: None,
+            });
+        }
+    }
     out
 }
 
@@ -714,7 +760,29 @@ fn parse_antigravity_transcript(
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 .max(0);
-            if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
+            let mut detail = Detail::tokens(
+                &v,
+                [
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_tokens",
+                    "cache_creation_tokens",
+                ],
+            );
+            detail.has_write |= v["cache_write_tokens"].as_u64().is_some();
+            detail.step = v["step_index"].as_i64();
+            detail.status = match v["status"].as_str() {
+                Some("ERROR") => Some("failed"),
+                Some("CANCELED" | "CANCELLED") => Some("cancelled"),
+                Some("DONE") => Some("done"),
+                _ => None,
+            };
+            if input == 0
+                && output == 0
+                && cache_read == 0
+                && cache_write == 0
+                && !matches!(detail.status, Some("failed" | "cancelled"))
+            {
                 return;
             }
             let ts_ms = v
@@ -733,12 +801,15 @@ fn parse_antigravity_transcript(
                 turns: 1,
                 cost_usd: 0.0,
             };
-            by_day_model
-                .entry((day, model.clone()))
-                .or_default()
-                .add(&t);
+            if t.total() > 0 {
+                by_day_model
+                    .entry((day, model.clone()))
+                    .or_default()
+                    .add(&t);
+            }
             if ts_ms >= live_cutoff {
                 recent_turns.push(RecentTurn {
+                    detail,
                     ts_ms,
                     day,
                     hour,
@@ -781,6 +852,7 @@ fn parse_antigravity_transcript(
         .into_iter()
         .map(|((day, model), totals)| DayModelBucket { day, model, totals })
         .collect();
+    details::enrich_steps(path, &mut recent_turns);
     let mut spawned_conv_ids: Vec<String> = spawned_set.into_iter().collect();
     spawned_conv_ids.sort();
 
@@ -796,6 +868,16 @@ fn parse_antigravity_transcript(
     }
 }
 
+fn rollout_reader(path: &Path) -> std::io::Result<Box<dyn std::io::Read>> {
+    let f = File::open(path)?;
+    if path.extension().is_some_and(|e| e == "zst") {
+        let mut reader = zstd::Decoder::new(f)?;
+        reader.window_log_max(27)?;
+        return Ok(Box::new(reader));
+    }
+    Ok(Box::new(f))
+}
+
 fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> CachedFileSummary {
     let live_cutoff = now_ms - LIVE_LOOKBACK_MS;
     let mut by_day_model: HashMap<(i64, String), TokenTotals> = HashMap::new();
@@ -805,12 +887,21 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
     let mut current_model = "Codex".to_string();
     let mut prev_total = (0i64, 0i64, 0i64, 0i64); // (raw_in, cached_in, cache_write, out)
 
-    if let Ok(mut f) = File::open(path) {
+    let mut turn_start = 0;
+    let mut active_turn: Option<String> = None;
+    if let Ok(mut f) = rollout_reader(path) {
         for_each_line(&mut f, MAX_LINE_BYTES, |raw| {
             let line = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
             let has_meta = line.windows(12).any(|w| w == b"session_meta");
             let has_ctx = line.windows(12).any(|w| w == b"turn_context");
-            let has_tok = line.windows(11).any(|w| w == b"token_count");
+            let has_tok = [
+                b"token_count".as_slice(),
+                b"task_started",
+                b"task_complete",
+                b"turn_aborted",
+            ]
+            .iter()
+            .any(|key| bytes_contains(line, key));
             if !has_meta && !has_ctx && !has_tok {
                 return;
             }
@@ -846,8 +937,36 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
                     let Some(payload) = v.get("payload") else {
                         return;
                     };
-                    if payload.get("type").and_then(Value::as_str) != Some("token_count") {
-                        return;
+                    match payload["type"].as_str() {
+                        Some("task_started") => {
+                            turn_start = recent_turns.len();
+                            active_turn = payload["turn_id"].as_str().map(str::to_owned);
+                            return;
+                        }
+                        Some(event @ ("task_complete" | "turn_aborted")) => {
+                            if active_turn.is_some()
+                                && active_turn.as_deref() == payload["turn_id"].as_str()
+                            {
+                                for turn in &mut recent_turns[turn_start..] {
+                                    turn.detail.turn_status = Some(if event == "turn_aborted" {
+                                        "cancelled"
+                                    } else if !payload["error"].is_null() {
+                                        "failed"
+                                    } else {
+                                        "done"
+                                    });
+                                    turn.detail.turn_duration =
+                                        payload["duration_ms"].as_i64().filter(|v| *v >= 0);
+                                    turn.detail.turn_first = payload["time_to_first_token_ms"]
+                                        .as_i64()
+                                        .filter(|v| *v >= 0);
+                                }
+                                active_turn = None;
+                            }
+                            return;
+                        }
+                        Some("token_count") => {}
+                        _ => return,
                     }
                     let Some(total) = payload
                         .get("info")
@@ -877,10 +996,10 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
                         .unwrap_or(0)
                         .max(0);
 
-                    let d_raw_in = raw_in.saturating_sub(prev_total.0);
-                    let d_cached = cached_in.saturating_sub(prev_total.1);
-                    let d_cw = cache_write.saturating_sub(prev_total.2);
-                    let d_out = out.saturating_sub(prev_total.3);
+                    let d_raw_in = raw_in.saturating_sub(prev_total.0).max(0);
+                    let d_cached = cached_in.saturating_sub(prev_total.1).max(0);
+                    let d_cw = cache_write.saturating_sub(prev_total.2).max(0);
+                    let d_out = out.saturating_sub(prev_total.3).max(0);
                     prev_total = (
                         prev_total.0.max(raw_in),
                         prev_total.1.max(cached_in),
@@ -891,7 +1010,7 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
                         return;
                     }
                     // Verified Codex schema: `input_tokens` INCLUDES `cached_input_tokens`.
-                    let uncached_in = d_raw_in.saturating_sub(d_cached);
+                    let uncached_in = d_raw_in.saturating_sub(d_cached).max(0);
                     let ts_ms = v
                         .get("timestamp")
                         .and_then(Value::as_str)
@@ -912,6 +1031,15 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
                         .add(&t);
                     if ts_ms >= live_cutoff {
                         recent_turns.push(RecentTurn {
+                            detail: Detail::tokens(
+                                total,
+                                [
+                                    "input_tokens",
+                                    "output_tokens",
+                                    "cached_input_tokens",
+                                    "cache_write_input_tokens",
+                                ],
+                            ),
                             ts_ms,
                             day,
                             hour,
@@ -938,7 +1066,8 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
         mtime_ms,
         len,
         dedup_key: thread_id.map(|id| format!("codex:{id}")),
-        session_id: (!file_name.is_empty()).then(|| format!("codex:{file_name}")),
+        session_id: (!file_name.is_empty())
+            .then(|| format!("codex:{}", file_name.trim_end_matches(".zst"))),
         is_cindy_originator,
         spawned_conv_ids: Vec::new(),
         day_buckets,
@@ -954,18 +1083,28 @@ fn parse_claude_project_jsonl(
 ) -> CachedFileSummary {
     let live_cutoff = now_ms - LIVE_LOOKBACK_MS;
     // Deduplicate streaming partial chunks by message/request id before summing.
-    let mut by_msg_id: HashMap<String, (i64, i64, u8, String, TokenTotals)> = HashMap::new();
-    let mut anon_turns: Vec<(i64, i64, u8, String, TokenTotals)> = Vec::new();
+    let mut by_msg_id = BTreeMap::<String, RecentTurn>::new();
+    let mut anon_turns = Vec::new();
+    let mut starts = HashMap::new();
 
     if let Ok(mut f) = File::open(path) {
         for_each_line(&mut f, MAX_LINE_BYTES, |raw| {
             let line = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-            if !line.windows(7).any(|w| w == b"\"usage\"") {
+            if !bytes_contains(line, br#""usage""#) && !bytes_contains(line, b"api-request") {
                 return;
             }
             let Ok(v) = serde_json::from_slice::<Value>(line) else {
                 return;
             };
+            if v["type"] == "api-request" {
+                if let (Some(key), Some(time)) = (
+                    v["id"].as_str(),
+                    v["timestamp"].as_str().and_then(parse_iso_ms),
+                ) {
+                    starts.insert(key.to_owned(), time);
+                }
+                return;
+            }
             let Some(msg) = v.get("message").filter(|m| m.is_object()) else {
                 return;
             };
@@ -1020,36 +1159,64 @@ fn parse_claude_project_jsonl(
                 .and_then(Value::as_str)
                 .or_else(|| v.get("requestId").and_then(Value::as_str))
                 .map(str::to_string);
-            if let Some(key) = msg_key {
-                let entry = by_msg_id
-                    .entry(key)
-                    .or_insert_with(|| (ts_ms, day, hour, model.clone(), TokenTotals::default()));
-                entry.0 = entry.0.max(ts_ms);
-                entry.4.max_with(&t);
-            } else {
-                anon_turns.push((ts_ms, day, hour, model, t));
+            let mut detail = Detail::tokens(
+                usage,
+                [
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ],
+            );
+            if let Some(start) = v["requestRef"].as_str().and_then(|k| starts.get(k))
+                && let Some(end) = v["timestamp"].as_str().and_then(parse_iso_ms)
+                && end >= *start
+            {
+                detail.duration = Some(end - *start);
+                detail.estimated = true;
             }
-        });
-    }
-
-    let mut by_day_model: HashMap<(i64, String), TokenTotals> = HashMap::new();
-    let mut recent_turns: Vec<RecentTurn> = Vec::new();
-    for (ts_ms, day, hour, model, t) in by_msg_id.into_values().chain(anon_turns) {
-        by_day_model
-            .entry((day, model.clone()))
-            .or_default()
-            .add(&t);
-        if ts_ms >= live_cutoff {
-            recent_turns.push(RecentTurn {
+            detail.status = match msg["stop_reason"].as_str() {
+                Some("end_turn" | "tool_use" | "max_tokens" | "stop_sequence") => Some("done"),
+                Some("error") => Some("failed"),
+                _ => None,
+            };
+            let turn = RecentTurn {
                 ts_ms,
                 day,
                 hour,
                 model,
                 totals: t,
-            });
+                detail,
+            };
+            if let Some(key) = msg_key {
+                by_msg_id
+                    .entry(key)
+                    .and_modify(|prev| {
+                        if turn.ts_ms >= prev.ts_ms {
+                            prev.ts_ms = turn.ts_ms;
+                            prev.day = turn.day;
+                            prev.hour = turn.hour;
+                            prev.detail = turn.detail.clone();
+                        }
+                        prev.totals.max_with(&turn.totals);
+                    })
+                    .or_insert(turn);
+            } else {
+                anon_turns.push(turn)
+            }
+        });
+    }
+    let mut by_day_model = HashMap::<(i64, String), TokenTotals>::new();
+    let mut recent_turns = Vec::new();
+    for turn in by_msg_id.into_values().chain(anon_turns) {
+        by_day_model
+            .entry((turn.day, turn.model.clone()))
+            .or_default()
+            .add(&turn.totals);
+        if turn.ts_ms >= live_cutoff {
+            recent_turns.push(turn);
         }
     }
-
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1269,6 +1436,15 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
         records_count: 0,
         last_synced_ms: None,
     };
+    let mut src_pi = SourceCounter {
+        id: "external-pi",
+        name: "独立 Pi",
+        origin: "external",
+        note: "~/.pi/agent/sessions",
+        sessions_count: 0,
+        records_count: 0,
+        last_synced_ms: None,
+    };
     let mut src_claude = SourceCounter {
         id: "external-claude",
         name: "独立 Claude Code",
@@ -1329,6 +1505,13 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
                 FileKind::Codex | FileKind::CindyCodex => {
                     parse_codex_rollout(&df.path, mtime_ms, len, now_ms)
                 }
+                FileKind::CindyPi | FileKind::Pi => details::pi_file(
+                    &df.path,
+                    mtime_ms,
+                    len,
+                    now_ms,
+                    df.kind == FileKind::CindyPi,
+                ),
                 FileKind::ClaudeCode => parse_claude_project_jsonl(&df.path, mtime_ms, len, now_ms),
             };
             if mtime_ms < now_ms - IMMUTABLE_AGE_MS {
@@ -1428,8 +1611,17 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
                     .is_some_and(|cid| cindy_agy_subagents.contains(cid));
                 (true, sub, df.tool_id, df.tool_name, df.origin)
             }
+            FileKind::CindyPi => (true, false, "cindy-pi", "Pi", "cindy"),
+            FileKind::ClaudeCode
+                if summary
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| st.cindy_claude.contains(id)) =>
+            {
+                (true, false, "cindy-claude", "Claude Code", "cindy")
+            }
             FileKind::CindyCodex => (true, false, df.tool_id, df.tool_name, df.origin),
-            FileKind::AntigravityIde | FileKind::Codex | FileKind::ClaudeCode => {
+            FileKind::Pi | FileKind::AntigravityIde | FileKind::Codex | FileKind::ClaudeCode => {
                 (false, false, df.tool_id, df.tool_name, df.origin)
             }
         };
@@ -1449,7 +1641,8 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
             FileKind::AntigravityIde => Some(&mut src_agy),
             FileKind::AntigravityCli if !is_cindy => Some(&mut src_agy),
             FileKind::Codex if !is_cindy => Some(&mut src_codex),
-            FileKind::ClaudeCode => Some(&mut src_claude),
+            FileKind::ClaudeCode if !is_cindy => Some(&mut src_claude),
+            FileKind::Pi => Some(&mut src_pi),
             _ => None,
         };
         if let Some(c) = counter {
@@ -1516,6 +1709,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
     let mut tool_burn5: HashMap<String, i64> = HashMap::new();
     let mut session_burn5: HashMap<String, i64> = HashMap::new();
 
+    let mut requests = Vec::new();
     // Today 24h hourly buckets: (hour, tool_id, family, origin) -> TokenTotals
     let mut hourly_today: HashMap<(u8, &'static str, &'static str, &'static str), TokenTotals> =
         HashMap::new();
@@ -1567,6 +1761,11 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
 
         // Process recent turns (both Cindy and external) for hourly today & 60m live telemetry
         for turn in &summary.recent_turns {
+            if turn.day == today
+                && let Some(id) = summary.session_id.as_deref()
+            {
+                requests.push((turn, id, eff_origin, eff_tool_name));
+            }
             let tok = turn.totals.total();
             if tok <= 0 {
                 continue;
@@ -1747,6 +1946,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
 
     let sources: Vec<Value> = [src_cindy, src_agy, src_codex, src_claude]
         .into_iter()
+        .chain((src_pi.sessions_count > 0).then_some(src_pi))
         .map(|s| {
             let status = if s.sessions_count > 0 || s.records_count > 0 {
                 "synced"
@@ -1802,6 +2002,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
             "toolRates": tool_rates,
             "sessionRates": session_rates,
         },
+        "requestsToday": details::request_rows(requests),
         "hourlyToday": hourly_today_json,
         "daily": daily,
         "heatmap": heatmap,
@@ -2222,5 +2423,167 @@ mod tests {
             .find(|s| s["id"] == "external-agy")
             .unwrap();
         assert_eq!(ext_agy_src["sessionsCount"], 1);
+    }
+
+    const NOW: &str = "2026-12-13T12:30:00Z";
+    fn snapshot(home: &TempHome) -> Value {
+        UsageMonitor::with_home(home.0.clone(), None).api_response_at(parse_iso_ms(NOW).unwrap())
+    }
+
+    #[test]
+    fn external_pi_only_exposes_today_and_keeps_failures_separate_from_token_totals() {
+        let home = TempHome::new("pi");
+        write_file(
+            &home.0.join(".pi/agent/sessions/demo/trace.jsonl"),
+            concat!(
+                r#"{"type":"session","id":"local-pi"}"#,
+                "
+",
+                r#"{"type":"message","timestamp":"2026-12-12T12:29:30Z","message":{"role":"assistant","stopReason":"stop","usage":{"input":300}}}"#,
+                "
+",
+                r#"{"type":"message","timestamp":"2026-12-13T12:29:30Z","message":{"role":"assistant","stopReason":"toolUse","durationMs":5000,"usage":{"input":5,"output":10,"cacheRead":50,"cacheWrite":25}}}"#,
+                "
+",
+                r#"{"type":"message","timestamp":"2026-12-13T12:29:40Z","message":{"role":"assistant","stopReason":"error","errorMessage":"private error","durationMs":250}}"#,
+                "
+"
+            ),
+        );
+        let snap = snapshot(&home);
+        let rows = snap["requestsToday"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["status"], "failed");
+        assert!(rows[0]["cacheRead"].is_null());
+        assert_eq!(rows[1]["origin"], "external");
+        assert_eq!(rows[1]["cacheWrite"], 25);
+        assert_eq!(
+            snap["heatmap"].as_array().unwrap().last().unwrap()["external"],
+            90
+        );
+        assert!(!snap.to_string().contains("private error"));
+    }
+
+    #[test]
+    fn compressed_codex_counts_deltas_once_and_keeps_turn_timings_separate() {
+        let home = TempHome::new("compressed");
+        let path = home.0.join(".codex/archived_sessions/chat.jsonl.zst");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let content = concat!(
+            r#"{"type":"session_meta","payload":{"id":"private-thread","originator":"Codex Desktop"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"one"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-12-13T12:28:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":5}}}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-12-13T12:28:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"cached_input_tokens":120,"output_tokens":8}}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"one","duration_ms":22000,"time_to_first_token_ms":2000}}"#,
+            "\n"
+        );
+        fs::write(path, zstd::encode_all(content.as_bytes(), 1).unwrap()).unwrap();
+        let snap = snapshot(&home);
+        let rows = snap["requestsToday"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["input"], 10);
+        assert_eq!(rows[0]["cacheRead"], 40);
+        assert_eq!(rows[0]["output"], 3);
+        assert!(rows[0]["cacheWrite"].is_null());
+        for row in rows {
+            assert_eq!(row["origin"], "external");
+            assert_eq!(row["turnDurationMs"], 22000);
+            assert_eq!(row["turnFirstMs"], 2000);
+            assert!(row["durationMs"].is_null());
+            assert!(row["status"].is_null());
+        }
+        assert!(!snap.to_string().contains("private-thread"));
+    }
+
+    #[test]
+    fn joins_antigravity_by_step_and_time_and_keeps_zero_token_errors() {
+        let home = TempHome::new("timing");
+        let dir = home.0.join(".gemini/antigravity");
+        write_file(
+            &dir.join("brain/test/.system_generated/logs/transcript.jsonl"),
+            concat!(
+                r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-13T12:30:00Z","input_tokens":8,"output_tokens":5,"cache_read_tokens":0,"status":"DONE"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-13T12:30:01Z","error":"private error","status":"ERROR"}"#,
+                "\n"
+            ),
+        );
+        fs::create_dir_all(dir.join("conversations")).unwrap();
+        let db = rusqlite::Connection::open(dir.join("conversations/test.db")).unwrap();
+        db.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, metadata BLOB);")
+            .unwrap();
+        let mut blob = vec![];
+        for (tag, offset) in [(10, 0), (50, 1), (58, 8)] {
+            let mut seconds = parse_iso_ms(NOW).unwrap() / 1000 + offset;
+            blob.extend([tag, 6, 8]);
+            while seconds > 127 {
+                blob.push((seconds as u8 & 127) | 128);
+                seconds >>= 7;
+            }
+            blob.push(seconds as u8);
+        }
+        for i in 1..=2 {
+            db.execute(
+                "INSERT INTO steps VALUES (?,15,?)",
+                rusqlite::params![i, blob],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let snap = snapshot(&home);
+        let rows = snap["requestsToday"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["durationMs"], 8000);
+        assert_eq!(rows[1]["firstMs"], 1000);
+        assert_eq!(rows[1]["cacheRead"], 0);
+        assert!(rows[0]["durationMs"].is_null());
+        assert_eq!(rows[0]["status"], "failed");
+        assert!(rows[0]["cacheRead"].is_null());
+        assert!(!snap.to_string().contains("private error"));
+    }
+
+    #[test]
+    fn cindy_claude_is_not_external_and_pi_preserves_cancelled_events() {
+        let home = TempHome::new("claude");
+        let root = home.0.join("Library/Application Support/CindyGlobal");
+        fs::create_dir_all(&root).unwrap();
+        let db = rusqlite::Connection::open(root.join("cindy-test.db")).unwrap();
+        db.execute_batch("CREATE TABLE sessions(sdk_session_id TEXT,agent_kind TEXT); INSERT INTO sessions VALUES ('test','cc')").unwrap();
+        drop(db);
+        write_file(
+            &home.0.join(".claude/projects/demo/test.jsonl"),
+            concat!(
+                r#"{"type":"api-request","timestamp":"2026-12-13T12:29:50Z","id":"ref"}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-13T12:29:59Z","requestRef":"ref","message":{"id":"msg","usage":{"input_tokens":200,"output_tokens":10}}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-13T12:30:00Z","requestRef":"ref","message":{"id":"msg","usage":{"input_tokens":200,"output_tokens":25}}}"#,
+                "\n"
+            ),
+        );
+        write_file(
+            &root.join("pi-agent-home/sessions/1.jsonl"),
+            concat!(
+                r#"{"type":"message","timestamp":"2026-12-13T12:29:30Z","message":{"role":"assistant","stopReason":"aborted","durationMs":123,"usage":{"input":0,"output":0}}}"#,
+                "\n"
+            ),
+        );
+        let snap = snapshot(&home);
+        let rows = snap["requestsToday"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["durationMs"], 10000);
+        assert_eq!(rows[0]["estimated"], true);
+        assert_eq!(rows[0]["output"], 25);
+        assert_eq!(rows[1]["status"], "cancelled");
+        assert_eq!(rows[1]["durationMs"], 123);
+        assert!(rows.iter().all(|r| r["origin"] == "cindy"));
+        assert_eq!(
+            snap["heatmap"].as_array().unwrap().last().unwrap()["external"],
+            0
+        );
     }
 }

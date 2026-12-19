@@ -208,6 +208,13 @@ Last updated: 2026-11-26 (PhoneBox 0.9.30).
   the panel; chat text is never shown, stored or sent. Project labels use the folder basename from Cursor's
   `workspaceStorage/*/workspace.json` `folder` URI (cached about a minute), sent to the phone as the session's project
   name over the same local USB / paired Wi-Fi link as other panel data. Turning the setting off stops the scan.
+- **AI usage on Mac**: when the usage panel is requested, PhoneBox reads local Cindy usage ledgers, Codex
+  rollouts (including compressed archives), Antigravity transcripts, Claude Code project logs and Pi sessions.
+  It reads Antigravity step timestamps from local conversation databases and checks Cindy session identifiers
+  to avoid counting Cindy Claude Code sessions again as independent use. The paired panel gets today's usage
+  records with a hashed conversation key, tool, origin, model, token counts, timestamps and available timing and
+  status fields. It matches project labels against its existing work feed. The request list stays in memory.
+  No prompts, answers, raw errors or conversation titles are included in these usage records.
 - **Antigravity sessions** (off by default; **Settings › General › Antigravity sessions**): while enabled, the agent
   scans recent `transcript.jsonl` files under `~/.gemini/antigravity/brain` and `~/.gemini/antigravity-cli/brain`
   (about every 30 seconds for discovery) together with local `annotations/*.pbtxt` metadata and the Antigravity CLI's

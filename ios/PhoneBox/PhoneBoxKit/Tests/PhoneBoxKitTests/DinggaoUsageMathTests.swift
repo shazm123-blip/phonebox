@@ -205,3 +205,45 @@ final class DinggaoUsageMathTests: XCTestCase {
         XCTAssertEqual(DinggaoUsageMath.normalizeModelLabel("qwen4-35b-a3b-ud-q4_k_xl"), "Qwen4 35B A3B")
     }
 }
+
+extension DinggaoUsageMathTests {
+    func testRequestOriginMissingTokensAndWeightedHits() throws {
+        let work = samplePayload().work
+        let key = UsageRequest.sessionKey("codex:roll1.jsonl")
+        let payload = PanelValue.parse(Data("""
+        {"timezoneOffsetSec":28800,"requestsToday":[
+          {"session":"\(key)","origin":"cindy","time":0,"ordinal":2,"input":10,"cacheRead":80,"cacheWrite":10,
+           "output":70,"durationMs":15000,"firstMs":1000,"estimated":true,"model":"Gemini Helium"},
+          {"session":"\(key)","origin":"cindy","time":0,"ordinal":1,"input":20,"cacheRead":0},
+          {"session":"\(key)","origin":"cindy","time":5,"input":11,"turnDurationMs":32000,"turnStatus":"cancelled"},
+          {"session":"other","origin":"external","time":4,"input":0,"cacheRead":0,"status":"failed"}
+        ]}
+        """.utf8))
+        let summary = DinggaoUsageMath.compute(usage: payload, work: work, quotas: .null,
+                                                origin: .cindy, range: .days30, breakdown: .tools)
+        let rows = try XCTUnwrap(summary.requestsToday)
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertNotEqual(rows[0].id, rows[1].id)
+        XCTAssertEqual(rows[0].time, "08:00:00")
+        XCTAssertEqual(rows[0].hit, 80)
+        XCTAssertEqual(rows[0].speed, 5)
+        XCTAssertTrue(rows[0].estimated && rows[0].isSlow)
+        XCTAssertTrue(rows[0].matches("codex cli") && rows[0].matches("helium"))
+        XCTAssertTrue(rows[1].isZero)
+        XCTAssertFalse(rows[2].isZero || rows[2].isSlow)
+        XCTAssertNil(rows[2].hit)
+        XCTAssertNil(rows[2].duration)
+        XCTAssertEqual(rows[2].turnDuration, 32)
+        XCTAssertEqual(try XCTUnwrap(UsageRequest.hitRate(rows)), 80 * 100.0 / 120, accuracy: 0.001)
+        XCTAssertTrue(summary.liveAgents.contains { $0.id == "codex:roll1.jsonl" && $0.isCindy })
+        let external = try XCTUnwrap(UsageRequest.decode(payload, work: work, origin: .external))
+        XCTAssertEqual(external.count, 1)
+        XCTAssertEqual(external[0].status, "failed")
+        XCTAssertFalse(external[0].isZero)
+    }
+
+    func testOlderAgentDiffersFromEmptyToday() {
+        XCTAssertNil(UsageRequest.decode(.object([:]), work: .null, origin: .all))
+        XCTAssertEqual(UsageRequest.decode(.object(["requestsToday": .array([])]), work: .null, origin: .all), [])
+    }
+}

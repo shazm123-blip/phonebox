@@ -17,5 +17,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 time = { version = "0.3", features = ["local-offset", "formatting", "parsing"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time", "process", "io-util"] }
+zstd = { version = "0.13", default-features = false }
 
 [workspace]
