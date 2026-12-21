@@ -157,16 +157,26 @@ public struct DinggaoQuotaCycle: Equatable, Sendable {
     public let remainingTokens: Int64?
     public let remainingUsd: Double?
 
+    // The shared Antigravity partner pool cannot be separated into individual models.
+    public var isClaudePool: Bool {
+        provider == "AG · Claude/GPT" || provider == "Claude Code"
+    }
+
     public var usedLabel: String {
         guard let tokens = usedTokens else { return resetLabel.isEmpty ? "暂无重置时间" : "无本机记录" }
         return DinggaoUsageFormat.tokens(tokens) + " · " + estimate.label(tokens: tokens)
     }
 
-    public var remainingLabel: String {
+    public var remainingPriceLabel: String {
         guard let tokens = remainingTokens else { return "—" }
         let partial = tokens > 0 && estimate.pricedTokens < (usedTokens ?? 0)
         let dollars = remainingUsd.map { (partial ? "部分 " : "") + DinggaoUsageFormat.usd($0) }
-        return DinggaoUsageFormat.tokens(tokens) + " · " + (dollars ?? "未定价")
+        return dollars ?? "未定价"
+    }
+
+    public var remainingLabel: String {
+        guard let tokens = remainingTokens else { return "—" }
+        return DinggaoUsageFormat.tokens(tokens) + " · " + remainingPriceLabel
     }
 }
 

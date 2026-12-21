@@ -131,6 +131,7 @@ final class DinggaoUsageMathTests: XCTestCase {
         """.utf8))
         let summary = DinggaoUsageMath.compute(usage: usage, work: .null, quotas: .null,
                                                origin: .all, range: .today, breakdown: .models)
+        XCTAssertEqual(summary.quotaCycles.filter { !$0.isClaudePool }.map(\.provider), ["Codex", "AG · Gemini"])
         XCTAssertEqual(summary.quotaCycles.map(\.syncLabel), ["06:57:33", "12/26 06:57", "—"])
     }
 
@@ -154,6 +155,8 @@ final class DinggaoUsageMathTests: XCTestCase {
         XCTAssertEqual(cindy.quotaCycles.first?.resetLabel, "12/27 06:57")
         XCTAssertEqual(cindy.quotaCycles.first?.remainingPercent, 67)
         XCTAssertTrue(cindy.quotaCycles.first?.remainingLabel.contains("部分 <$0.01") == true)
+        XCTAssertEqual(cindy.quotaCycles.last?.isClaudePool, true)
+        XCTAssertEqual(cindy.quotaCycles.first?.remainingPriceLabel, "部分 <$0.01")
         XCTAssertEqual(cindy.quotaCycles.last?.usedLabel, "暂无重置时间")
         XCTAssertNil(cindy.quotaCycles.last?.remainingTokens)
         XCTAssertEqual(cindy.periodTotals.estimate.label(tokens: 100), "≈$2.15")

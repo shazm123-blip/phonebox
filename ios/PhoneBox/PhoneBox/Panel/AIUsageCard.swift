@@ -13,6 +13,7 @@ struct AIUsageCard: View {
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.panelReadingWidth) private var readingWidth
 
+    @AppStorage("aiUsage.showClaudeQuota") private var showClaudeQuota = false
     @State private var selectedOrigin: DinggaoUsageOriginFilter = .all
     @State private var selectedRange: DinggaoUsageRange = .days30
     @State private var breakdownMode: DinggaoUsageBreakdownMode = .tools
@@ -201,7 +202,8 @@ struct AIUsageCard: View {
             landscapeMetrics(summary)
                 .frame(height: kpiHeight)
             usageWindows(summary, compact: false)
-                .frame(height: layout.telemetryHeight)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: layout.telemetryHeight)
 
             UsageLandscapeDetail(
                 size: size, expansion: expansion,
@@ -875,20 +877,40 @@ struct AIUsageCard: View {
         .accessibilityHidden(true)
     }
 
-    // MARK: - Row 2 Live Active Telemetry Strip
+    // MARK: - Provider quotas
+
+    private var quotaMenu: some View {
+        Menu {
+            Toggle("显示 Claude 与 Claude/GPT 额度", isOn: $showClaudeQuota)
+        } label: {
+            HStack(spacing: 5) {
+                Text("供应商")
+                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundColor(stage.accentPillForeground)
+            .frame(width: 107, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("显示或隐藏 Claude 额度")
+    }
 
     private func usageWindows(_ summary: DinggaoUsageSummary, compact: Bool) -> some View {
-        let cycles = summary.quotaCycles
+        let cycles = summary.quotaCycles.filter { showClaudeQuota || !$0.isClaudePool }
         let providers = cycles.reduce(into: [String]()) { list, cycle in
             if !list.contains(cycle.provider) { list.append(cycle.provider) }
         }
         return VStack(spacing: compact ? 6 : 0) {
             if providers.isEmpty {
-                Text("暂未获取供应商重置周期").frame(maxWidth: .infinity)
+                HStack {
+                    quotaMenu
+                    Text(summary.quotaCycles.isEmpty ? "暂未获取供应商重置周期" : "Claude 额度已隐藏")
+                    Spacer()
+                }
             } else if compact {
+                HStack { quotaMenu; Spacer(); Text("全部来源") }
                 ForEach(providers, id: \.self) { provider in
                     HStack {
-                        Text(provider + " · 全部来源").foregroundColor(stage.inkPrimary)
+                        Text(provider).foregroundColor(stage.inkPrimary)
                         Spacer(minLength: 4)
                         Text("额度同步 " + (cycles.first { $0.provider == provider }?.syncLabel ?? "—"))
                             .panelFont(size: 12, weight: .medium)
@@ -911,18 +933,19 @@ struct AIUsageCard: View {
                 }
             } else {
                 HStack(spacing: 10) {
-                    Text("全部来源").frame(width: 107, alignment: .leading)
+                    quotaMenu
                     Text("额度同步").frame(width: 58, alignment: .leading)
                     cycleColumns(title: "5 小时剩余")
                     Divider()
                     cycleColumns(title: "周额度剩余")
                 }
                 .panelFont(size: 12, weight: .semibold)
-                .frame(maxHeight: .infinity)
+                .frame(height: 21)
                 Rectangle().fill(stage.hairline).frame(height: 1)
                 ForEach(providers, id: \.self) { name in
                     HStack(spacing: 10) {
-                        Text(name).frame(width: 107, alignment: .leading).foregroundColor(stage.inkPrimary)
+                        Text(name).font(.system(size: 13, weight: .semibold))
+                            .frame(width: 107, alignment: .leading).foregroundColor(stage.inkPrimary)
                         Text(cycles.first { $0.provider == name }?.syncLabel ?? "—")
                             .panelFont(size: 12, weight: .medium)
                             .frame(width: 58, alignment: .leading)
@@ -930,17 +953,34 @@ struct AIUsageCard: View {
                         Divider()
                         cycleColumns(cycle: cycles.first { $0.provider == name && $0.seconds == 604_800 })
                     }
-                    .frame(maxHeight: .infinity)
+                    .frame(height: 38)
                 }
             }
         }
         .panelFont(size: 13, weight: .medium)
         .monospacedDigit()
         .foregroundColor(stage.inkSecondary)
-        .lineLimit(1).minimumScaleFactor(0.72)
+        .lineLimit(1).minimumScaleFactor(compact ? 0.78 : 1)
         .padding(.horizontal, 14).padding(.vertical, compact ? 10 : 5)
         .dinggaoChrome(cornerRadius: 15)
         .accessibilityHint("按供应商重置时间汇总本机全部来源。预计剩余按本轮已用量和已用比例推算，美元按模型公开单价估算。")
+    }
+
+    // Token counts and prices occupy independent lines so a partial price
+    // never shrinks the entire cell or changes the baseline of another row.
+    private func cycleAmount(_ tokens: Int64?, price: String, missing: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            if let tokens {
+                Text(DinggaoUsageFormat.tokens(tokens))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(stage.inkPrimary)
+                Text(price).font(.system(size: 12, weight: .medium))
+            } else {
+                Text(missing).font(.system(size: 12, weight: .medium))
+            }
+        }
+        .monospacedDigit()
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func cycleColumns(title: String? = nil, cycle: DinggaoQuotaCycle? = nil) -> some View {
@@ -959,13 +999,9 @@ struct AIUsageCard: View {
                     .frame(width: 58, height: 20)
                     .background(Capsule().fill(tint.opacity(0.10)))
                     .frame(width: 64, alignment: .leading)
-                Text(cycle.usedLabel)
-                    .foregroundColor(cycle.usedTokens == nil ? stage.inkSecondary : stage.inkPrimary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if cycle.usedTokens != nil || cycle.remainingTokens != nil {
-                    Text(cycle.remainingLabel)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                cycleAmount(cycle.usedTokens, price: cycle.estimate.label(tokens: cycle.usedTokens ?? 0),
+                            missing: cycle.resetLabel.isEmpty ? "暂无重置时间" : "无本机记录")
+                cycleAmount(cycle.remainingTokens, price: cycle.remainingPriceLabel, missing: "—")
                 Text(cycle.resetLabel).panelFont(size: 12, weight: .medium)
                     .frame(width: 82, alignment: .trailing)
             } else {
@@ -1020,7 +1056,7 @@ struct AIUsageCard: View {
                 Spacer(minLength: 4)
             }
 
-            if let quota = summary.tightestQuota {
+            if let quota = summary.tightestQuota, showClaudeQuota || !quota.providerName.localizedCaseInsensitiveContains("claude") {
                 tightestQuotaPill(quota: quota, compact: compact)
             }
         }
