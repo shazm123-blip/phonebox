@@ -910,7 +910,7 @@ struct AIUsageCard: View {
                 HStack { quotaMenu; Spacer(); Text("全部来源") }
                 ForEach(providers, id: \.self) { provider in
                     HStack {
-                        Text(provider).foregroundColor(stage.inkPrimary)
+                        quotaProviderName(provider)
                         Spacer(minLength: 4)
                         Text("额度同步 " + (cycles.first { $0.provider == provider }?.syncLabel ?? "—"))
                             .panelFont(size: 12, weight: .medium)
@@ -919,14 +919,15 @@ struct AIUsageCard: View {
                         VStack(spacing: 3) {
                             HStack {
                                 Text(cycle.seconds == 18_000 ? "本轮 5 小时" : "本周额度周期")
-                                Text("剩余 " + DinggaoUsageFormat.percent(cycle.remainingPercent))
+                                Text("剩余")
+                                quotaPercent(cycle)
                                 Spacer()
-                                if !cycle.resetLabel.isEmpty { Text(cycle.resetLabel + " 重置") }
+                                if !cycle.resetLabel.isEmpty {
+                                    Text(cycle.resetLabel + " 重置").panelFont(size: 12, weight: .medium)
+                                }
                             }
-                            HStack {
-                                Text("已用 " + cycle.usedLabel)
-                                Spacer()
-                                Text("预计剩余 " + cycle.remainingLabel).foregroundColor(stage.accentPillForeground)
+                            HStack(alignment: .top, spacing: 12) {
+                                cycleAmounts(cycle, showLabels: true)
                             }
                         }
                     }
@@ -944,8 +945,7 @@ struct AIUsageCard: View {
                 Rectangle().fill(stage.hairline).frame(height: 1)
                 ForEach(providers, id: \.self) { name in
                     HStack(spacing: 10) {
-                        Text(name).font(.system(size: 13, weight: .semibold))
-                            .frame(width: 107, alignment: .leading).foregroundColor(stage.inkPrimary)
+                        quotaProviderName(name).frame(width: 107, alignment: .leading)
                         Text(cycles.first { $0.provider == name }?.syncLabel ?? "—")
                             .panelFont(size: 12, weight: .medium)
                             .frame(width: 58, alignment: .leading)
@@ -960,26 +960,56 @@ struct AIUsageCard: View {
         .panelFont(size: 13, weight: .medium)
         .monospacedDigit()
         .foregroundColor(stage.inkSecondary)
-        .lineLimit(1).minimumScaleFactor(compact ? 0.78 : 1)
+        .lineLimit(compact ? nil : 1)
+        .minimumScaleFactor(1)
         .padding(.horizontal, 14).padding(.vertical, compact ? 10 : 5)
         .dinggaoChrome(cornerRadius: 15)
         .accessibilityHint("按供应商重置时间汇总本机全部来源。预计剩余按本轮已用量和已用比例推算，美元按模型公开单价估算。")
     }
 
-    // Token counts and prices occupy independent lines so a partial price
-    // never shrinks the entire cell or changes the baseline of another row.
-    private func cycleAmount(_ tokens: Int64?, price: String, missing: String) -> some View {
+    private func quotaProviderName(_ name: String) -> some View {
+        Text(name)
+            .panelFont(size: 13, weight: .semibold)
+            .foregroundColor(stage.inkPrimary)
+    }
+
+    private func quotaPercent(_ cycle: DinggaoQuotaCycle) -> some View {
+        let tint = cycle.remainingPercent <= 10 ? stage.danger :
+            (cycle.remainingPercent <= 25 ? stage.warning : stage.accentPillForeground)
+        return Text(DinggaoUsageFormat.percent(cycle.remainingPercent))
+            .panelFont(size: 13, weight: .semibold)
+            .monospacedDigit()
+            .foregroundColor(tint)
+            .padding(.vertical, 2)
+            .frame(minWidth: 58)
+            .background(Capsule().fill(tint.opacity(0.10)))
+    }
+
+    // Both layouts use the same two lines. Long prices can wrap in compact
+    // layouts without scaling a single provider's figures independently.
+    @ViewBuilder
+    private func cycleAmounts(_ cycle: DinggaoQuotaCycle, showLabels: Bool) -> some View {
+        cycleAmount(showLabels ? "已用" : nil, cycle.usedTokens,
+                    price: cycle.estimate.label(tokens: cycle.usedTokens ?? 0),
+                    missing: cycle.resetLabel.isEmpty ? "暂无重置时间" : "无本机记录")
+        cycleAmount(showLabels ? "预计剩余" : nil, cycle.remainingTokens,
+                    price: cycle.remainingPriceLabel, missing: "—")
+    }
+
+    private func cycleAmount(_ label: String?, _ tokens: Int64?, price: String, missing: String) -> some View {
         VStack(alignment: .leading, spacing: 1) {
+            if let label { Text(label).panelFont(size: 12, weight: .medium) }
             if let tokens {
                 Text(DinggaoUsageFormat.tokens(tokens))
-                    .font(.system(size: 14, weight: .semibold))
+                    .panelFont(size: 14, weight: .semibold)
                     .foregroundColor(stage.inkPrimary)
-                Text(price).font(.system(size: 12, weight: .medium))
+                Text(price).panelFont(size: 12, weight: .medium)
             } else {
-                Text(missing).font(.system(size: 12, weight: .medium))
+                Text(missing).panelFont(size: 12, weight: .medium)
             }
         }
         .monospacedDigit()
+        .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -991,17 +1021,8 @@ struct AIUsageCard: View {
                 Text("预计剩余").frame(maxWidth: .infinity, alignment: .leading)
                 Text("重置时间").frame(width: 82, alignment: .trailing)
             } else if let cycle {
-                let tint = cycle.remainingPercent <= 10 ? stage.danger :
-                    (cycle.remainingPercent <= 25 ? stage.warning : stage.accentPillForeground)
-                Text(DinggaoUsageFormat.percent(cycle.remainingPercent))
-                    .panelFont(size: 13, weight: .semibold)
-                    .foregroundColor(tint)
-                    .frame(width: 58, height: 20)
-                    .background(Capsule().fill(tint.opacity(0.10)))
-                    .frame(width: 64, alignment: .leading)
-                cycleAmount(cycle.usedTokens, price: cycle.estimate.label(tokens: cycle.usedTokens ?? 0),
-                            missing: cycle.resetLabel.isEmpty ? "暂无重置时间" : "无本机记录")
-                cycleAmount(cycle.remainingTokens, price: cycle.remainingPriceLabel, missing: "—")
+                quotaPercent(cycle).frame(width: 64, alignment: .leading)
+                cycleAmounts(cycle, showLabels: false)
                 Text(cycle.resetLabel).panelFont(size: 12, weight: .medium)
                     .frame(width: 82, alignment: .trailing)
             } else {
