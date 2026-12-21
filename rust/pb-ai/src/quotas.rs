@@ -290,6 +290,11 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
             continue;
         };
 
+        // Later output may touch the rollout without refreshing its quota snapshot.
+        let quota_at = doc["timestamp"]
+            .as_str()
+            .and_then(parse_iso_ms)
+            .unwrap_or(mtime_ms);
         let mut limits = Vec::new();
         for key in ["primary", "secondary"] {
             let Some(w) = rl.get(key).filter(|v| v.is_object()) else {
@@ -304,7 +309,7 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
                 _ => key.to_string(),
             };
             let resets = i64_prop(w, "resets_at").map(|r| r * 1000).or_else(|| {
-                num_prop(w, "resets_in_seconds").map(|rs| mtime_ms + (rs * 1000.0) as i64)
+                num_prop(w, "resets_in_seconds").map(|rs| quota_at + (rs * 1000.0) as i64)
             });
             let pct = num_prop(w, "used_percent").unwrap_or(0.0);
             let severity = if pct >= 95.0 {
@@ -370,7 +375,7 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
             plan,
             limits,
             extra,
-            updated_at: Some(mtime_ms),
+            updated_at: Some(quota_at),
             error: None,
             codex: parse_codex_usage_from_tail(&text, sliced, mtime_ms),
             source: "local".to_string(),
@@ -837,7 +842,21 @@ impl QuotaMonitor {
             )
         };
         let fresh_codex = if need_codex {
-            Some(read_codex_local(&self.codex_root))
+            let primary = read_codex_local(&self.codex_root);
+            // Mac apps launched by Finder do not inherit Cindy's CODEX_HOME.
+            // Only fall back when the configured session directory has no limits.
+            if self.config.is_some() && primary.as_ref().is_none_or(|p| p.limits.is_empty()) {
+                let fallback =
+                    crate::sessions::discovery::cindy_codex_roots(&pb_config::paths::home_dir())
+                        .into_iter()
+                        .filter(|path| path != &self.codex_root)
+                        .filter_map(|path| read_codex_local(&path))
+                        .filter(|provider| !provider.limits.is_empty())
+                        .max_by_key(|provider| provider.updated_at);
+                Some(fallback.or(primary))
+            } else {
+                Some(primary)
+            }
         } else {
             None
         };
@@ -1112,6 +1131,7 @@ mod tests {
 
         let prov = read_codex_local(&root).expect("codex local parsed");
         assert_eq!(prov.plan, "Pro");
+        assert_eq!(prov.updated_at, parse_iso_ms("2026-12-12T10:05:00Z"));
         assert_eq!(prov.limits.len(), 1);
         assert_eq!(prov.limits[0].label, "5-hour");
         assert!((prov.limits[0].percent - 42.0).abs() < 1e-6);

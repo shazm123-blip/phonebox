@@ -334,6 +334,15 @@ private struct PanelDragRegions: PreferenceKey {
 }
 
 extension View {
+    func visibleHeatmap(_ visible: Bool) -> some View {
+        opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
+            .transformPreference(PanelDragRegions.self) { regions in
+                if !visible { regions.removeAll() }
+            }
+    }
+
     func reservesPanelDrag() -> some View {
         background(GeometryReader { geo in
             Color.clear.preference(key: PanelDragRegions.self, value: [geo.frame(in: .global)])
@@ -346,7 +355,10 @@ private struct PanelPager: View {
     var compactTop = false
     var compactBottom = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var controls: [CGRect] = []
+    // Drag hit regions are only read during gestures. Updating their geometry
+    // should not trigger another layout pass on the entire page.
+    private final class DragRegions { var frames: [CGRect] = [] }
+    @State private var controls = DragRegions()
     @Environment(\.dynamicTypeSize) private var typeSize
     @GestureState private var scrub: DragGesture.Value?
 
@@ -365,13 +377,13 @@ private struct PanelPager: View {
         .clipped()
         .contentShape(Rectangle())
         .environment(\.pageScrub, scrub)
-        .onPreferenceChange(PanelDragRegions.self) { controls = $0 }
+        .onPreferenceChange(PanelDragRegions.self) { controls.frames = $0 }
         .simultaneousGesture(
             DragGesture(minimumDistance: 12, coordinateSpace: .global)
                 .updating($scrub) { value, state, _ in
                     guard typeSize > .large,
                         abs(value.translation.width) > abs(value.translation.height),
-                        controls.contains(where: { $0.contains(value.startLocation) })
+                        controls.frames.contains(where: { $0.contains(value.startLocation) })
                     else { return }
                     state = value
                 }
@@ -379,7 +391,7 @@ private struct PanelPager: View {
                     model.touch()
                 }
                 .onEnded { value in
-                    guard !model.night, !controls.contains(where: { $0.contains(value.startLocation) }),
+                    guard !model.night, !controls.frames.contains(where: { $0.contains(value.startLocation) }),
                         let id = PanelPage.swipeDestination(in: model.pages, from: model.selected,
                             horizontal: value.translation.width, vertical: value.translation.height)
                     else { return }

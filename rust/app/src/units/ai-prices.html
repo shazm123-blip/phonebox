@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 模型价目表 · PhoneBox</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f7f8;--paper:#fff;--ink:#16262c;--muted:#586b75;--line:#dce3e6;--accent:#006d62;--tone:#e7f6f1;--bad:#b53822}
+@media(prefers-color-scheme:dark){:root{--bg:#111519;--paper:#191f24;--ink:#e8f1f5;--muted:#a4b6c1;--line:#333e46;--accent:#6ad9c6;--tone:#193936;--bad:#ff998c}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui;font-variant-numeric:tabular-nums}
+main{max-width:1120px;margin:auto;padding:28px 24px 64px}h1{font-size:26px;letter-spacing:-.5px;margin:12px 0 4px}h2{margin:0;font-size:18px}p{margin:5px 0 14px;color:var(--muted)}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.row,header,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header,footer{justify-content:space-between}
+header{padding-bottom:14px}footer{position:sticky;bottom:0;padding:14px 0;background:var(--bg);border-top:1px solid var(--line)}
+button,input,select{font:inherit;color:inherit;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 12px;max-width:100%}
+button{cursor:pointer;font-weight:550}button:disabled{cursor:default;opacity:.5}button:hover:not(:disabled){border-color:var(--accent)}
+.primary{background:var(--accent);color:var(--paper);border-color:transparent}.danger,#msg.error{color:var(--bad)}
+.panel{background:var(--paper);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.bar{padding:14px 18px;display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right}td,th{border-top:1px solid var(--line);padding:11px 15px}
+th{font-size:12px;font-weight:550;color:var(--muted);background:var(--bg)}th:first-child,td:first-child{text-align:left}td:first-child{font-weight:550}
+td button,.chip{padding:4px 10px;background:var(--tone);color:var(--accent);border:none;font-size:13px}small{display:block;color:var(--muted);font-size:12px;font-weight:400}
+label{color:var(--muted);font-size:13px}label input,label select{color:var(--ink);font-size:14px}#threshold{width:125px}
+#missing{margin:0 0 16px;color:var(--muted)}#msg{color:var(--accent);overflow-wrap:anywhere}
+dialog{width:min(94%,560px);border:1px solid var(--line);border-radius:16px;background:var(--paper);color:var(--ink);padding:24px}
+dialog::backdrop{background:#0b192566}dialog input,dialog select{width:100%;margin-top:4px}dialog label{display:block;margin-top:10px}
+.grid{display:grid;gap:8px;grid-template-columns:repeat(4,minmax(0,1fr))}dialog footer{background:var(--paper);margin-top:18px;padding-bottom:0}
+[hidden]{display:none!important}
+@media(max-width:720px){main{padding:16px 12px}.bar{padding:12px}.grid{grid-template-columns:1fr 1fr}td,th{padding:10px}dialog{padding:16px}#msg{font-size:12px}}
+</style>
+</head>
+<body>
+<main>
+<a href="/">‹ PhoneBox 设置</a>
+<header><div><h1>AI 模型价目表</h1>标准文本 API · 美元 / 百万 Token</div>
+<div class="row"><button id="export">导出 JSON</button><button id="import">导入 JSON</button><input id="file" type="file" accept=".json" hidden><button id="add" class="primary">＋ 添加模型</button></div></header>
+<p>核对官方单价　
+<a href="https://developers.openai.com/api/docs/pricing/" target="_blank" rel="noreferrer">OpenAI ↗</a>　
+<a href="https://ai.google.dev/gemini-api/docs/pricing" target="_blank" rel="noreferrer">Gemini ↗</a>　
+<a href="https://cloud.google.com/model-garden/pricing" target="_blank" rel="noreferrer">Google Cloud ↗</a>　
+<a href="https://platform.claude.com/docs/en/about-claude/pricing" target="_blank" rel="noreferrer">Claude ↗</a></p>
+<div id="missing" class="row" hidden></div>
+<section class="panel">
+<div class="bar"><div class="row"><input id="search" type="search" placeholder="搜索模型" aria-label="搜索模型"><span id="count"></span></div>
+<div class="row"><label>价格日期 <input id="date" type="date" required></label>
+<label>长上下文阈值 <input id="threshold" type="number" min="1" step="1" required></label></div></div>
+<div class="scroll"><table><thead><tr><th>模型</th><th>未缓存输入</th><th>输出</th><th>缓存读取</th><th>缓存写入</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div>
+</section>
+<p>长上下文按单次输入（含缓存）超过阈值计算。只有日汇总时采用基础价。未定价的模型保留 Token，不计入美元合计。</p>
+<div class="row"><button id="backup">载入上一版</button><button id="defaults">载入初始价目表</button></div>
+<p>保存后立即按这份价目表重算历史估值。原始用量和账本费用不变。价格由你手动维护。</p>
+<footer><span role="status" id="msg">正在读取…</span><div class="row"><button id="reload">重新载入</button><button class="primary" id="save" disabled>保存价目表</button></div></footer>
+</main>
+<dialog id="editor"><form id="form"><h2 id="title"></h2>
+<label>模型名称<input id="name" maxlength="100" required placeholder="与 AI 用量页显示的名称一致"></label>
+<div class="grid" id="standard"></div>
+<label>特殊计价<select id="mode"><option value="none">仅基础价</option><option value="long">长上下文</option><option value="hour">一小时缓存写入</option></select></label>
+<div id="longRates" hidden><small>以下为长上下文完整单价</small><div class="grid" id="long"></div></div>
+<label id="hourLabel" hidden>一小时写入单价<input id="hourWrite" type="number" min="0" step="any"></label>
+<p class="danger" role="alert" id="error"></p>
+<footer><button id="remove" type="button" class="danger">移除</button><div class="row"><button type="button" id="cancel">取消</button><button class="primary">应用到草稿</button></div></footer>
+</form></dialog>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const url='/api/settings/ai-prices';
+const keys=['input','output','cacheRead','cacheWrite'];
+const labels=['未缓存输入','输出','缓存读取','缓存写入'];
+let saved, book, editing, dirty=false, observed=[];
+function message(text,bad=false){el('msg').textContent=text;el('msg').classList.toggle('error',bad)}
+function changed(flag=true){
+  dirty=flag;
+  el('save').disabled=!dirty;
+  message(flag?'草稿未保存':'已载入本机价目表');
+}
+function showBook(data,asDraft){
+  book=structuredClone(data);
+  el('date').value=book.asOf;
+  el('threshold').value=book.longContextAbove;
+  el('search').value='';
+  changed(asDraft);render();
+}
+function button(label,action){
+  const b=document.createElement('button');b.textContent=label;b.onclick=action;return b;
+}
+function render(){
+  if(!book)return;
+  const target=el('rows'), filter=el('search').value.trim().toLowerCase();
+  target.replaceChildren();
+  book.models.forEach((m,i)=>{
+    if(!m.name.toLowerCase().includes(filter))return;
+    const tr=target.insertRow();
+    tr.insertCell().textContent=m.name;
+    for(const k of keys){
+      const td=tr.insertCell();td.textContent=m.standard[k];
+      if(m.long || (m.hourWrite!=null && k==='cacheWrite')){
+        const extra=document.createElement('small');
+        extra.textContent=m.long?'长 '+m.long[k]:'1 小时 '+m.hourWrite;td.append(extra);
+      }
+    }
+    tr.insertCell().append(button('编辑',()=>openEditor(i)));
+  });
+  el('count').textContent=target.rows.length+' / '+book.models.length+' 个模型';
+  const known=new Set(book.models.map(m=>m.name.toLowerCase()));
+  const missing=observed.filter(name=>!known.has(name.toLowerCase()));
+  el('missing').hidden=!missing.length;
+  el('missing').replaceChildren('近 30 天未定价',...missing.map(name=>{
+    const b=button('＋ '+name,()=>openEditor(-1,name));b.className='chip';return b;
+  }));
+}
+function setMode(){
+  const mode=el('mode').value;
+  el('longRates').hidden=mode!=='long';el('hourLabel').hidden=mode!=='hour';
+  el('hourWrite').disabled=mode!=='hour';el('hourWrite').required=mode==='hour';
+  for(const input of el('long').querySelectorAll('input'))input.disabled=mode!=='long';
+}
+function openEditor(index,name=''){
+  editing=index;
+  const m=book.models[index]||{name};
+  el('title').textContent=index<0?'添加模型':'编辑单价';
+  el('name').value=m.name;el('error').textContent='';
+  el('remove').hidden=index<0;el('remove').disabled=book.models.length===1;
+  for(const group of ['standard','long']){
+    el(group).replaceChildren();
+    keys.forEach((k,i)=>{
+      const label=document.createElement('label'),input=document.createElement('input');
+      label.textContent=labels[i];
+      Object.assign(input,{id:group+k,type:'number',min:'0',max:'1000000',step:'any',required:true,value:m[group]?.[k]??''});
+      label.append(input);el(group).append(label);
+    });
+  }
+  el('mode').value=m.long?'long':m.hourWrite!=null?'hour':'none';
+  el('hourWrite').value=m.hourWrite??'';setMode();el('editor').showModal();
+}
+el('mode').onchange=setMode;
+el('cancel').onclick=()=>el('editor').close();
+el('remove').onclick=()=>{book.models.splice(editing,1);el('editor').close();changed();render()};
+el('form').onsubmit=e=>{
+  e.preventDefault();
+  const name=el('name').value.trim();
+  if(!name||book.models.some((m,i)=>i!==editing&&m.name.toLowerCase()===name.toLowerCase())){
+    el('error').textContent='请填写不重复的模型名称';return;
+  }
+  const read=group=>Object.fromEntries(keys.map(k=>[k,el(group+k).valueAsNumber]));
+  const m={name,standard:read('standard')};
+  if(el('mode').value==='long')m.long=read('long');
+  if(el('mode').value==='hour')m.hourWrite=el('hourWrite').valueAsNumber;
+  if(editing<0)book.models.unshift(m);else book.models[editing]=m;
+  el('editor').close();el('search').value='';changed();render();
+};
+el('search').oninput=render;
+el('add').onclick=()=>openEditor(-1);
+el('date').oninput=()=>{book.asOf=el('date').value;changed()};
+el('threshold').oninput=()=>{book.longContextAbove=el('threshold').valueAsNumber;changed()};
+const replaceDraft=()=>!dirty||confirm('替换尚未保存的价目表草稿？');
+el('backup').onclick=()=>{if(replaceDraft())showBook(saved.backup,true)};
+el('defaults').onclick=()=>{if(replaceDraft())showBook(saved.defaults,true)};
+el('reload').onclick=()=>{if(replaceDraft())sync(false)};
+el('save').onclick=()=>{if(el('date').reportValidity()&&el('threshold').reportValidity())sync(true)};
+el('export').onclick=()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(book,null,2)],{type:'application/json'}));
+  a.download='PhoneBox-prices-'+book.asOf+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+el('import').onclick=()=>el('file').click();
+el('file').onchange=async e=>{
+  const file=e.target.files[0];e.target.value='';if(!file||!replaceDraft())return;
+  try{
+    if(file.size>524288)throw Error('文件超过 512 KB');
+    const data=JSON.parse(await file.text());
+    if(data.version!==1||!Array.isArray(data.models)||!data.models.length||!data.models.every(m=>
+      typeof m.name==='string'&&keys.every(k=>Number.isFinite(m.standard[k])&&(!m.long||Number.isFinite(m.long[k])))))
+      throw Error('请使用 PhoneBox 导出的价目表格式');
+    showBook(data,true);message('已载入草稿，核对后保存才会生效');
+  }catch(err){message('导入失败。'+err.message,true)}
+};
+async function sync(save){
+  document.querySelector('main').inert=true;
+  try{
+    const r=await fetch(url,save?{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:saved.revision,book})}:{cache:'no-store'});
+    const data=await r.json();
+    if(!r.ok)throw Error(data.error||'请求失败');
+    saved=data;showBook(data.book,false);el('backup').disabled=!data.backup;
+    if(save)message('已保存，AI 用量页将在下次刷新时重新估算');
+    if(data.warning)message(data.warning,true);
+  }catch(err){message(err.message,true)}
+  finally{
+    document.querySelector('main').inert=false;
+    if(!saved)document.querySelectorAll('main button:not(#reload),main input').forEach(c=>c.disabled=true);
+    else for(const id of ['search','threshold','date','export','import','add','defaults'])el(id).disabled=false;
+  }
+}
+window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=''}};
+sync(false);
+fetch('/api/ai-usage').then(r=>r.json()).then(data=>{
+  observed=[...new Set(data.daily.flatMap(day=>day.entries.map(e=>e.model.replace(/\[1m\]$/i,'').trim())))];
+  render();
+}).catch(()=>{});
+</script>
+</body></html>

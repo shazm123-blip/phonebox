@@ -1,0 +1,208 @@
+{
+  "version": 1,
+  "asOf": "2026-12-21",
+  "longContextAbove": 272000,
+  "models": [
+    {
+      "name": "GPT-6.3 Astra",
+      "standard": {
+        "input": 8.0,
+        "output": 40.0,
+        "cacheRead": 0.4,
+        "cacheWrite": 10.0
+      },
+      "long": {
+        "input": 16.0,
+        "output": 60.0,
+        "cacheRead": 0.8,
+        "cacheWrite": 20.0
+      }
+    },
+    {
+      "name": "GPT-6.2 Astra",
+      "standard": {
+        "input": 8.0,
+        "output": 40.0,
+        "cacheRead": 0.4,
+        "cacheWrite": 10.0
+      },
+      "long": {
+        "input": 16.0,
+        "output": 60.0,
+        "cacheRead": 0.8,
+        "cacheWrite": 20.0
+      }
+    },
+    {
+      "name": "GPT-6.2 Sol",
+      "standard": {
+        "input": 2.0,
+        "output": 10.0,
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5
+      },
+      "long": {
+        "input": 4.0,
+        "output": 15.0,
+        "cacheRead": 0.2,
+        "cacheWrite": 5.0
+      }
+    },
+    {
+      "name": "GPT-6.1 Terra",
+      "standard": {
+        "input": 1.0,
+        "output": 5.0,
+        "cacheRead": 0.05,
+        "cacheWrite": 1.25
+      },
+      "long": {
+        "input": 2.0,
+        "output": 7.5,
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5
+      }
+    },
+    {
+      "name": "GPT-6 Luna",
+      "standard": {
+        "input": 0.1,
+        "output": 0.5,
+        "cacheRead": 0.01,
+        "cacheWrite": 0.125
+      },
+      "long": {
+        "input": 0.2,
+        "output": 0.75,
+        "cacheRead": 0.02,
+        "cacheWrite": 0.25
+      }
+    },
+    {
+      "name": "GPT-5.6 Luna",
+      "standard": {
+        "input": 0.2,
+        "output": 1.2,
+        "cacheRead": 0.02,
+        "cacheWrite": 0.2
+      }
+    },
+    {
+      "name": "Gemini 4 Neon",
+      "standard": {
+        "input": 3.0,
+        "output": 15.0,
+        "cacheRead": 0.15,
+        "cacheWrite": 3.0
+      }
+    },
+    {
+      "name": "Gemini 4 Hydrogen",
+      "standard": {
+        "input": 1.5,
+        "output": 7.5,
+        "cacheRead": 0.075,
+        "cacheWrite": 1.5
+      }
+    },
+    {
+      "name": "Gemini Helium",
+      "standard": {
+        "input": 1.5,
+        "output": 7.5,
+        "cacheRead": 0.075,
+        "cacheWrite": 1.5
+      }
+    },
+    {
+      "name": "Claude Opus 5.5",
+      "standard": {
+        "input": 4.0,
+        "output": 20.0,
+        "cacheRead": 0.2,
+        "cacheWrite": 5.0
+      },
+      "hourWrite": 8.0
+    },
+    {
+      "name": "Claude Sonnet 5.5",
+      "standard": {
+        "input": 2.0,
+        "output": 10.0,
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5
+      },
+      "hourWrite": 4.0
+    },
+    {
+      "name": "Claude Opus 5",
+      "standard": {
+        "input": 5.0,
+        "output": 25.0,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "hourWrite": 10.0
+    },
+    {
+      "name": "Claude Opus 4.8",
+      "standard": {
+        "input": 5.0,
+        "output": 25.0,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "hourWrite": 10.0
+    },
+    {
+      "name": "Claude Opus 4.7",
+      "standard": {
+        "input": 5.0,
+        "output": 25.0,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "hourWrite": 10.0
+    },
+    {
+      "name": "Claude Opus 4.6",
+      "standard": {
+        "input": 5.0,
+        "output": 25.0,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "hourWrite": 10.0
+    },
+    {
+      "name": "Claude Opus 4.5",
+      "standard": {
+        "input": 5.0,
+        "output": 25.0,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "hourWrite": 10.0
+    },
+    {
+      "name": "Claude Sonnet 4.6",
+      "standard": {
+        "input": 3.0,
+        "output": 15.0,
+        "cacheRead": 0.3,
+        "cacheWrite": 3.75
+      },
+      "hourWrite": 6.0
+    },
+    {
+      "name": "Claude Sonnet 4.5",
+      "standard": {
+        "input": 3.0,
+        "output": 15.0,
+        "cacheRead": 0.3,
+        "cacheWrite": 3.75
+      },
+      "hourWrite": 6.0
+    }
+  ]
+}

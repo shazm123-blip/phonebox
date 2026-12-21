@@ -12,10 +12,12 @@ extension String {
     @Published private(set) var value = Value.null
     private(set) var receivedAt = Date()
     func set(_ next: Value) {
-        if value != next {
-            receivedAt = Date()
-            value = next
-        }
+        if value != next { publish(next) }
+    }
+
+    fileprivate func publish(_ next: Value) {
+        receivedAt = Date()
+        value = next
     }
 }
 
@@ -125,7 +127,7 @@ extension String {
                     method: "GET", pathAndQuery: "/api/" + path, deadline: ProcessInfo.processInfo.systemUptime + 20),
                 reply.status == 200, !Task.isCancelled
             else { return .null }
-            return Value.parse(reply.body)
+            return await Task.detached { Value.parse(reply.body) }.value
         }
         serviceReads[path] = task
         let response = await task.value
@@ -307,15 +309,22 @@ extension String {
                 reply = await client.request(method: "GET", pathAndQuery: path)
             }
             guard let self, !Task.isCancelled, token == self.generation else { return }
-            self.pending[key] = nil
+            defer { if token == self.generation { self.pending[key] = nil } }
             guard let reply, (200...299).contains(reply.status) else {
                 if key == "state" && self.lastState < started && self.connection != "离线" { self.connection = "离线" }
                 if key == "weather" { self.lastFetch[key] = Date().addingTimeInterval(-780) }
                 return
             }
-            let value = Value.parse(reply.body)
-            guard value != .null else { return }
+            // Large snapshots (especially today's requests) must not interrupt touch handling.
+            // Only the polled usage feed has a single writer, so its deep comparison is safe here.
+            let previous = key == "ai-usage" ? self.feed(key).value : .null
+            let value = await Task.detached(priority: .userInitiated) {
+                let parsed = Value.parse(reply.body)
+                return parsed == previous ? Value.null : parsed
+            }.value
+            guard !Task.isCancelled, token == self.generation, value != .null else { return }
             switch key {
+            case "ai-usage": self.feed(key).publish(value)
             case "config": self.configure(value)
             case "media":
                 if revision == self.mediaRevision && self.lastState <= started {

@@ -33,11 +33,14 @@ impl Detail {
     }
 }
 
-pub(super) fn request_rows(entries: Vec<(&RecentTurn, &str, &str, &str)>) -> Vec<Value> {
+pub(super) fn request_rows(
+    entries: Vec<(&RecentTurn, &str, &str, &str, bool)>,
+    book: &price_book::PriceBook,
+) -> Vec<Value> {
     let mut result = Vec::with_capacity(entries.len());
     let mut sessions = HashMap::new();
     let mut ordinals = HashMap::new();
-    for (row, sid, origin, tool) in entries {
+    for (row, sid, origin, tool, subagent) in entries {
         let session = sessions
             .entry(sid)
             .or_insert_with(|| hex::encode(&Sha256::digest(sid.as_bytes())[..10]));
@@ -51,6 +54,8 @@ pub(super) fn request_rows(entries: Vec<(&RecentTurn, &str, &str, &str)>) -> Vec
             "cacheRead":d.has_read.then_some(t.cache_read), "cacheWrite":d.has_write.then_some(t.cache_write),
             "durationMs":d.duration, "firstMs":d.first, "status":d.status,
             "estimated":d.estimated.then_some(true),
+            "subagent":subagent.then_some(true),
+            "estimateUsd":t.estimate(&row.model,book).total(),
             "turnDurationMs":d.turn_duration, "turnFirstMs":d.turn_first, "turnStatus":d.turn_status,
         });
         value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
@@ -234,6 +239,7 @@ pub(super) fn pi_file(
     len: u64,
     now_ms: i64,
     cindy: bool,
+    threshold: i64,
 ) -> CachedFileSummary {
     let mut daily = BTreeMap::<(i64, String), TokenTotals>::new();
     let mut turns = Vec::new();
@@ -266,9 +272,6 @@ pub(super) fn pi_file(
             else {
                 return;
             };
-            if cindy && ts_ms < now_ms - LIVE_LOOKBACK_MS {
-                return;
-            }
             let u = &msg["usage"];
             let mut detail = Detail::tokens(u, ["input", "output", "cacheRead", "cacheWrite"]);
             detail.duration = msg["durationMs"].as_i64().filter(|n| *n >= 0);
@@ -286,10 +289,11 @@ pub(super) fn pi_file(
                 cache_write: count("cacheWrite"),
                 turns: 1,
                 ..Default::default()
-            };
+            }
+            .mark_request(threshold);
             let (day, hour, _) = local_day_and_hour(ts_ms);
             let model = normalize_model_name(msg["model"].as_str().unwrap_or("unknown"));
-            if !cindy && totals.total() > 0 {
+            if totals.total() > 0 {
                 daily.entry((day, model.clone())).or_default().add(&totals);
             }
             if ts_ms < now_ms - LIVE_LOOKBACK_MS {
@@ -306,7 +310,6 @@ pub(super) fn pi_file(
         });
     }
     let sid = format!("pi:{id}");
-    // Only independent Pi logs contribute daily totals. Cindy has its own ledger.
     CachedFileSummary {
         mtime_ms,
         len,
@@ -314,6 +317,7 @@ pub(super) fn pi_file(
         session_id: Some(sid),
         is_cindy_originator: cindy,
         spawned_conv_ids: vec![],
+        codex_subagent: false,
         day_buckets: daily
             .into_iter()
             .map(|((day, model), totals)| DayModelBucket { day, model, totals })

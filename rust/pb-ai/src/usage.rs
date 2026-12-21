@@ -2,8 +2,7 @@
 //!
 //! Combines:
 //! - Cindy internal ledgers (`CindyGlobal` / legacy `Cindy` `provider-usage-by-party.json`)
-//! - Cindy live transcripts/rollouts (last 36h only, for real-time 60m sparkline, hourly today,
-//!   and instant today-floor updates without double counting)
+//! - Cindy transcripts for subagent reconciliation and live metrics (7 days of timestamped turns for quota windows)
 //! - External Antigravity IDE (`~/.gemini/antigravity/brain`)
 //! - External Antigravity CLI (`~/.gemini/antigravity-cli/brain`)
 //! - External Codex CLI/App (`~/.codex/sessions` + `~/.codex/archived_sessions`)
@@ -15,7 +14,10 @@
 //! Efficiency: demand-cached (2 s TTL, zero idle background wakeups) with `(mtime, len)` file
 //! summary cache persisted to `ai-usage-cache.json` for historical files.
 
+mod cycles;
 mod details;
+mod price_book;
+mod pricing;
 use details::Detail;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -38,12 +40,12 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(15);
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const HEATMAP_DAYS: i64 = 217; // 31 weeks
 const DAILY_WINDOW_DAYS: i64 = 30;
-const LIVE_LOOKBACK_MS: i64 = 36 * 3600 * 1000;
+const LIVE_LOOKBACK_MS: i64 = 7 * 24 * 3600 * 1000;
 const BURN_WINDOW_MS: i64 = 5 * 60 * 1000;
 const HOUR_WINDOW_MS: i64 = 60 * 60 * 1000;
 const SPARK_BUCKETS: usize = 30;
 const SPARK_BUCKET_MS: i64 = 120_000; // 2 minutes per bucket -> 60 minutes total
-const CACHE_SCHEMA_VERSION: u32 = 5;
+const CACHE_SCHEMA_VERSION: u32 = 8;
 const IMMUTABLE_AGE_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -54,6 +56,7 @@ struct TokenTotals {
     cache_write: i64,
     turns: i64,
     cost_usd: f64,
+    tiers: pricing::TierCounts,
 }
 
 impl TokenTotals {
@@ -65,6 +68,7 @@ impl TokenTotals {
     }
 
     fn add(&mut self, other: &TokenTotals) {
+        self.tiers.add(&other.tiers);
         self.input = self.input.saturating_add(other.input);
         self.output = self.output.saturating_add(other.output);
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
@@ -76,6 +80,7 @@ impl TokenTotals {
     }
 
     fn max_with(&mut self, other: &TokenTotals) {
+        self.tiers.hour_writes = self.tiers.hour_writes.max(other.tiers.hour_writes);
         self.input = self.input.max(other.input);
         self.output = self.output.max(other.output);
         self.cache_read = self.cache_read.max(other.cache_read);
@@ -114,6 +119,7 @@ struct CachedFileSummary {
     is_cindy_originator: bool,
     #[serde(default)]
     spawned_conv_ids: Vec<String>,
+    codex_subagent: bool,
     day_buckets: Vec<DayModelBucket>,
     #[serde(skip)]
     recent_turns: Vec<RecentTurn>,
@@ -121,6 +127,7 @@ struct CachedFileSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DiskCachePayload {
+    threshold: i64,
     version: u32,
     files: HashMap<String, CachedFileSummary>,
 }
@@ -172,6 +179,7 @@ struct UsageCacheState {
     cindy_agy_watermarks: Vec<PathBuf>,
     file_summaries: HashMap<PathBuf, CachedFileSummary>,
     disk_loaded: bool,
+    threshold: i64,
     disk_dirty: bool,
 }
 
@@ -179,6 +187,7 @@ pub struct UsageMonitor {
     home: PathBuf,
     cache_path: Option<PathBuf>,
     state: Mutex<UsageCacheState>,
+    prices: Mutex<price_book::Store>,
 }
 
 impl UsageMonitor {
@@ -189,6 +198,11 @@ impl UsageMonitor {
     pub fn with_home(home: PathBuf, cache_path: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             home,
+            prices: Mutex::new(price_book::Store::new(
+                cache_path
+                    .as_ref()
+                    .map(|p| p.with_file_name("ai-prices.json")),
+            )),
             cache_path,
             state: Mutex::new(UsageCacheState::default()),
         })
@@ -199,6 +213,14 @@ impl UsageMonitor {
     }
 
     pub fn api_response_at(&self, now_ms: i64) -> Value {
+        self.response_with_quotas(now_ms, &[])
+    }
+
+    pub fn with_quotas(&self, quotas: &[crate::quotas::QuotaProvider]) -> Value {
+        self.response_with_quotas(now_epoch_ms(), quotas)
+    }
+
+    fn response_with_quotas(&self, now_ms: i64, quotas: &[crate::quotas::QuotaProvider]) -> Value {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now_inst = Instant::now();
         if let (Some(last), Some(resp)) = (st.last_refresh, st.cached_response.as_ref())
@@ -207,10 +229,17 @@ impl UsageMonitor {
             return resp.clone();
         }
 
+        let mut prices = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+        prices.reload();
+        let threshold = prices.active.long_context_above;
+        if threshold != st.threshold {
+            st.file_summaries.clear();
+            st.threshold = threshold;
+        }
         if !st.disk_loaded {
             st.disk_loaded = true;
             if let Some(ref path) = self.cache_path {
-                load_disk_cache(path, &mut st.file_summaries);
+                load_disk_cache(path, &mut st.file_summaries, threshold);
             }
         }
 
@@ -225,11 +254,12 @@ impl UsageMonitor {
             st.last_discovery = Some(now_inst);
         }
 
-        let resp = build_snapshot(&mut st, now_ms);
+        let resp = build_snapshot(&mut st, now_ms, &prices.active, quotas);
+        drop(prices);
         if st.disk_dirty {
             st.disk_dirty = false;
             if let Some(ref path) = self.cache_path {
-                save_disk_cache(path, &st.file_summaries, now_ms);
+                save_disk_cache(path, &st.file_summaries, now_ms, threshold);
             }
         }
         st.last_refresh = Some(now_inst);
@@ -238,14 +268,14 @@ impl UsageMonitor {
     }
 }
 
-fn load_disk_cache(path: &Path, out: &mut HashMap<PathBuf, CachedFileSummary>) {
+fn load_disk_cache(path: &Path, out: &mut HashMap<PathBuf, CachedFileSummary>, threshold: i64) {
     let Ok(bytes) = fs::read(path) else {
         return;
     };
     let Ok(payload) = serde_json::from_slice::<DiskCachePayload>(&bytes) else {
         return;
     };
-    if payload.version != CACHE_SCHEMA_VERSION {
+    if payload.version != CACHE_SCHEMA_VERSION || payload.threshold != threshold {
         return;
     }
     for (k, v) in payload.files {
@@ -253,7 +283,12 @@ fn load_disk_cache(path: &Path, out: &mut HashMap<PathBuf, CachedFileSummary>) {
     }
 }
 
-fn save_disk_cache(path: &Path, summaries: &HashMap<PathBuf, CachedFileSummary>, now_ms: i64) {
+fn save_disk_cache(
+    path: &Path,
+    summaries: &HashMap<PathBuf, CachedFileSummary>,
+    now_ms: i64,
+    threshold: i64,
+) {
     let cutoff = now_ms - IMMUTABLE_AGE_MS;
     let mut files = HashMap::new();
     for (p, s) in summaries {
@@ -263,6 +298,7 @@ fn save_disk_cache(path: &Path, summaries: &HashMap<PathBuf, CachedFileSummary>,
         }
     }
     let payload = DiskCachePayload {
+        threshold,
         version: CACHE_SCHEMA_VERSION,
         files,
     };
@@ -488,7 +524,6 @@ fn collect_jsonl_recursive(
 
 fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
     let mut out = Vec::new();
-    let live_cutoff = now_ms - LIVE_LOOKBACK_MS;
 
     // 1. External Antigravity IDE & CLI
     if let Some(gemini) = discovery::directory(home, ".gemini") {
@@ -557,8 +592,8 @@ fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
         }
     }
 
-    // 4. Cindy live transcripts/rollouts (last 36h only — for real-time 60m sparkline,
-    //    per-session burn rate, today 24h hourly bars, and live today-floor before ledger flush)
+    // Reconcile historic child usage as well as live turns.
+    let history_cutoff = now_ms - HEATMAP_DAYS * 86_400_000;
     for (root, _is_cli, _key) in discovery::cindy_antigravity_roots(home) {
         collect_antigravity_brain(
             &root,
@@ -566,13 +601,13 @@ fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
             "cindy-agy",
             "Antigravity",
             "cindy",
-            Some(live_cutoff),
+            Some(history_cutoff),
             &mut out,
         );
     }
-    for codex_root in discovery::cindy_codex_roots(home) {
+    for codex_root in discovery::cindy_codex_log_dirs(home, &["sessions", "archived_sessions"]) {
         let mut paths = Vec::new();
-        collect_jsonl_recursive(&codex_root, 5, Some(live_cutoff), &mut paths);
+        collect_jsonl_recursive(&codex_root, 5, Some(history_cutoff), &mut paths);
         for p in paths {
             out.push(DiscoveredFile {
                 path: p,
@@ -601,7 +636,7 @@ fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
             continue;
         };
         let mut paths = Vec::new();
-        collect_jsonl_recursive(&root, 6, cindy.then_some(live_cutoff), &mut paths);
+        collect_jsonl_recursive(&root, 6, cindy.then_some(history_cutoff), &mut paths);
         for path in paths
             .into_iter()
             .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
@@ -640,39 +675,30 @@ fn has_cindy_transcript_marker(line: &[u8]) -> bool {
     MARKERS.iter().any(|m| bytes_contains(line, m))
 }
 
-fn is_lower_hex(b: u8) -> bool {
-    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-}
-
-fn extract_uuids_into(line: &[u8], exclude: Option<&str>, out: &mut HashSet<String>) {
-    if line.len() < 36 {
-        return;
-    }
-    let mut i = 0usize;
-    while i + 36 <= line.len() {
-        let b = &line[i..i + 36];
-        let is_uuid = b[8] == b'-'
-            && b[13] == b'-'
-            && b[18] == b'-'
-            && b[23] == b'-'
-            && b[0..8].iter().all(|&c| is_lower_hex(c))
-            && b[9..13].iter().all(|&c| is_lower_hex(c))
-            && b[14..18].iter().all(|&c| is_lower_hex(c))
-            && b[19..23].iter().all(|&c| is_lower_hex(c))
-            && b[24..36].iter().all(|&c| is_lower_hex(c))
-            && (i == 0 || !is_lower_hex(line[i - 1]))
-            && (i + 36 == line.len() || !is_lower_hex(line[i + 36]));
-        if is_uuid {
-            if let Ok(s) = std::str::from_utf8(b)
-                && exclude != Some(s)
-            {
-                out.insert(s.to_string());
-            }
-            i += 36;
-        } else {
-            i += 1;
+// Only accept a spawn result. Other transcript lines can quote unrelated session IDs.
+fn spawned_conversation(line: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let id = match v["type"].as_str()? {
+        "TOOL_RESULT" if v["tool"] == "invoke_subagent" => v["conversationId"].as_str()?,
+        "GENERIC" => {
+            let (_, result) = v["content"]
+                .as_str()?
+                .split_once("Created the following subagent:")?;
+            let (_, field) = result.split_once("\"conversationId\"")?;
+            field
+                .trim_start()
+                .strip_prefix(':')?
+                .trim_start()
+                .strip_prefix('"')?
+                .split_once('"')?
+                .0
         }
-    }
+        _ => return None,
+    };
+    static UUID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$").unwrap()
+    });
+    UUID.is_match(id).then(|| id.to_owned())
 }
 
 fn parse_antigravity_transcript(
@@ -681,6 +707,7 @@ fn parse_antigravity_transcript(
     mtime_ms: i64,
     len: u64,
     now_ms: i64,
+    threshold: i64,
 ) -> CachedFileSummary {
     let live_cutoff = now_ms - LIVE_LOOKBACK_MS;
     let mut by_day_model: HashMap<(i64, String), TokenTotals> = HashMap::new();
@@ -689,137 +716,140 @@ fn parse_antigravity_transcript(
     let mut is_cindy_originator = false;
     let mut spawned_set: HashSet<String> = HashSet::new();
 
-    let mut parse_file = |file_path: &Path,
-                          max_step_exclusive: Option<i64>,
-                          check_markers: bool|
-     -> Option<i64> {
-        let mut first_step: Option<i64> = None;
-        let mut line_idx: usize = 0;
-        let Ok(mut f) = File::open(file_path) else {
-            return None;
+    let mut parse_file =
+        |file_path: &Path, max_step_exclusive: Option<i64>, check_markers: bool| -> Option<i64> {
+            let mut first_step: Option<i64> = None;
+            let mut line_idx: usize = 0;
+            let Ok(mut f) = File::open(file_path) else {
+                return None;
+            };
+            for_each_line(&mut f, MAX_LINE_BYTES, |raw| {
+                let line = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+                if check_markers
+                    && line_idx < 20
+                    && !is_cindy_originator
+                    && has_cindy_transcript_marker(line)
+                {
+                    is_cindy_originator = true;
+                }
+                if bytes_contains(line, b"conversationId")
+                    && let Some(child) = spawned_conversation(line)
+                    && Some(child.as_str()) != conv_id
+                {
+                    spawned_set.insert(child);
+                }
+                line_idx += 1;
+                if !line.windows(16).any(|w| w == b"PLANNER_RESPONSE") {
+                    if first_step.is_none()
+                        && let Ok(v) = serde_json::from_slice::<Value>(line)
+                        && let Some(idx) = v.get("step_index").and_then(Value::as_i64)
+                    {
+                        first_step = Some(idx);
+                    }
+                    return;
+                }
+                let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                    return;
+                };
+                if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+                    return;
+                }
+                if let Some(idx) = v.get("step_index").and_then(Value::as_i64) {
+                    if first_step.is_none() {
+                        first_step = Some(idx);
+                    }
+                    if let Some(bound) = max_step_exclusive
+                        && idx >= bound
+                    {
+                        return;
+                    }
+                    if !seen_steps.insert(idx) {
+                        return;
+                    }
+                }
+                let input = v
+                    .get("input_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                let output = v
+                    .get("output_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                let cache_read = v
+                    .get("cache_read_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                let cache_write = v
+                    .get("cache_creation_tokens")
+                    .or_else(|| v.get("cache_write_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                let mut detail = Detail::tokens(
+                    &v,
+                    [
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_tokens",
+                        "cache_creation_tokens",
+                    ],
+                );
+                detail.has_write |= v["cache_write_tokens"].as_u64().is_some();
+                detail.step = v["step_index"].as_i64();
+                detail.status = match v["status"].as_str() {
+                    Some("ERROR") => Some("failed"),
+                    Some("CANCELED" | "CANCELLED") => Some("cancelled"),
+                    Some("DONE") => Some("done"),
+                    _ => None,
+                };
+                if input == 0
+                    && output == 0
+                    && cache_read == 0
+                    && cache_write == 0
+                    && !matches!(detail.status, Some("failed" | "cancelled"))
+                {
+                    return;
+                }
+                let ts_ms = v
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso_ms)
+                    .unwrap_or(mtime_ms);
+                let (day, hour, _) = local_day_and_hour(ts_ms);
+                let model = normalize_model_name(
+                    v.get("model").and_then(Value::as_str).unwrap_or("unknown"),
+                );
+                let t = TokenTotals {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    turns: 1,
+                    ..Default::default()
+                }
+                .mark_request(threshold);
+                if t.total() > 0 {
+                    by_day_model
+                        .entry((day, model.clone()))
+                        .or_default()
+                        .add(&t);
+                }
+                if ts_ms >= live_cutoff {
+                    recent_turns.push(RecentTurn {
+                        detail,
+                        ts_ms,
+                        day,
+                        hour,
+                        model,
+                        totals: t,
+                    });
+                }
+            });
+            first_step
         };
-        for_each_line(&mut f, MAX_LINE_BYTES, |raw| {
-            let line = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-            if check_markers
-                && line_idx < 20
-                && !is_cindy_originator
-                && has_cindy_transcript_marker(line)
-            {
-                is_cindy_originator = true;
-            }
-            if bytes_contains(line, b"invoke_subagent") || bytes_contains(line, b"conversationId") {
-                extract_uuids_into(line, conv_id, &mut spawned_set);
-            }
-            line_idx += 1;
-            if !line.windows(16).any(|w| w == b"PLANNER_RESPONSE") {
-                if first_step.is_none()
-                    && let Ok(v) = serde_json::from_slice::<Value>(line)
-                    && let Some(idx) = v.get("step_index").and_then(Value::as_i64)
-                {
-                    first_step = Some(idx);
-                }
-                return;
-            }
-            let Ok(v) = serde_json::from_slice::<Value>(line) else {
-                return;
-            };
-            if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
-                return;
-            }
-            if let Some(idx) = v.get("step_index").and_then(Value::as_i64) {
-                if first_step.is_none() {
-                    first_step = Some(idx);
-                }
-                if let Some(bound) = max_step_exclusive
-                    && idx >= bound
-                {
-                    return;
-                }
-                if !seen_steps.insert(idx) {
-                    return;
-                }
-            }
-            let input = v
-                .get("input_tokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                .max(0);
-            let output = v
-                .get("output_tokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                .max(0);
-            let cache_read = v
-                .get("cache_read_tokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                .max(0);
-            let cache_write = v
-                .get("cache_creation_tokens")
-                .or_else(|| v.get("cache_write_tokens"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                .max(0);
-            let mut detail = Detail::tokens(
-                &v,
-                [
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_read_tokens",
-                    "cache_creation_tokens",
-                ],
-            );
-            detail.has_write |= v["cache_write_tokens"].as_u64().is_some();
-            detail.step = v["step_index"].as_i64();
-            detail.status = match v["status"].as_str() {
-                Some("ERROR") => Some("failed"),
-                Some("CANCELED" | "CANCELLED") => Some("cancelled"),
-                Some("DONE") => Some("done"),
-                _ => None,
-            };
-            if input == 0
-                && output == 0
-                && cache_read == 0
-                && cache_write == 0
-                && !matches!(detail.status, Some("failed" | "cancelled"))
-            {
-                return;
-            }
-            let ts_ms = v
-                .get("created_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_ms)
-                .unwrap_or(mtime_ms);
-            let (day, hour, _) = local_day_and_hour(ts_ms);
-            let model =
-                normalize_model_name(v.get("model").and_then(Value::as_str).unwrap_or("unknown"));
-            let t = TokenTotals {
-                input,
-                output,
-                cache_read,
-                cache_write,
-                turns: 1,
-                cost_usd: 0.0,
-            };
-            if t.total() > 0 {
-                by_day_model
-                    .entry((day, model.clone()))
-                    .or_default()
-                    .add(&t);
-            }
-            if ts_ms >= live_cutoff {
-                recent_turns.push(RecentTurn {
-                    detail,
-                    ts_ms,
-                    day,
-                    hour,
-                    model,
-                    totals: t,
-                });
-            }
-        });
-        first_step
-    };
 
     let first_main_step = parse_file(path, None, true);
 
@@ -863,6 +893,7 @@ fn parse_antigravity_transcript(
         session_id: conv_id.map(|id| format!("antigravity:{id}")),
         is_cindy_originator,
         spawned_conv_ids,
+        codex_subagent: false,
         day_buckets,
         recent_turns,
     }
@@ -878,12 +909,19 @@ fn rollout_reader(path: &Path) -> std::io::Result<Box<dyn std::io::Read>> {
     Ok(Box::new(f))
 }
 
-fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> CachedFileSummary {
+fn parse_codex_rollout(
+    path: &Path,
+    mtime_ms: i64,
+    len: u64,
+    now_ms: i64,
+    threshold: i64,
+) -> CachedFileSummary {
     let live_cutoff = now_ms - LIVE_LOOKBACK_MS;
     let mut by_day_model: HashMap<(i64, String), TokenTotals> = HashMap::new();
     let mut recent_turns: Vec<RecentTurn> = Vec::new();
     let mut thread_id: Option<String> = None;
     let mut is_cindy_originator = false;
+    let mut codex_subagent = false;
     let mut current_model = "Codex".to_string();
     let mut prev_total = (0i64, 0i64, 0i64, 0i64); // (raw_in, cached_in, cache_write, out)
 
@@ -916,6 +954,7 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
                         {
                             thread_id = Some(id.to_string());
                         }
+                        codex_subagent = !payload["source"]["subagent"].is_null();
                         if let Some(orig) = payload.get("originator").and_then(Value::as_str)
                             && orig.to_ascii_lowercase().starts_with("cindy")
                         {
@@ -996,6 +1035,26 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
                         .unwrap_or(0)
                         .max(0);
 
+                    // A fork may start with the parent's cumulative token count.
+                    // Charge only its first request, then use cumulative deltas as usual.
+                    let last = &payload["info"]["last_token_usage"];
+                    if codex_subagent
+                        && prev_total == (0, 0, 0, 0)
+                        && last["input_tokens"].is_i64()
+                        && last["output_tokens"].is_i64()
+                    {
+                        let prior = |total: i64, key: &str| {
+                            total
+                                .saturating_sub(last[key].as_i64().unwrap_or(0).max(0))
+                                .max(0)
+                        };
+                        prev_total = (
+                            prior(raw_in, "input_tokens"),
+                            prior(cached_in, "cached_input_tokens"),
+                            prior(cache_write, "cache_write_input_tokens"),
+                            prior(out, "output_tokens"),
+                        );
+                    }
                     let d_raw_in = raw_in.saturating_sub(prev_total.0).max(0);
                     let d_cached = cached_in.saturating_sub(prev_total.1).max(0);
                     let d_cw = cache_write.saturating_sub(prev_total.2).max(0);
@@ -1023,8 +1082,9 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
                         cache_read: d_cached,
                         cache_write: d_cw,
                         turns: 1,
-                        cost_usd: 0.0,
-                    };
+                        ..Default::default()
+                    }
+                    .mark_request(threshold);
                     by_day_model
                         .entry((day, current_model.clone()))
                         .or_default()
@@ -1070,6 +1130,7 @@ fn parse_codex_rollout(path: &Path, mtime_ms: i64, len: u64, now_ms: i64) -> Cac
             .then(|| format!("codex:{}", file_name.trim_end_matches(".zst"))),
         is_cindy_originator,
         spawned_conv_ids: Vec::new(),
+        codex_subagent,
         day_buckets,
         recent_turns,
     }
@@ -1080,6 +1141,7 @@ fn parse_claude_project_jsonl(
     mtime_ms: i64,
     len: u64,
     now_ms: i64,
+    threshold: i64,
 ) -> CachedFileSummary {
     let live_cutoff = now_ms - LIVE_LOOKBACK_MS;
     // Deduplicate streaming partial chunks by message/request id before summing.
@@ -1142,7 +1204,7 @@ fn parse_claude_project_jsonl(
             let (day, hour, _) = local_day_and_hour(ts_ms);
             let model =
                 normalize_model_name(msg.get("model").and_then(Value::as_str).unwrap_or("Claude"));
-            let t = TokenTotals {
+            let mut t = TokenTotals {
                 input,
                 output,
                 cache_read,
@@ -1153,7 +1215,12 @@ fn parse_claude_project_jsonl(
                     .and_then(Value::as_f64)
                     .filter(|c| c.is_finite() && *c >= 0.0)
                     .unwrap_or(0.0),
+                tiers: Default::default(),
             };
+            t.tiers.hour_writes = usage["cache_creation"]["ephemeral_1h_input_tokens"]
+                .as_i64()
+                .unwrap_or(0)
+                .clamp(0, cache_write);
             let msg_key = msg
                 .get("id")
                 .and_then(Value::as_str)
@@ -1208,7 +1275,8 @@ fn parse_claude_project_jsonl(
     }
     let mut by_day_model = HashMap::<(i64, String), TokenTotals>::new();
     let mut recent_turns = Vec::new();
-    for turn in by_msg_id.into_values().chain(anon_turns) {
+    for mut turn in by_msg_id.into_values().chain(anon_turns) {
+        turn.totals = turn.totals.mark_request(threshold);
         by_day_model
             .entry((turn.day, turn.model.clone()))
             .or_default()
@@ -1233,6 +1301,7 @@ fn parse_claude_project_jsonl(
         session_id: (!stem.is_empty()).then(|| format!("claude:{stem}")),
         is_cindy_originator: false,
         spawned_conv_ids: Vec::new(),
+        codex_subagent: false,
         day_buckets,
         recent_turns,
     }
@@ -1333,6 +1402,7 @@ fn read_cindy_ledgers(
                     .and_then(Value::as_f64)
                     .filter(|c| c.is_finite() && *c >= 0.0)
                     .unwrap_or(0.0),
+                tiers: Default::default(),
             };
             if t.total() == 0 {
                 continue;
@@ -1400,7 +1470,14 @@ fn cache_hit_pct(input: i64, cache_read: i64, cache_write: i64) -> Option<f64> {
     Some(round1((cache_read as f64) * 100.0 / (denom as f64)))
 }
 
-fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
+fn build_snapshot(
+    st: &mut UsageCacheState,
+    now_ms: i64,
+    book: &price_book::PriceBook,
+    quotas: &[crate::quotas::QuotaProvider],
+) -> Value {
+    let mut cycles = cycles::Cycles::new(quotas, now_ms);
+    let threshold = book.long_context_above;
     let (today, _cur_hour, tz_offset_sec) = local_day_and_hour(now_ms);
     let heatmap_start = today - (HEATMAP_DAYS - 1);
     let daily_start = today - (DAILY_WINDOW_DAYS - 1);
@@ -1459,7 +1536,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
     let cindy_ledger_rows = read_cindy_ledgers(&st.cindy_ledgers, &mut src_cindy);
     let mut cindy_agy_direct = read_cindy_agy_watermark_ids(&st.cindy_agy_watermarks);
 
-    // 2. Refresh file summaries for all discovered files (external full history + Cindy live 36h)
+    // 2. Refresh file summaries for all discovered files (including historical Cindy sessions)
     let mut raw_entries: Vec<(&DiscoveredFile, CachedFileSummary, i64)> =
         Vec::with_capacity(st.discovered_files.len());
     let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(st.discovered_files.len());
@@ -1501,9 +1578,10 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
                     mtime_ms,
                     len,
                     now_ms,
+                    threshold,
                 ),
                 FileKind::Codex | FileKind::CindyCodex => {
-                    parse_codex_rollout(&df.path, mtime_ms, len, now_ms)
+                    parse_codex_rollout(&df.path, mtime_ms, len, now_ms, threshold)
                 }
                 FileKind::CindyPi | FileKind::Pi => details::pi_file(
                     &df.path,
@@ -1511,8 +1589,11 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
                     len,
                     now_ms,
                     df.kind == FileKind::CindyPi,
+                    threshold,
                 ),
-                FileKind::ClaudeCode => parse_claude_project_jsonl(&df.path, mtime_ms, len, now_ms),
+                FileKind::ClaudeCode => {
+                    parse_claude_project_jsonl(&df.path, mtime_ms, len, now_ms, threshold)
+                }
             };
             if mtime_ms < now_ms - IMMUTABLE_AGE_MS {
                 st.disk_dirty = true;
@@ -1524,7 +1605,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
             if matches!(
                 df.kind,
                 FileKind::AntigravityCli | FileKind::CindyAntigravity
-            ) && summary.is_cindy_originator
+            ) && (df.kind == FileKind::CindyAntigravity || summary.is_cindy_originator)
                 && let Some(ref cid) = df.conv_id
             {
                 cindy_agy_direct.insert(cid.clone());
@@ -1536,9 +1617,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
     // Prune deleted files from RAM cache
     st.file_summaries.retain(|p, _| active_paths.contains(p));
 
-    // Propagate Cindy ownership from direct Cindy AGY conversations to their spawned subagents
-    // (`invoke_subagent`) so subagents under `~/.gemini/antigravity-cli/brain` are never miscounted
-    // as external standalone CLI usage and stay aligned with Cindy's ledger (Option A).
+    // A spawned child can inherit the parent's Cindy prompt markers.
     let mut cindy_agy_subagents: HashSet<String> = HashSet::new();
     let mut changed = true;
     while changed {
@@ -1546,7 +1625,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
         for (df, summary, _) in &raw_entries {
             if !matches!(
                 df.kind,
-                FileKind::AntigravityCli | FileKind::CindyAntigravity
+                FileKind::AntigravityIde | FileKind::AntigravityCli | FileKind::CindyAntigravity
             ) {
                 continue;
             }
@@ -1555,9 +1634,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
             };
             if cindy_agy_direct.contains(cid) || cindy_agy_subagents.contains(cid) {
                 for child in &summary.spawned_conv_ids {
-                    if !cindy_agy_direct.contains(child)
-                        && cindy_agy_subagents.insert(child.clone())
-                    {
+                    if cindy_agy_subagents.insert(child.clone()) {
                         changed = true;
                     }
                 }
@@ -1575,74 +1652,94 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
         &'static str,
         &'static str,
     )> = Vec::with_capacity(raw_entries.len());
-    let mut seen_dedup_ext: HashSet<String> = HashSet::new();
-    let mut seen_dedup_cindy: HashSet<String> = HashSet::new();
+    // A mirrored session may occur in both a standalone and a Cindy root.
+    // Keep the freshest copy while retaining ownership from either copy.
+    let cindy_ids: HashSet<String> = raw_entries
+        .iter()
+        .filter(|(df, log, _)| {
+            matches!(df.kind, FileKind::CindyCodex | FileKind::CindyPi)
+                || (df.kind == FileKind::Codex && log.is_cindy_originator)
+        })
+        .filter_map(|(_, log, _)| log.dedup_key.clone())
+        .collect();
+    let mut seen = HashSet::new();
 
     for (df, summary, mtime_ms) in raw_entries {
+        let mirrored = summary
+            .dedup_key
+            .as_ref()
+            .is_some_and(|key| cindy_ids.contains(key));
+        let claude_child = df.kind == FileKind::ClaudeCode
+            && df
+                .path
+                .parent()
+                .filter(|dir| dir.ends_with("subagents"))
+                .and_then(|dir| dir.parent()?.file_name()?.to_str())
+                .is_some_and(|parent| st.cindy_claude.contains(&format!("claude:{parent}")));
         let (is_cindy, is_cindy_subagent, eff_tool_id, eff_tool_name, eff_origin) = match df.kind {
             // Cindy's Codex runner writes rollouts into ~/.codex/sessions with originator="cindy"
             // while also recording them in Cindy's ledger.
-            FileKind::Codex if summary.is_cindy_originator => {
-                (true, false, "cindy-codex", "Codex", "cindy")
-            }
+            FileKind::Codex if summary.is_cindy_originator || mirrored => (
+                true,
+                summary.codex_subagent,
+                "cindy-codex",
+                "Codex",
+                "cindy",
+            ),
             // Cindy's Antigravity ACP plugin can also write into ~/.gemini/antigravity-cli/brain
             // alongside Cindy's ledger. Reclassify both direct sessions and their subagents.
-            FileKind::AntigravityCli => {
-                if df
+            FileKind::AntigravityCli | FileKind::CindyAntigravity | FileKind::AntigravityIde => {
+                let child = df
                     .conv_id
                     .as_ref()
-                    .is_some_and(|cid| cindy_agy_direct.contains(cid))
-                {
-                    (true, false, "cindy-agy", "Antigravity", "cindy")
-                } else if df
-                    .conv_id
-                    .as_ref()
-                    .is_some_and(|cid| cindy_agy_subagents.contains(cid))
-                {
-                    (true, true, "cindy-agy", "Antigravity", "cindy")
+                    .is_some_and(|id| cindy_agy_subagents.contains(id));
+                let owned = child
+                    || df.kind == FileKind::CindyAntigravity
+                    || df
+                        .conv_id
+                        .as_ref()
+                        .is_some_and(|id| cindy_agy_direct.contains(id));
+                if owned {
+                    (true, child, "cindy-agy", "Antigravity", "cindy")
                 } else {
                     (false, false, df.tool_id, df.tool_name, df.origin)
                 }
             }
-            FileKind::CindyAntigravity => {
-                let sub = df
-                    .conv_id
-                    .as_ref()
-                    .is_some_and(|cid| cindy_agy_subagents.contains(cid));
-                (true, sub, df.tool_id, df.tool_name, df.origin)
-            }
+            FileKind::Pi if mirrored => (true, false, "cindy-pi", "Pi", "cindy"),
             FileKind::CindyPi => (true, false, "cindy-pi", "Pi", "cindy"),
             FileKind::ClaudeCode
-                if summary
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|id| st.cindy_claude.contains(id)) =>
+                if claude_child
+                    || summary
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|id| st.cindy_claude.contains(id)) =>
             {
-                (true, false, "cindy-claude", "Claude Code", "cindy")
+                (true, claude_child, "cindy-claude", "Claude Code", "cindy")
             }
-            FileKind::CindyCodex => (true, false, df.tool_id, df.tool_name, df.origin),
-            FileKind::Pi | FileKind::AntigravityIde | FileKind::Codex | FileKind::ClaudeCode => {
+            FileKind::CindyCodex => (
+                true,
+                summary.codex_subagent,
+                df.tool_id,
+                df.tool_name,
+                df.origin,
+            ),
+            FileKind::Pi | FileKind::Codex | FileKind::ClaudeCode => {
                 (false, false, df.tool_id, df.tool_name, df.origin)
             }
         };
 
-        if let Some(ref dk) = summary.dedup_key {
-            let set = if is_cindy {
-                &mut seen_dedup_cindy
-            } else {
-                &mut seen_dedup_ext
-            };
-            if !set.insert(dk.clone()) {
-                continue;
-            }
+        if let Some(ref dk) = summary.dedup_key
+            && !seen.insert(dk.clone())
+        {
+            continue;
         }
 
         let counter = match df.kind {
-            FileKind::AntigravityIde => Some(&mut src_agy),
+            FileKind::AntigravityIde if !is_cindy => Some(&mut src_agy),
             FileKind::AntigravityCli if !is_cindy => Some(&mut src_agy),
             FileKind::Codex if !is_cindy => Some(&mut src_codex),
             FileKind::ClaudeCode if !is_cindy => Some(&mut src_claude),
-            FileKind::Pi => Some(&mut src_pi),
+            FileKind::Pi if !is_cindy => Some(&mut src_pi),
             _ => None,
         };
         if let Some(c) = counter {
@@ -1677,10 +1774,13 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
         String,
     );
     let mut daily_agg: HashMap<AggKey, TokenTotals> = HashMap::new();
-    let mut cindy_today_live: HashMap<
-        (&'static str, &'static str, &'static str, String),
-        TokenTotals,
-    > = HashMap::new();
+    #[derive(Default)]
+    struct Observed {
+        direct: TokenTotals,
+        children: TokenTotals,
+        recovered: i64,
+    }
+    let mut observed: HashMap<AggKey, Observed> = HashMap::new();
 
     // Seed Cindy ledger rows
     for ((day, tool_id, tool_name, family, model), totals) in cindy_ledger_rows {
@@ -1700,6 +1800,10 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
     let mut burn5_all = 0i64;
     let mut burn5_cindy = 0i64;
     let mut burn5_ext = 0i64;
+    let mut five_cindy_price = pricing::Estimate::default();
+    let mut five_external_price = pricing::Estimate::default();
+    let mut five_hour_cindy = 0i64;
+    let mut five_hour_external = 0i64;
     let mut hour1_all = TokenTotals::default();
     let mut hour1_cindy = TokenTotals::default();
     let mut hour1_ext = TokenTotals::default();
@@ -1723,40 +1827,25 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
         let eff_tool_name = *eff_tool_name;
         let eff_origin = *eff_origin;
 
-        if !is_cindy {
-            for b in &summary.day_buckets {
-                if b.day < heatmap_start || b.day > today {
-                    continue;
-                }
-                daily_agg
-                    .entry((
-                        b.day,
-                        eff_tool_id,
-                        eff_tool_name,
-                        df.family,
-                        eff_origin,
-                        b.model.clone(),
-                    ))
-                    .or_default()
-                    .add(&b.totals);
+        for b in &summary.day_buckets {
+            if b.day < heatmap_start || b.day > today {
+                continue;
             }
-        } else if !is_cindy_subagent {
-            // Option A: track Cindy direct (non-subagent) live today totals to bridge unflushed
-            // ledger lag while staying aligned with Cindy's own ledger accounting.
-            for b in &summary.day_buckets {
-                if b.day == today {
-                    cindy_today_live
-                        .entry((eff_tool_id, eff_tool_name, df.family, b.model.clone()))
-                        .or_default()
-                        .add(&b.totals);
-                }
+            let key = (
+                b.day,
+                eff_tool_id,
+                eff_tool_name,
+                df.family,
+                eff_origin,
+                b.model.clone(),
+            );
+            if !is_cindy {
+                daily_agg.entry(key).or_default().add(&b.totals);
+            } else if is_cindy_subagent {
+                observed.entry(key).or_default().children.add(&b.totals);
+            } else {
+                observed.entry(key).or_default().direct.add(&b.totals);
             }
-        }
-
-        // Skip Cindy subagent turns from hourly/live totals under Option A so hourlyToday and
-        // daily totals remain consistent with Cindy's ledger.
-        if is_cindy_subagent {
-            continue;
         }
 
         // Process recent turns (both Cindy and external) for hourly today & 60m live telemetry
@@ -1764,12 +1853,13 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
             if turn.day == today
                 && let Some(id) = summary.session_id.as_deref()
             {
-                requests.push((turn, id, eff_origin, eff_tool_name));
+                requests.push((turn, id, eff_origin, eff_tool_name, is_cindy_subagent));
             }
             let tok = turn.totals.total();
             if tok <= 0 {
                 continue;
             }
+            cycles.add_boundary_turn(df.family, turn, is_cindy_subagent, book);
             if turn.day == today {
                 hourly_today
                     .entry((turn.hour, eff_tool_id, df.family, eff_origin))
@@ -1785,6 +1875,20 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
                 } else {
                     spark_ext[bidx] = spark_ext[bidx].saturating_add(tok);
                 }
+            }
+            if (now_ms - 5 * HOUR_WINDOW_MS..=now_ms).contains(&turn.ts_ms) {
+                let price = if is_cindy {
+                    &mut five_cindy_price
+                } else {
+                    &mut five_external_price
+                };
+                price.add(&turn.totals.estimate(&turn.model, book));
+                let count = if is_cindy {
+                    &mut five_hour_cindy
+                } else {
+                    &mut five_hour_external
+                };
+                *count = count.saturating_add(tok);
             }
             if turn.ts_ms >= hour_cutoff && turn.ts_ms <= now_ms + 60_000 {
                 hour1_all.add(&turn.totals);
@@ -1812,13 +1916,22 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
         }
     }
 
-    // Bridge unflushed Cindy today counts without double-counting
-    for ((tool_id, tool_name, family, model), live_t) in cindy_today_live {
-        let entry = daily_agg
-            .entry((today, tool_id, tool_name, family, "cindy", model))
-            .or_default();
-        if live_t.total() > entry.total() {
-            entry.max_with(&live_t);
+    // The ledger has no session IDs. Compare whole day/tool/model totals instead
+    // of adding children blindly or mixing maxima of different token categories.
+    for (key, logs) in &mut observed {
+        // The ledger has no per-request lengths. Retain known tiers from
+        // matching logs even when the ledger wins, without adding tokens.
+        if let Some(entry) = daily_agg.get_mut(key) {
+            entry.tiers = logs.direct.tiers.clone();
+            entry.tiers.add(&logs.children.tiers);
+        }
+        let entry = daily_agg.entry(key.clone()).or_default();
+        let mut combined = logs.direct.clone();
+        combined.add(&logs.children);
+        if combined.total() > entry.total() {
+            logs.recovered = (combined.total() - entry.total()).min(logs.children.total());
+            combined.cost_usd = entry.cost_usd.max(combined.cost_usd);
+            *entry = combined;
         }
     }
 
@@ -1828,11 +1941,21 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
     let mut hm_ext: BTreeMap<i64, i64> = BTreeMap::new();
     let mut daily_rows_30: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
 
-    for ((day, tool_id, tool_name, family, origin, model), totals) in daily_agg {
+    for (key, totals) in daily_agg {
+        let logs = observed.get(&key);
+        let (day, tool_id, tool_name, family, origin, model) = key;
         let tot = totals.total();
         if tot <= 0 {
             continue;
         }
+        cycles.add_day(
+            day,
+            family,
+            &model,
+            &totals,
+            logs.map_or(0, |l| l.children.total()),
+            book,
+        );
         *hm_all.entry(day).or_default() += tot;
         if origin == "cindy" {
             *hm_cindy.entry(day).or_default() += tot;
@@ -1852,6 +1975,9 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
                 "cacheWrite": totals.cache_write,
                 "turns": totals.turns,
                 "costUsd": round2(totals.cost_usd),
+                "estimateUsd": totals.estimate(&model, book),
+                "subagentTokens": logs.map_or(0, |l| l.children.total()),
+                "subagentRecoveredTokens": logs.map_or(0, |l| l.recovered),
             }));
         }
     }
@@ -1966,8 +2092,13 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
         })
         .collect();
 
+    let mut five_all_price = pricing::Estimate::default();
+    five_all_price.add(&five_cindy_price);
+    five_all_price.add(&five_external_price);
     let mut payload = json!({
         "updatedAt": 0,
+        "priceDate": book.as_of,
+        "quotaCycles": cycles.rows(),
         "today": format_ymd_days(today),
         "timezoneOffsetSec": tz_offset_sec,
         "live": {
@@ -1980,6 +2111,14 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
                 "all": peak_all,
                 "cindy": peak_cindy,
                 "external": peak_ext,
+            },
+            "lastFiveHourEstimateUsd": {
+                "all": five_all_price, "cindy": five_cindy_price, "external": five_external_price,
+            },
+            "lastFiveHourTokens": {
+                "all": five_hour_cindy.saturating_add(five_hour_external),
+                "cindy": five_hour_cindy,
+                "external": five_hour_external,
             },
             "lastHourTokens": {
                 "all": hour1_all.total(),
@@ -2002,7 +2141,7 @@ fn build_snapshot(st: &mut UsageCacheState, now_ms: i64) -> Value {
             "toolRates": tool_rates,
             "sessionRates": session_rates,
         },
-        "requestsToday": details::request_rows(requests),
+        "requestsToday": details::request_rows(requests,book),
         "hourlyToday": hourly_today_json,
         "daily": daily,
         "heatmap": heatmap,
@@ -2056,6 +2195,48 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn price_changes_revalue_requests_and_reject_bad_or_stale_edits() {
+        let home = TempHome::new("prices");
+        let cache = home.0.join("cache.json");
+        let file = home.0.join("ai-prices.json");
+        let open = || UsageMonitor::with_home(home.0.clone(), Some(cache.clone()));
+        let monitor = open();
+        let now = parse_iso_ms(NOW).unwrap();
+        write_file(
+            &home.0.join(".codex/sessions/demo.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"demo"}}
+{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}
+{"type":"event_msg","timestamp":"2026-12-13T12:29:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"output_tokens":0}}}}
+"#,
+        );
+        let initial = monitor.price_settings();
+        let snapshot = || monitor.api_response_at(now);
+        assert_eq!(snapshot()["requestsToday"][0]["estimateUsd"], 0.8);
+        let mut change = initial.clone();
+        change["book"]["models"][0]["standard"]["input"] = json!(5);
+        let updated = monitor.save_prices(&change).unwrap();
+        assert_eq!(updated["backup"], initial["book"]);
+        assert_eq!(
+            snapshot()["live"]["lastFiveHourEstimateUsd"]["all"]["input"],
+            0.5
+        );
+        assert_eq!(snapshot()["requestsToday"][0]["estimateUsd"], 0.5);
+        assert_eq!(open().price_settings()["book"], updated["book"]);
+        assert!(monitor.save_prices(&initial).is_err());
+        let mut invalid = updated.clone();
+        invalid["book"]["models"][0]["standard"]["input"] = json!(-1);
+        assert!(monitor.save_prices(&invalid).is_err());
+        assert_eq!(monitor.price_settings()["book"], updated["book"]);
+        let mut next = updated.clone();
+        next["book"]["longContextAbove"] = json!(90000);
+        monitor.save_prices(&next).unwrap();
+        assert_eq!(snapshot()["requestsToday"][0]["estimateUsd"], 1.6);
+        write_file(&file, "not json");
+        assert!(monitor.price_settings()["warning"].is_string());
+        assert_eq!(open().price_settings()["book"], updated["book"]);
     }
 
     #[test]
@@ -2297,7 +2478,7 @@ mod tests {
     }
 
     #[test]
-    fn reclassifies_cindy_agy_cli_and_subagents_under_option_a() {
+    fn reconciles_cindy_agy_cli_and_subagents() {
         let home = TempHome::new("cindy-agy-cli-dedup");
         let now_ms = parse_iso_ms("2026-12-13T12:30:00Z").unwrap();
         let (today, _, _) = local_day_and_hour(now_ms);
@@ -2401,12 +2582,21 @@ mod tests {
         let yest_hm = &hm[hm.len() - 2];
         let today_hm = hm.last().unwrap();
 
-        // Yesterday: Cindy = 100_000 (Option A matches ledger, no parent dup, no subagent inflation),
+        // Yesterday: Cindy = 140_000 (parent once plus child),
         // External = ONLY 10_000 (genuine standalone CLI)
         assert_eq!(yest_hm["day"], yest_str);
-        assert_eq!(yest_hm["cindy"], 100_000);
+        assert_eq!(yest_hm["cindy"], 140_000);
         assert_eq!(yest_hm["external"], 10_000);
-        assert_eq!(yest_hm["all"], 110_000);
+        assert_eq!(yest_hm["all"], 150_000);
+        let daily = snap["daily"].as_array().unwrap();
+        let agy = daily[daily.len() - 2]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["origin"] == "cindy")
+            .unwrap();
+        assert_eq!(agy["subagentTokens"], 40_000);
+        assert_eq!(agy["subagentRecoveredTokens"], 40_000);
 
         // Today: live parent turn (25_000) bridges into Cindy today & live burn rate (5_000/min), NOT external
         assert_eq!(today_hm["day"], today_str);
@@ -2428,6 +2618,132 @@ mod tests {
     const NOW: &str = "2026-12-13T12:30:00Z";
     fn snapshot(home: &TempHome) -> Value {
         UsageMonitor::with_home(home.0.clone(), None).api_response_at(parse_iso_ms(NOW).unwrap())
+    }
+
+    #[test]
+    fn codex_child_reconciles_partial_and_complete_ledgers_without_replaying_parent() {
+        let home = TempHome::new("child-ledger");
+        let root = home.0.join("Library/Application Support/CindyGlobal");
+        let child = r#"{"type":"session_meta","payload":{"id":"child","originator":"cindy","source":{"subagent":{"thread_spawn":{}}}}}
+{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}
+{"type":"event_msg","timestamp":"2026-12-13T12:28:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1100,"cached_input_tokens":900,"output_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10}}}}
+{"type":"event_msg","timestamp":"2026-12-13T12:29:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1140,"cached_input_tokens":930,"output_tokens":120}}}}
+"#;
+        write_file(&root.join("codex-home/sessions/child.jsonl"), child);
+        write_file(&root.join("codex-home/archived_sessions/copy.jsonl"), child);
+        write_file(
+            &root.join("codex-home/sessions/parent.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"parent","originator":"cindy"}}
+{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}
+{"type":"event_msg","timestamp":"2026-12-13T12:27:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":820,"output_tokens":100}}}}
+"#,
+        );
+        let (today, hour, _) = local_day_and_hour(parse_iso_ms(NOW).unwrap());
+        for (ledger, expected) in [(1100, 160), (1200, 60), (1260, 0), (1400, 0)] {
+            write_file(&root.join("owners/one/provider-usage-by-party.json"), &json!({
+                "rows":[{"kind":"codex","model":"gpt-6.3-astra","day":format_ymd_days(today),"inputTokens":ledger}]
+            }).to_string());
+            let snap = snapshot(&home);
+            let entry = &snap["daily"].as_array().unwrap().last().unwrap()["entries"][0];
+            assert_eq!(entry["subagentTokens"], 160);
+            assert_eq!(entry["subagentRecoveredTokens"], expected);
+            assert_eq!(
+                snap["heatmap"].as_array().unwrap().last().unwrap()["cindy"],
+                ledger.max(1260)
+            );
+            assert_eq!(
+                snap["hourlyToday"][hour as usize]["entries"][0]["total"],
+                1260
+            );
+            assert_eq!(snap["live"]["burnRatePerMin"]["cindy"], 252.0);
+            assert_eq!(snap["live"]["lastFiveHourTokens"]["cindy"], 1260);
+            let rows = snap["requestsToday"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows.iter().filter(|r| r["subagent"] == true).count(), 2);
+        }
+    }
+
+    #[test]
+    fn history_and_week_use_reconciled_days_without_inventing_requests() {
+        let home = TempHome::new("rebuild");
+        let root = home.0.join("Library/Application Support/CindyGlobal");
+        let now = parse_iso_ms(NOW).unwrap();
+        let day = local_day_and_hour(now).0;
+        let log = r#"{"type":"session_meta","payload":{"id":"shared"}}
+{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}
+{"type":"event_msg","timestamp":"2026-12-12T12:28:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000,"output_tokens":100}}}}
+"#;
+        write_file(&root.join("codex-home/sessions/test.jsonl"), log);
+        write_file(&home.0.join(".codex/sessions/copy.jsonl"), log);
+        write_file(&root.join("owners/one/provider-usage-by-party.json"), &json!({
+            "rows": [
+                {"kind":"codex","model":"gpt-6.3-astra","day":format_ymd_days(day-1),"inputTokens":1000},
+                {"kind":"codex","model":"gpt-6.3-astra","day":format_ymd_days(day),"inputTokens":3000}]
+        }).to_string());
+        let provider = serde_json::from_value(json!({"id":"codex","name":"Codex","plan":"","source":"local",
+            "limits":[{"label":"Weekly","windowSec":604800,"resetsAt":now+86400000,"percent":50.,"severity":"normal"},
+            {"label":"5-hour","windowSec":18000,"resetsAt":now+17999000,"percent":10.,"severity":"normal"}]})).unwrap();
+        let mon = UsageMonitor::with_home(home.0.clone(), None);
+        let snap = mon.response_with_quotas(now, &[provider]);
+        let history = snap["heatmap"].as_array().unwrap();
+        assert_eq!(history[history.len() - 2]["cindy"], 2100);
+        assert_eq!(history[history.len() - 2]["external"], 0);
+        assert_eq!(snap["quotaCycles"][1]["usedTokens"], 5100);
+        assert_eq!(snap["quotaCycles"][1]["remainingTokens"], 5100);
+        assert!(snap["quotaCycles"][0]["usedTokens"].is_null());
+        assert!(snap["requestsToday"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn claude_children_are_attributed_only_to_known_cindy_sessions() {
+        let home = TempHome::new("claude-child");
+        let root = home.0.join("Library/Application Support/CindyGlobal");
+        fs::create_dir_all(&root).unwrap();
+        let db = rusqlite::Connection::open(root.join("cindy-test.db")).unwrap();
+        db.execute_batch("CREATE TABLE sessions(sdk_session_id TEXT,agent_kind TEXT); INSERT INTO sessions VALUES ('parent','cc')").unwrap();
+        drop(db);
+        for parent in ["parent", "standalone"] {
+            write_file(
+                &home.0.join(format!(
+                    ".claude/projects/demo/{parent}/subagents/agent-{parent}.jsonl"
+                )),
+                concat!(
+                    r#"{"type":"assistant","timestamp":"2026-12-13T12:29:00Z","message":{"id":"msg","usage":{"input_tokens":200,"output_tokens":25}}}"#,
+                    "\n"
+                ),
+            );
+        }
+        let snap = snapshot(&home);
+        let rows = snap["requestsToday"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["subagent"] == true && r["origin"] == "cindy")
+                .count(),
+            1
+        );
+        let daily = snap["daily"].as_array().unwrap().last().unwrap();
+        let entry = daily["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["origin"] == "cindy")
+            .unwrap();
+        assert_eq!(entry["subagentRecoveredTokens"], 225);
+    }
+
+    #[test]
+    fn agy_accepts_spawn_receipts_but_not_unrelated_ids() {
+        let child = "9d4b8fc6-a48b-4711-8888-111122223333";
+        let receipt = json!({"type":"GENERIC","content":format!(
+            "Created the following subagent:\n{{\"conversationId\":  \"{child}\"}}"
+        )});
+        assert_eq!(
+            spawned_conversation(receipt.to_string().as_bytes()).as_deref(),
+            Some(child)
+        );
+        let other = json!({"type":"USER_INPUT","conversationId":child});
+        assert_eq!(spawned_conversation(other.to_string().as_bytes()), None);
     }
 
     #[test]

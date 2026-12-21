@@ -31,6 +31,8 @@ function summarize(data, range, origin) {
   const sliceDays = range === 'today' ? daily.slice(-1) : range === '7d' ? daily.slice(-7) : daily;
   const byTool = new Map();
   let total = 0;
+  let subagents = 0;
+  let recovered = 0;
 
   for (const d of sliceDays) {
     for (const e of d.entries || []) {
@@ -38,6 +40,11 @@ function summarize(data, range, origin) {
       const tok = entryTotal(e);
       if (tok <= 0) continue;
       total += tok;
+      if (e.origin === 'cindy') {
+        const children = Math.min(tok, Math.max(0, Number(e.subagentTokens) || 0));
+        subagents += children;
+        recovered += Math.min(children, Math.max(0, Number(e.subagentRecoveredTokens) || 0));
+      }
       const key = e.toolId || e.toolName || 'other';
       const cur = byTool.get(key) || { name: e.toolName || key, total: 0 };
       cur.total += tok;
@@ -77,7 +84,7 @@ function summarize(data, range, origin) {
       ? (data.streak?.currentExternal ?? 0)
       : (data.streak?.currentAll ?? 0);
 
-  return { total, tools, bars, burn, cachePct, streak };
+  return { total, subagents, recovered, tools, bars, burn, cachePct, streak };
 }
 
 W['ai-usage'] = {
@@ -158,6 +165,12 @@ W['ai-usage'] = {
         }),
       );
 
+      if (s.subagents > 0) {
+        list.prepend(h('div', 'aiu-kpi',
+          h('div', 'aiu-row', h('span', 'aiu-name', t('w.aiUsage.subagents')), h('span', 'aiu-num', fmtTokens(s.subagents))),
+          h('div', 'aiu-row', h('span', 'aiu-name', t('w.aiUsage.recovered')), h('span', 'aiu-num', fmtTokens(s.recovered))),
+        ));
+      }
       body.replaceChildren(summary, chart, list);
     };
 

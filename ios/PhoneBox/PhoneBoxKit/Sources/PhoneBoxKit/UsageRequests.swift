@@ -8,6 +8,7 @@ public struct UsageRequest: Identifiable, Equatable, Sendable {
     public let duration, first, turnDuration, turnFirst: Double?
     public let status, turnStatus: String
     public let estimated: Bool
+    public let estimateUsd: Double?
 
     public var isSlow: Bool { (duration ?? 0) >= 15 }
     public var isZero: Bool { cacheRead == 0 && hit != nil }
@@ -21,7 +22,7 @@ public struct UsageRequest: Identifiable, Equatable, Sendable {
         return Double(output) / (duration - first)
     }
 
-    public static func hitRate(_ rows: [Self]) -> Double? {
+    public static func hitRate(_ rows: some Sequence<UsageRequest>) -> Double? {
         var read = 0.0
         var total = 0.0
         for row in rows {
@@ -42,7 +43,10 @@ public struct UsageRequest: Identifiable, Equatable, Sendable {
     }
 
     static func decode(_ usage: PanelValue, work: PanelValue, origin: DinggaoUsageOriginFilter) -> [Self]? {
-        guard case let .array(rows) = usage["requestsToday"] else { return nil }
+        decode(usage, titles: sessionTitles(work), origin: origin)
+    }
+
+    static func sessionTitles(_ work: PanelValue) -> [String: String] {
         var titles: [String:String] = [:]
         for item in work["sessions"].list {
             let sid = item["id"].string
@@ -53,6 +57,11 @@ public struct UsageRequest: Identifiable, Equatable, Sendable {
             let parts = [project, title == project ? "" : title].filter { !$0.isEmpty }
             if !parts.isEmpty { titles[key] = parts.joined(separator: " · ") }
         }
+        return titles
+    }
+
+    static func decode(_ usage: PanelValue, titles: [String: String], origin: DinggaoUsageOriginFilter) -> [Self]? {
+        guard case let .array(rows) = usage["requestsToday"] else { return nil }
         let format = DateFormatter()
         format.locale = Locale(identifier: "en_US_POSIX")
         format.timeZone = TimeZone(secondsFromGMT: usage["timezoneOffsetSec"].int())
@@ -77,12 +86,110 @@ public struct UsageRequest: Identifiable, Equatable, Sendable {
                 id: "\(session)-\(row["time"].string)-\(ordinal)", session: session,
                 time: format.string(from: Date(timeIntervalSince1970: timestamp / 1000)),
                 origin: source, tool: tool, model: model.isEmpty || model == "unknown" ? "—" : model,
-                title: titles[session] ?? "\(tool) · #\(session.prefix(6))",
+                title: (row["subagent"].bool() ? "子代理 · " : "") + (titles[session] ?? "\(tool) · #\(session.prefix(6))"),
                 input: count("input"), output: count("output"), cacheRead: count("cacheRead"), cacheWrite: count("cacheWrite"),
                 duration: seconds("durationMs"), first: seconds("firstMs"),
                 turnDuration: seconds("turnDurationMs"), turnFirst: seconds("turnFirstMs"),
-                status: row["status"].string, turnStatus: row["turnStatus"].string, estimated: row["estimated"].bool()
+                status: row["status"].string, turnStatus: row["turnStatus"].string, estimated: row["estimated"].bool(),
+                estimateUsd: row["estimateUsd"].double
             )
         }
+    }
+}
+
+/// Index once per snapshot. A nil index means the agent did not supply that metric.
+public final class UsageRequestList: Equatable, Sendable {
+    public let rows: [UsageRequest]
+    public let zero, slow, failed: [Int]?
+    public let knownDurations: Int
+    private let sessions: [String: [Int]]
+    private let positions: [String: (row: Int, session: Int)]
+    private let hitRates: [String: Double]
+
+    public init(_ rows: [UsageRequest]) {
+        self.rows = rows
+        var zero: [Int] = [], slow: [Int] = [], failed: [Int] = []
+        var known = 0, hasHit = false, hasStatus = false
+        var sessions: [String: [Int]] = [:]
+        var positions: [String: (row: Int, session: Int)] = [:]
+        positions.reserveCapacity(rows.count)
+        for (i, row) in rows.enumerated() {
+            positions[row.id] = (i, sessions[row.session]?.count ?? 0)
+            sessions[row.session, default: []].append(i)
+            if row.hit != nil { hasHit = true }
+            if row.duration != nil { known += 1 }
+            if !row.status.isEmpty { hasStatus = true }
+            if row.isZero { zero.append(i) }
+            if row.isSlow { slow.append(i) }
+            if row.status == "failed" { failed.append(i) }
+        }
+        self.zero = hasHit ? zero : nil
+        self.slow = known > 0 ? slow : nil
+        self.failed = hasStatus ? failed : nil
+        knownDurations = known
+        self.sessions = sessions
+        self.positions = positions
+        hitRates = sessions.compactMapValues { indices in
+            UsageRequest.hitRate(indices.lazy.map { rows[$0] })
+        }
+    }
+
+    public func index(of id: String) -> Int? { positions[id]?.row }
+
+    /// Rows arrive newest first. Keep the conversation independent of the table's filter and sort.
+    public func conversation(for row: UsageRequest) -> (
+        hit: Double?, recent: [UsageRequest], previous: UsageRequest?, next: UsageRequest?
+    ) {
+        guard let indices = sessions[row.session], let i = positions[row.id]?.session, indices.indices.contains(i) else {
+            return (nil, [], nil, nil)
+        }
+        let recent = indices.prefix(12).reversed().map { rows[$0] }
+        let previous = i + 1 < indices.count ? rows[indices[i + 1]] : nil
+        let next = i > 0 ? rows[indices[i - 1]] : nil
+        return (hitRates[row.session], recent, previous, next)
+    }
+
+    public static func == (lhs: UsageRequestList, rhs: UsageRequestList) -> Bool {
+        lhs === rhs || lhs.rows == rhs.rows
+    }
+
+    public func searching(_ query: String) async -> UsageRequestList? {
+        guard !query.isEmpty else { return self }
+        var matches: [UsageRequest] = []
+        for row in rows {
+            if Task.isCancelled { return nil }
+            if row.matches(query) { matches.append(row) }
+        }
+        return UsageRequestList(matches)
+    }
+}
+
+/// Keep the last request snapshot while telemetry, quotas or display settings change.
+struct UsageRequestCache {
+    private var raw = PanelValue.null
+    private var offset = 0
+    private var titles: [String: String] = [:]
+    private var all: UsageRequestList?
+    private var filtered: (DinggaoUsageOriginFilter, UsageRequestList)?
+    private(set) var origins: [String: String] = [:]
+
+    mutating func list(usage: PanelValue, work: PanelValue, origin: DinggaoUsageOriginFilter) -> UsageRequestList? {
+        let input = usage["requestsToday"]
+        let timezone = usage["timezoneOffsetSec"].int()
+        let labels = UsageRequest.sessionTitles(work)
+        if timezone != offset || labels != titles || raw != input {
+            raw = input
+            offset = timezone
+            titles = labels
+            filtered = nil
+            all = UsageRequest.decode(usage, titles: labels, origin: .all).map(UsageRequestList.init)
+            origins.removeAll(keepingCapacity: true)
+            for row in all?.rows ?? [] { origins[row.session] = row.origin }
+        }
+        guard origin != .all, let all else { return all }
+        if let filtered, filtered.0 == origin { return filtered.1 }
+        let list = UsageRequestList(all.rows.filter { $0.origin == origin.rawValue })
+        filtered = (origin, list)
+        return list
     }
 }

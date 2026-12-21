@@ -4,25 +4,26 @@ import SwiftUI
 // MARK: - Main AI Usage Page Card (`ai-usage`)
 
 struct AIUsageCard: View {
-    @ObservedObject var feed: PanelFeed
-    @ObservedObject var work: PanelFeed
-    @ObservedObject var quotas: PanelFeed
+    let feed: PanelFeed
+    let work: PanelFeed
+    let quotas: PanelFeed
     let model: PanelModel
     let options: Value
 
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.panelReadingWidth) private var readingWidth
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var originFilter: DinggaoUsageOriginFilter = .all
-    @State private var timeRange: DinggaoUsageRange = .days30
+    @State private var selectedOrigin: DinggaoUsageOriginFilter = .all
+    @State private var selectedRange: DinggaoUsageRange = .days30
     @State private var breakdownMode: DinggaoUsageBreakdownMode = .tools
+    @State private var expansion = UsageExpansion()
     @State private var initializedDefaults = false
-    @State private var scrubbedBarIndex: Int?
-    @State private var scrubbedHeatmapCell: DinggaoUsageHeatmapCell?
     @State private var activeSheet: ActiveSheet?
-    @State private var cachedKey: ComputeKey?
-    @State private var cachedSummary: DinggaoUsageSummary?
+    @State private var snapshot: Snapshot?
+
+    // Keep labels and values together while a new selection is computed.
+    private var originFilter: DinggaoUsageOriginFilter { snapshot?.key.origin ?? selectedOrigin }
+    private var timeRange: DinggaoUsageRange { snapshot?.key.range ?? selectedRange }
 
     private enum ActiveSheet: Identifiable {
         case rowDetail(DinggaoUsageBreakdownRow, DinggaoUsageRange, DinggaoUsageBreakdownMode)
@@ -41,113 +42,114 @@ struct AIUsageCard: View {
         }
     }
 
-    private struct ComputeKey: Equatable {
-        let usageAt: Date
-        let workAt: Date
-        let quotasAt: Date
-        let hasUsage: Bool
+    private struct Selection: Equatable {
         let origin: DinggaoUsageOriginFilter
         let range: DinggaoUsageRange
-        let breakdown: DinggaoUsageBreakdownMode
-        let hmWeeks: Int
+        let weeks: Int
     }
 
-    private func computeSummary(
-        hmWeeks: Int,
-        breakdown: DinggaoUsageBreakdownMode? = nil,
-        now: Date = Date()
-    ) -> DinggaoUsageSummary {
-        DinggaoUsageMath.compute(
-            usage: feed.value,
-            work: work.value,
-            quotas: quotas.value,
-            origin: originFilter,
-            range: timeRange,
-            breakdown: breakdown ?? breakdownMode,
-            heatmapWeeks: hmWeeks,
-            now: now
-        )
+    private struct Snapshot {
+        let key: Selection
+        let summary: DinggaoUsageSummary
+    }
+
+    // Observing the three feeds here avoids rebuilding the dashboard first with
+    // the old summary and again when the worker finishes.
+    private struct Refresh: View {
+        @ObservedObject var feed: PanelFeed
+        @ObservedObject var work: PanelFeed
+        @ObservedObject var quotas: PanelFeed
+        let selection: Selection
+        @Binding var snapshot: Snapshot?
+        @State private var worker = UsageSummaryWorker()
+
+        private struct Revision: Equatable {
+            let usage, work, quotas: Date
+            let selection: Selection
+        }
+
+        var body: some View {
+            let revision = Revision(usage: feed.receivedAt, work: work.receivedAt,
+                                    quotas: quotas.receivedAt, selection: selection)
+            Color.clear.task(id: revision) {
+                guard feed.value != .null else { snapshot = nil; return }
+                let previous = snapshot?.key == selection ? snapshot?.summary : nil
+                let result = await worker.summary(usage: feed.value, work: work.value, quotas: quotas.value,
+                                                  origin: selection.origin, range: selection.range,
+                                                  heatmapWeeks: selection.weeks, replacing: previous)
+                guard !Task.isCancelled, let result else { return }
+                // Defer polling updates while UIKit is tracking a finger on a scroll view.
+                if previous != nil {
+                    await withCheckedContinuation { continuation in
+                        RunLoop.main.perform(inModes: [.default]) { continuation.resume() }
+                    }
+                    guard !Task.isCancelled else { return }
+                }
+                snapshot = Snapshot(key: selection, summary: result)
+            }
+        }
     }
 
     private func openFullBreakdown(currentSummary: DinggaoUsageSummary) {
-        let now = Date()
-        let toolsSummary = breakdownMode == .tools
-            ? currentSummary
-            : computeSummary(hmWeeks: 26, breakdown: .tools, now: now)
-        let modelsSummary = breakdownMode == .models
-            ? currentSummary
-            : computeSummary(hmWeeks: 26, breakdown: .models, now: now)
         activeSheet = .fullBreakdown(
             AIUsageBreakdownSnapshot(
                 origin: originFilter,
                 range: timeRange,
                 initialMode: breakdownMode,
-                toolsSummary: toolsSummary,
-                modelsSummary: modelsSummary
+                toolsSummary: currentSummary.displaying(.tools),
+                modelsSummary: currentSummary.displaying(.models)
             )
         )
-    }
-
-    private func refreshCacheIfNeeded(key: ComputeKey) {
-        guard cachedKey != key else { return }
-        cachedKey = key
-        cachedSummary = computeSummary(hmWeeks: key.hmWeeks)
-    }
-
-    private func clearPinnedInspectors() {
-        scrubbedBarIndex = nil
-        scrubbedHeatmapCell = nil
     }
 
     private func applyDefaultsIfNeeded() {
         guard !initializedDefaults else { return }
         initializedDefaults = true
         if let r = DinggaoUsageRange(rawValue: options["defaultRange"].string) {
-            timeRange = r
+            selectedRange = r
         }
         if let o = DinggaoUsageOriginFilter(rawValue: options["defaultOrigin"].string) {
-            originFilter = o
+            selectedOrigin = o
         }
     }
 
     var body: some View {
         Group {
             if readingWidth != nil {
-                readingLayout(summary: computeSummary(hmWeeks: 26))
+                withSummary(weeks: 26) { readingLayout(summary: $0) }
             } else {
                 dashboard
             }
         }
         .onAppear { applyDefaultsIfNeeded() }
-        .onChange(of: timeRange) { _ in clearPinnedInspectors() }
-        .onChange(of: originFilter) { _ in clearPinnedInspectors() }
         .sheet(item: $activeSheet) { sheet in
             sheetContent(sheet)
         }
     }
 
+    private func withSummary<Content: View>(weeks: Int, @ViewBuilder content: (DinggaoUsageSummary) -> Content) -> some View {
+        Group {
+            if let snapshot {
+                content(snapshot.summary.displaying(breakdownMode))
+            } else {
+                loadingState
+            }
+        }
+        .background {
+            Refresh(feed: feed, work: work, quotas: quotas,
+                    selection: Selection(origin: selectedOrigin, range: selectedRange, weeks: weeks),
+                    snapshot: $snapshot)
+                .allowsHitTesting(false)
+        }
+    }
+
     private var dashboard: some View {
         GeometryReader { geo in
-            let isLandscapeRegular = readingWidth == nil && geo.size.width >= 820 && geo.size.width > geo.size.height
-            let hmWeeks = isLandscapeRegular ? 26 : 31
-            let key = ComputeKey(
-                usageAt: feed.receivedAt,
-                workAt: work.receivedAt,
-                quotasAt: quotas.receivedAt,
-                hasUsage: feed.value != .null,
-                origin: originFilter,
-                range: timeRange,
-                breakdown: breakdownMode,
-                hmWeeks: hmWeeks
-            )
-            let summary = (cachedKey == key ? cachedSummary : nil) ?? computeSummary(hmWeeks: hmWeeks)
-
-            Group {
-                if !summary.hasData && feed.value == .null {
-                    loadingState
-                } else if isLandscapeRegular {
-                    if geo.size.height < 610 {
-                        ScrollView { landscapeLayout(summary: summary, size: geo.size).frame(height: 690) }
+            let landscape = geo.size.width >= 820 && geo.size.width > geo.size.height
+            withSummary(weeks: landscape ? 26 : 31) { summary in
+                if landscape {
+                    if geo.size.height < 650 {
+                        ScrollView { landscapeLayout(summary: summary, size: CGSize(width: geo.size.width, height: 704)).frame(height: 704) }
                     } else {
                         landscapeLayout(summary: summary, size: geo.size)
                     }
@@ -158,12 +160,6 @@ struct AIUsageCard: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .onAppear {
-                refreshCacheIfNeeded(key: key)
-            }
-            .onChange(of: key) { newKey in
-                refreshCacheIfNeeded(key: newKey)
-            }
         }
     }
 
@@ -176,7 +172,7 @@ struct AIUsageCard: View {
             AIUsageBreakdownSheet(snapshot: snapshot)
                 .environment(\.dinggaoStage, stage)
         case .sources(let sources, let updatedAtMs):
-            AIUsageSourcesSheet(sources: sources, updatedAtMs: updatedAtMs)
+            AIUsageSourcesSheet(sources: sources, updatedAtMs: updatedAtMs, timings: expansion.timings)
                 .environment(\.dinggaoStage, stage)
         }
     }
@@ -195,52 +191,27 @@ struct AIUsageCard: View {
     // MARK: - Landscape Layout (iPad mini 4 1024×768 primary desk stage)
 
     private func landscapeLayout(summary: DinggaoUsageSummary, size: CGSize) -> some View {
-        let gap: CGFloat = size.height < 724 ? 6 : 8
-        let kpiHeight: CGFloat = size.height < 724 ? 90 : 96
-        // Keep five 44-point rows below the toolbar and column headings on iPad mini.
-        let chartsHeight = min(310, max(202, size.height - 38 - kpiHeight - 40 - 4 * gap - 300))
-        let leftWidth = max(360, ((size.width - gap) * 0.58).rounded())
+        let layout = UsageDashboardLayout(height: size.height, expanded: false)
+        let gap = layout.gap
+        let kpiHeight = layout.kpiHeight
 
         return VStack(spacing: gap) {
             headerBar(summary: summary, compact: false)
 
-            // Row 1: Asymmetric 4-card KPI strip (Lead Live Burn Rate 1.44fr + 3 balanced cards)
-            let totalUnit = 1.44 + 1.0 + 1.0 + 1.0
-            let availW = max(1, size.width - gap * 3)
-            let leadW = (availW * (1.44 / totalUnit)).rounded()
-            let subW = ((availW - leadW) / 3.0).rounded(.down)
+            landscapeMetrics(summary)
+                .frame(height: kpiHeight)
+            usageWindows(summary, compact: false)
+                .frame(height: layout.telemetryHeight)
 
-            HStack(spacing: gap) {
-                liveBurnKPICard(summary: summary, compact: false)
-                    .frame(width: leadW, height: kpiHeight)
-                todayKPICard(summary: summary)
-                    .frame(width: subW, height: kpiHeight)
-                periodKPICard(summary: summary)
-                    .frame(width: subW, height: kpiHeight)
-                cacheStreakKPICard(summary: summary)
-                    .frame(maxWidth: .infinity, minHeight: kpiHeight, maxHeight: kpiHeight)
-            }
-
-            // Row 2: Live Active Telemetry Strip
-            liveTelemetryStrip(summary: summary, compact: false, counts: true)
-
-            // Row 3: Dual-Column Historical Analytics Stage
-            HStack(spacing: gap) {
-                VStack(spacing: gap) {
-                    dashboardBars(summary)
-                        .frame(maxHeight: .infinity)
-                    heatmapCard(summary: summary, weeks: 26, compact: true)
-                        .frame(height: min(130, chartsHeight * 0.445))
-                }
-                .frame(width: leftWidth)
-
-                dashboardBreakdown(summary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .frame(height: chartsHeight)
-            UsageRequestTable(requests: summary.requestsToday)
-                .id(originFilter)
-                .frame(maxHeight: .infinity)
+            UsageLandscapeDetail(
+                size: size, expansion: expansion,
+                bars: UsageInspector(reset: timeRange) { dashboardBars(summary, selection: $0) }.id(originFilter),
+                heatmap: UsageInspector(reset: timeRange) {
+                    heatmapCard(summary: summary, weeks: 26, compact: true, selection: $0)
+                }.id(originFilter),
+                breakdown: dashboardBreakdown(summary),
+                table: UsageRequestTable(requests: summary.requestList, expansion: expansion).id(originFilter)
+            )
         }
     }
 
@@ -269,18 +240,19 @@ struct AIUsageCard: View {
                 }
             }
 
+            usageWindows(summary, compact: true)
             liveTelemetryStrip(summary: summary, compact: true)
 
-            dailyBarChartCard(summary: summary, compact: true)
+            UsageInspector(reset: timeRange) { dailyBarChartCard(summary: summary, compact: true, selection: $0) }.id(originFilter)
                 .frame(height: min(214, max(168, size.height * 0.225)))
 
-            heatmapCard(summary: summary, weeks: 31, compact: true)
-                .frame(height: 148)
+            UsageInspector(reset: timeRange) { heatmapCard(summary: summary, weeks: 31, compact: true, selection: $0) }.id(originFilter)
+                .frame(height: 196)
 
             breakdownCard(summary: summary, compact: true)
                 .frame(height: 265)
-            UsageRequestTable(requests: summary.requestsToday).id(originFilter)
-                .frame(height: max(350, size.height * 0.42))
+            UsageRequestTable(requests: summary.requestList, expansion: expansion).id(originFilter)
+                .modifier(RequestHeight(expansion: expansion, normal: max(350, size.height * 0.42)))
         }
     }
 
@@ -293,13 +265,15 @@ struct AIUsageCard: View {
             todayKPICard(summary: summary)
             periodKPICard(summary: summary)
             cacheStreakKPICard(summary: summary)
+            usageWindows(summary, compact: true)
             liveTelemetryStrip(summary: summary, compact: true)
-            dailyBarChartCard(summary: summary, compact: true)
+            UsageInspector(reset: timeRange) { dailyBarChartCard(summary: summary, compact: true, selection: $0) }.id(originFilter)
                 .frame(height: 240)
-            heatmapCard(summary: summary, weeks: 26, compact: true)
-                .frame(height: 176)
+            UsageInspector(reset: timeRange) { heatmapCard(summary: summary, weeks: 26, compact: true, selection: $0) }.id(originFilter)
+                .frame(height: 196)
             breakdownCard(summary: summary, compact: true)
-            UsageRequestTable(requests: summary.requestsToday).id(originFilter).frame(height: 440)
+            UsageRequestTable(requests: summary.requestList, expansion: expansion).id(originFilter)
+                .modifier(RequestHeight(expansion: expansion, normal: 440))
         }
     }
 
@@ -330,7 +304,7 @@ struct AIUsageCard: View {
             liveStatusMetaPill(summary: summary, compact: compact)
 
             Button {
-                activeSheet = .sources(summary.sources, summary.updatedAtMs)
+                activeSheet = .sources(summary.sources, feed.value["updatedAt"].double ?? summary.updatedAtMs)
             } label: {
                 Image(systemName: "info.circle")
                     .font(.system(size: 14, weight: .medium))
@@ -348,13 +322,13 @@ struct AIUsageCard: View {
         let filtersBlock = HStack(spacing: 8) {
             segmentedControl(
                 items: DinggaoUsageOriginFilter.allCases,
-                selection: $originFilter,
+                selection: $selectedOrigin,
                 label: \.label,
                 accessibilityName: "来源范围"
             )
             segmentedControl(
                 items: DinggaoUsageRange.allCases,
-                selection: $timeRange,
+                selection: $selectedRange,
                 label: \.label,
                 accessibilityName: "时间范围"
             )
@@ -378,6 +352,11 @@ struct AIUsageCard: View {
             HStack(spacing: 10) {
                 titleBlock
                 Spacer(minLength: 8)
+                if let agent = summary.liveAgents.first {
+                    liveAgentChip(agent: agent, compact: true)
+                        .frame(maxWidth: 280, maxHeight: 30)
+                }
+                Spacer(minLength: 2)
                 filtersBlock
             }
             .frame(height: 38)
@@ -397,7 +376,7 @@ struct AIUsageCard: View {
             if activeCount > 0 {
                 return "实时 · \(activeCount) 运行中 · Mac 全机 \(summary.syncedSourceCount) 源"
             }
-            return "闲置 · Mac 全机 \(summary.syncedSourceCount) 源已同步"
+            return isBurning ? "实时 · 每 2 秒更新" : "闲置 · \(summary.syncedSourceCount) 源已同步"
         }()
 
         return HStack(spacing: 6) {
@@ -417,6 +396,55 @@ struct AIUsageCard: View {
     }
 
     // MARK: - Row 1 KPI Cards
+
+    private func landscapeMetrics(_ summary: DinggaoUsageSummary) -> some View {
+        let totals = summary.periodTotals
+        let today = summary.todayTotals
+        return HStack(spacing: 0) {
+            HStack(spacing: 8) {
+                metric("实时速率", DinggaoUsageFormat.ratePerMin(summary.burnRatePerMin))
+                DinggaoUsageSparkline60m(samples: summary.sparkline60m, isActive: summary.burnRatePerMin > 0)
+                    .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32)
+                    .accessibilityLabel("近一小时 " + DinggaoUsageFormat.tokens(summary.lastHourTokens))
+            }.padding(.horizontal, 15).frame(maxWidth: .infinity)
+            Divider().padding(.vertical, 12)
+            metric("今日 Token", DinggaoUsageFormat.tokens(today.total), note: today.estimate.label(tokens: today.total))
+                .padding(.horizontal, 15).frame(maxWidth: .infinity)
+            Divider().padding(.vertical, 12)
+            Group {
+                if timeRange == .today {
+                    metric("今日非缓存 Token", DinggaoUsageFormat.tokens(today.nonCached),
+                           note: "输出 " + DinggaoUsageFormat.tokens(today.output))
+                } else {
+                    metric(timeRange.shortPeriodLabel + " Token", DinggaoUsageFormat.tokens(totals.total),
+                           note: totals.estimate.label(tokens: totals.total))
+                }
+            }.padding(.horizontal, 15).frame(maxWidth: .infinity)
+            Divider().padding(.vertical, 12)
+            metric("缓存命中率", totals.cacheHitPct.map(DinggaoUsageFormat.percent) ?? "—",
+                   note: "连续 \(summary.activeStreakDays) 天")
+                .padding(.horizontal, 15).frame(maxWidth: .infinity)
+        }
+        .lineLimit(1).minimumScaleFactor(0.76)
+        .dinggaoChrome(cornerRadius: 15)
+    }
+
+    private func metric(_ label: String, _ value: String, note: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).panelFont(size: 13, weight: .medium).foregroundColor(stage.inkSecondary)
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(value).font(.system(size: 24, weight: .bold, design: .rounded))
+                    .foregroundColor(stage.inkPrimary)
+                if let note {
+                    Text(note).panelFont(size: 13, weight: .medium)
+                        .foregroundColor(note.contains("$") ? stage.accentPillForeground : stage.inkSecondary)
+                }
+            }
+        }
+        .monospacedDigit()
+        .frame(maxWidth: note == nil ? nil : .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
 
     private func liveBurnKPICard(summary: DinggaoUsageSummary, compact: Bool) -> some View {
         let isActive = summary.burnRatePerMin >= 1 || !summary.liveAgents.isEmpty
@@ -849,8 +877,107 @@ struct AIUsageCard: View {
 
     // MARK: - Row 2 Live Active Telemetry Strip
 
-    private func liveTelemetryStrip(summary: DinggaoUsageSummary, compact: Bool, counts: Bool = false) -> some View {
-        let visibleAgents = Array(summary.liveAgents.prefix(counts ? 1 : 2))
+    private func usageWindows(_ summary: DinggaoUsageSummary, compact: Bool) -> some View {
+        let cycles = summary.quotaCycles
+        let providers = cycles.reduce(into: [String]()) { list, cycle in
+            if !list.contains(cycle.provider) { list.append(cycle.provider) }
+        }
+        return VStack(spacing: compact ? 6 : 0) {
+            if providers.isEmpty {
+                Text("暂未获取供应商重置周期").frame(maxWidth: .infinity)
+            } else if compact {
+                ForEach(providers, id: \.self) { provider in
+                    HStack {
+                        Text(provider + " · 全部来源").foregroundColor(stage.inkPrimary)
+                        Spacer(minLength: 4)
+                        Text("额度同步 " + (cycles.first { $0.provider == provider }?.syncLabel ?? "—"))
+                            .panelFont(size: 12, weight: .medium)
+                    }
+                    ForEach(cycles.filter { $0.provider == provider }, id: \.seconds) { cycle in
+                        VStack(spacing: 3) {
+                            HStack {
+                                Text(cycle.seconds == 18_000 ? "本轮 5 小时" : "本周额度周期")
+                                Text("剩余 " + DinggaoUsageFormat.percent(cycle.remainingPercent))
+                                Spacer()
+                                if !cycle.resetLabel.isEmpty { Text(cycle.resetLabel + " 重置") }
+                            }
+                            HStack {
+                                Text("已用 " + cycle.usedLabel)
+                                Spacer()
+                                Text("预计剩余 " + cycle.remainingLabel).foregroundColor(stage.accentPillForeground)
+                            }
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Text("全部来源").frame(width: 107, alignment: .leading)
+                    Text("额度同步").frame(width: 58, alignment: .leading)
+                    cycleColumns(title: "5 小时剩余")
+                    Divider()
+                    cycleColumns(title: "周额度剩余")
+                }
+                .panelFont(size: 12, weight: .semibold)
+                .frame(maxHeight: .infinity)
+                Rectangle().fill(stage.hairline).frame(height: 1)
+                ForEach(providers, id: \.self) { name in
+                    HStack(spacing: 10) {
+                        Text(name).frame(width: 107, alignment: .leading).foregroundColor(stage.inkPrimary)
+                        Text(cycles.first { $0.provider == name }?.syncLabel ?? "—")
+                            .panelFont(size: 12, weight: .medium)
+                            .frame(width: 58, alignment: .leading)
+                        cycleColumns(cycle: cycles.first { $0.provider == name && $0.seconds == 18_000 })
+                        Divider()
+                        cycleColumns(cycle: cycles.first { $0.provider == name && $0.seconds == 604_800 })
+                    }
+                    .frame(maxHeight: .infinity)
+                }
+            }
+        }
+        .panelFont(size: 13, weight: .medium)
+        .monospacedDigit()
+        .foregroundColor(stage.inkSecondary)
+        .lineLimit(1).minimumScaleFactor(0.72)
+        .padding(.horizontal, 14).padding(.vertical, compact ? 10 : 5)
+        .dinggaoChrome(cornerRadius: 15)
+        .accessibilityHint("按供应商重置时间汇总本机全部来源。预计剩余按本轮已用量和已用比例推算，美元按模型公开单价估算。")
+    }
+
+    private func cycleColumns(title: String? = nil, cycle: DinggaoQuotaCycle? = nil) -> some View {
+        HStack(spacing: 5) {
+            if let title {
+                Text(title).foregroundColor(stage.inkPrimary).frame(width: 64, alignment: .leading)
+                Text("已用").frame(maxWidth: .infinity, alignment: .leading)
+                Text("预计剩余").frame(maxWidth: .infinity, alignment: .leading)
+                Text("重置时间").frame(width: 82, alignment: .trailing)
+            } else if let cycle {
+                let tint = cycle.remainingPercent <= 10 ? stage.danger :
+                    (cycle.remainingPercent <= 25 ? stage.warning : stage.accentPillForeground)
+                Text(DinggaoUsageFormat.percent(cycle.remainingPercent))
+                    .panelFont(size: 13, weight: .semibold)
+                    .foregroundColor(tint)
+                    .frame(width: 58, height: 20)
+                    .background(Capsule().fill(tint.opacity(0.10)))
+                    .frame(width: 64, alignment: .leading)
+                Text(cycle.usedLabel)
+                    .foregroundColor(cycle.usedTokens == nil ? stage.inkSecondary : stage.inkPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if cycle.usedTokens != nil || cycle.remainingTokens != nil {
+                    Text(cycle.remainingLabel)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text(cycle.resetLabel).panelFont(size: 12, weight: .medium)
+                    .frame(width: 82, alignment: .trailing)
+            } else {
+                Text("未提供该周期").foregroundColor(stage.inkTertiary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func liveTelemetryStrip(summary: DinggaoUsageSummary, compact: Bool) -> some View {
+        let visibleAgents = Array(summary.liveAgents.prefix(2))
         let overflowCount = max(0, summary.liveAgents.count - visibleAgents.count)
 
         return HStack(spacing: 8) {
@@ -859,7 +986,7 @@ struct AIUsageCard: View {
                 Image(systemName: summary.liveAgents.isEmpty ? "waveform.path" : "waveform.path.ecg")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(summary.liveAgents.isEmpty ? stage.inkTertiary : stage.focalAccent)
-                Text(counts ? "活跃 \(summary.liveAgents.count)" : "活跃")
+                Text("活跃")
                     .panelFont(size: 11.5, weight: .semibold)
                     .foregroundColor(stage.inkSecondary)
             }
@@ -893,24 +1020,12 @@ struct AIUsageCard: View {
                 Spacer(minLength: 4)
             }
 
-            if counts, let rows = summary.requestsToday {
-                HStack(spacing: 12) {
-                    Text("今日请求 \(rows.count)")
-                    Text("慢请求 \(RequestFilter.slow.count(rows))")
-                        .foregroundColor(stage.warning)
-                    Text("失败 \(RequestFilter.failed.count(rows))")
-                        .foregroundColor(stage.danger)
-                }
-                .font(.system(size: 14, weight: .medium)).monospacedDigit()
-                .foregroundColor(stage.inkPrimary).lineLimit(1).minimumScaleFactor(0.8)
-                .layoutPriority(1)
-            }
             if let quota = summary.tightestQuota {
                 tightestQuotaPill(quota: quota, compact: compact)
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: compact || counts ? 40 : 44)
+        .frame(height: compact ? 40 : 44)
         .dinggaoChrome(cornerRadius: 14)
     }
 
@@ -1063,8 +1178,8 @@ struct AIUsageCard: View {
 
     // MARK: - Row 3 Left Top: Stacked Bar Chart Card
 
-    private func dailyBarChartCard(summary: DinggaoUsageSummary, compact: Bool) -> some View {
-        let scrubbedCol: DinggaoUsageBarColumn? = scrubbedBarIndex.flatMap {
+    private func dailyBarChartCard(summary: DinggaoUsageSummary, compact: Bool, selection: Binding<Int?>) -> some View {
+        let scrubbedCol: DinggaoUsageBarColumn? = selection.wrappedValue.flatMap {
             summary.barColumns.indices.contains($0) ? summary.barColumns[$0] : nil
         }
 
@@ -1117,7 +1232,7 @@ struct AIUsageCard: View {
                 columns: summary.barColumns,
                 ceiling: summary.barCeiling,
                 isHourly: summary.isHourlyBars,
-                scrubbedIndex: $scrubbedBarIndex
+                scrubbedIndex: selection
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -1156,20 +1271,21 @@ struct AIUsageCard: View {
 
     // MARK: - Row 3 Left Bottom: Activity Heatmap Card
 
-    private func heatmapCard(summary: DinggaoUsageSummary, weeks: Int, compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func heatmapCard(summary: DinggaoUsageSummary, weeks: Int, compact: Bool, selection: Binding<DinggaoUsageHeatmapCell?>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("活跃热力图")
                         .panelFont(size: 16, weight: .semibold)
                         .foregroundColor(stage.inkPrimary)
-                    if let hit = scrubbedHeatmapCell {
-                        Text("\(DinggaoUsageFormat.chineseDayLabel(hit.day)) · \(DinggaoUsageFormat.tokens(hit.tokens))")
+                    if let id = selection.wrappedValue?.id, let hit = summary.heatmapCells.first(where: { $0.id == id }) {
+                        Text("\(DinggaoUsageFormat.chineseDayLabel(hit.day)) · \(hit.tokens.formatted()) Token")
                             .panelFont(size: 13, weight: .semibold)
                             .monospacedDigit()
                             .foregroundColor(stage.accentPillForeground)
+                            .lineLimit(1).minimumScaleFactor(0.8)
                     } else {
-                        Text("近 \(weeks) 周 · 每日总消耗强度")
+                        Text("近 \(weeks) 周 · 每日 Token")
                             .panelFont(size: 13, weight: .medium)
                             .foregroundColor(stage.inkTertiary)
                             .lineLimit(1)
@@ -1178,15 +1294,15 @@ struct AIUsageCard: View {
                 Spacer(minLength: 4)
                 HStack(spacing: 3.5) {
                     Text("少")
-                        .panelFont(size: 11, weight: .medium)
+                        .panelFont(size: 13, weight: .medium)
                         .foregroundColor(stage.inkTertiary)
                     ForEach(0..<5, id: \.self) { lvl in
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
                             .fill(DinggaoUsagePalette.heatmapColor(level: lvl, in: stage))
-                            .frame(width: 9, height: 9)
+                            .frame(width: 11, height: 11)
                     }
                     Text("多")
-                        .panelFont(size: 11, weight: .medium)
+                        .panelFont(size: 13, weight: .medium)
                         .foregroundColor(stage.inkTertiary)
                 }
                 .accessibilityHidden(true)
@@ -1194,16 +1310,35 @@ struct AIUsageCard: View {
 
             DinggaoUsageHeatmapView(
                 cells: summary.heatmapCells,
-                selectedCell: $scrubbedHeatmapCell
+                selectedCell: selection
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(.horizontal, 15)
         .padding(.vertical, compact ? 7 : 11)
-        .dinggaoChrome(cornerRadius: 18)
+        .background { Color.clear.dinggaoChrome(cornerRadius: 18) }
     }
 
     // MARK: - Row 3 Right: Breakdown Card (By Tool / By Model)
+
+    @ViewBuilder
+    private func subagentUsage(_ summary: DinggaoUsageSummary) -> some View {
+        if summary.subagentTokens > 0 {
+            HStack(spacing: 6) {
+                Text("含 Cindy 子代理 \(DinggaoUsageFormat.tokens(summary.subagentTokens))")
+                Spacer(minLength: 0)
+                Text("估算补入 \(DinggaoUsageFormat.tokens(summary.subagentRecoveredTokens))")
+                    .foregroundColor(stage.accentPillForeground)
+            }
+            .panelFont(size: 12, weight: .medium)
+            .monospacedDigit()
+            .foregroundColor(stage.inkSecondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.78)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("按日、工具和模型比较本机日志与 Cindy 账本，补入量已计入总量。")
+        }
+    }
 
     private func breakdownCard(summary: DinggaoUsageSummary, compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1245,6 +1380,8 @@ struct AIUsageCard: View {
             .frame(height: 8)
             .padding(.bottom, 9)
             .accessibilityHidden(true)
+
+            subagentUsage(summary).padding(.bottom, 5)
 
             // Column micro-header
             HStack {
@@ -1456,11 +1593,8 @@ struct AIUsageCard: View {
             ForEach(items, id: \.self) { item in
                 let active = selection.wrappedValue == item
                 Button {
-                    if reduceMotion {
-                        selection.wrappedValue = item
-                    } else {
-                        withAnimation(.easeOut(duration: 0.16)) { selection.wrappedValue = item }
-                    }
+                    guard selection.wrappedValue != item else { return }
+                    selection.wrappedValue = item
                 } label: {
                     Text(label(item))
                         .panelFont(size: slim ? 13 : 14, weight: active ? .semibold : .medium)
@@ -1497,6 +1631,26 @@ private struct AIUsageBreakdownSnapshot {
     let initialMode: DinggaoUsageBreakdownMode
     let toolsSummary: DinggaoUsageSummary
     let modelsSummary: DinggaoUsageSummary
+}
+
+private struct UsagePriceRows: View {
+    let totals: DinggaoUsageTotals
+    var body: some View {
+        let price = totals.estimate
+        InfoRow("标准 API 估值", value: price.label(tokens: totals.total))
+        if price.pricedTokens > 0 {
+            InfoRow("未缓存输入", value: DinggaoUsageFormat.usd(price.input))
+            InfoRow("输出", value: DinggaoUsageFormat.usd(price.output))
+            InfoRow("缓存读取", value: DinggaoUsageFormat.usd(price.cacheRead))
+            InfoRow("缓存写入", value: DinggaoUsageFormat.usd(price.cacheWrite))
+        }
+        if totals.total > price.pricedTokens {
+            InfoRow("未计价 Token", value: DinggaoUsageFormat.tokens(totals.total - price.pricedTokens))
+        }
+        if !totals.priceDate.isEmpty { InfoRow("Mac 价目表日期", value: totals.priceDate) }
+        Text("按 Mac 后台的模型价目表估算。按单次请求判断长上下文，仅有日汇总的部分按基础价估算。未计入订阅、折扣和工具费用。")
+            .font(.caption).foregroundStyle(.secondary)
+    }
 }
 
 private struct AIUsageBreakdownSheet: View {
@@ -1540,12 +1694,10 @@ private struct AIUsageBreakdownSheet: View {
                     if snapshot.range != .today {
                         InfoRow("日均消耗", value: DinggaoUsageFormat.tokens(summary.periodDailyAverage))
                     }
-                    InfoRow(
-                        "估算 API 成本",
-                        value: summary.periodTotals.costUsd > 0.005
-                            ? String(format: "$%.2f", summary.periodTotals.costUsd)
-                            : "订阅制 · 暂无估值"
-                    )
+                    UsagePriceRows(totals: summary.periodTotals)
+                    if summary.periodTotals.costUsd > 0.005 {
+                        InfoRow("已记录的 API 成本", value: String(format: "$%.2f", summary.periodTotals.costUsd))
+                    }
                 }
 
                 Section(mode == .tools ? "按工具明细（\(rows.count)）" : "按模型明细（\(rows.count)）") {
@@ -1718,12 +1870,10 @@ private struct AIUsageDetailList: View {
                         value: "\(DinggaoUsageFormat.tokens(row.peakDayTokens)) (\(row.peakDayLabel))"
                     )
                 }
-                InfoRow(
-                    "估算 API 成本",
-                    value: row.totals.costUsd > 0.005
-                        ? String(format: "$%.2f", row.totals.costUsd)
-                        : "订阅制 · 暂无估值"
-                )
+                UsagePriceRows(totals: row.totals)
+                if row.totals.costUsd > 0.005 {
+                    InfoRow("已记录的 API 成本", value: String(format: "$%.2f", row.totals.costUsd))
+                }
             }
         }
         .navigationTitle("\(row.name) · \(row.originTag)")
@@ -1736,12 +1886,30 @@ private struct AIUsageDetailList: View {
 private struct AIUsageSourcesSheet: View {
     let sources: [DinggaoUsageSourceInfo]
     let updatedAtMs: Double?
+    let timings: [UsageResizeSample]
 
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         CompatNavigation {
             List {
+                if !timings.isEmpty {
+                    Section {
+                        ForEach([true, false], id: \.self) { expanded in
+                            let samples = timings.filter { $0.expanded == expanded }
+                            if let last = samples.last {
+                                InfoRow(expanded ? "最近展开" : "最近收起",
+                                        value: String(format: "布局 %.1f ms · 总计 %.1f ms", last.layout, last.total))
+                            }
+                        }
+                        InfoRow("最近 \(timings.count) 次中最慢", value: String(format: "%.1f ms", timings.map(\.total).max() ?? 0))
+                    } header: {
+                        Text("明细伸缩耗时 · 本机")
+                    } footer: {
+                        Text("从按钮触发开始，布局计到列表高度更新，总计到随后主线程首次空闲。均不含屏幕显示时间。仅在本页内存中保留最近 20 次，不上传。")
+                    }
+                }
+
                 Section("本机扫描数据源（Mac）") {
                     ForEach(sources) { src in
                         HStack(spacing: 10) {
@@ -1812,13 +1980,17 @@ private struct AIUsageSourcesSheet: View {
 }
 
 private extension AIUsageCard {
-    func dashboardBars(_ summary: DinggaoUsageSummary) -> some View {
+    func dashboardBars(_ summary: DinggaoUsageSummary, selection: Binding<Int?>) -> some View {
         VStack(spacing: 2) {
             HStack(spacing: 10) {
                 Text(summary.isHourlyBars ? "今日分时消耗" : "每日 Token 消耗")
                     .font(.system(size: 16, weight: .semibold)).foregroundColor(stage.inkPrimary)
+                if summary.unallocatedToday > 0 && selection.wrappedValue == nil {
+                    Text("未分时 " + DinggaoUsageFormat.tokens(summary.unallocatedToday))
+                        .accessibilityHint("日账本中没有对应时间戳的部分已计入今日总量。")
+                }
                 Spacer(minLength: 2)
-                if let index = scrubbedBarIndex, summary.barColumns.indices.contains(index) {
+                if let index = selection.wrappedValue, summary.barColumns.indices.contains(index) {
                     let column = summary.barColumns[index]
                     Text("\(column.fullLabel) · \(DinggaoUsageFormat.tokens(column.total)) · \(column.topSummary)")
                         .foregroundColor(stage.accentPillForeground)
@@ -1835,10 +2007,10 @@ private extension AIUsageCard {
             .lineLimit(1).minimumScaleFactor(0.8).font(.system(size: 13, weight: .medium))
             .foregroundColor(stage.inkSecondary)
             DinggaoUsageStackedBarChart(columns: summary.barColumns, ceiling: summary.barCeiling,
-                                        isHourly: summary.isHourlyBars, scrubbedIndex: $scrubbedBarIndex)
+                                        isHourly: summary.isHourlyBars, scrubbedIndex: selection)
         }
         .padding(.horizontal, 13).padding(.vertical, 8)
-        .dinggaoChrome(cornerRadius: 16)
+        .background { Color.clear.dinggaoChrome(cornerRadius: 16) }
     }
 
     func dashboardBreakdown(_ summary: DinggaoUsageSummary) -> some View {
@@ -1862,24 +2034,29 @@ private extension AIUsageCard {
                     }
                 }
             }.frame(height: 8)
+            subagentUsage(summary)
             breakdownLine(nil)
             if summary.breakdownRows.isEmpty {
                 CardEmpty("暂无消耗记录", "tray").frame(maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(summary.breakdownRows) { row in
-                            Button { activeSheet = .rowDetail(row, timeRange, breakdownMode) } label: {
-                                breakdownLine(row).frame(height: 34).contentShape(Rectangle())
-                                    .overlay(alignment: .top) { Rectangle().fill(stage.hairline).frame(height: 1) }
-                            }.buttonStyle(.plain)
-                        }
+                    let rows = ForEach(summary.breakdownRows) { row in
+                        Button { activeSheet = .rowDetail(row, timeRange, breakdownMode) } label: {
+                            breakdownLine(row).frame(height: 34).contentShape(Rectangle())
+                                .overlay(alignment: .top) { Rectangle().fill(stage.hairline).frame(height: 1) }
+                        }.buttonStyle(.plain)
+                    }
+                    // Keep short summaries mounted when the scroll viewport shrinks.
+                    if summary.breakdownRows.count <= 12 {
+                        VStack(spacing: 0) { rows }
+                    } else {
+                        LazyVStack(spacing: 0) { rows }
                     }
                 }
             }
         }
         .padding(.horizontal, 13).padding(.vertical, 9)
-        .dinggaoChrome(cornerRadius: 16)
+        .background { Color.clear.dinggaoChrome(cornerRadius: 16) }
     }
 
     func breakdownLine(_ row: DinggaoUsageBreakdownRow?) -> some View {
@@ -1893,8 +2070,13 @@ private extension AIUsageCard {
                 }
             } else { Text(breakdownMode == .tools ? "工具" : "模型") }
             Spacer(minLength: 0)
-            Text(row.map { DinggaoUsageFormat.tokens($0.totals.total) } ?? timeRange.shortPeriodLabel)
-                .frame(width: 68, alignment: .trailing)
+            VStack(alignment: .trailing, spacing: 0) {
+                Text(row.map { DinggaoUsageFormat.tokens($0.totals.total) } ?? timeRange.shortPeriodLabel)
+                if let row {
+                    Text(row.totals.estimate.label(tokens: row.totals.total))
+                        .font(.system(size: 11)).foregroundColor(stage.inkSecondary)
+                }
+            }.frame(width: 82, alignment: .trailing)
             Text(row.map { DinggaoUsageFormat.percent($0.sharePct) } ?? "占比")
                 .frame(width: 52, alignment: .trailing)
             Text(row.map { $0.totals.cacheHitPct.map(DinggaoUsageFormat.percent) ?? "—" } ?? "命中率")
@@ -1904,5 +2086,63 @@ private extension AIUsageCard {
         .font(.system(size: row == nil ? 13 : 14, weight: .medium)).monospacedDigit()
         .lineLimit(1).minimumScaleFactor(0.8)
         .foregroundColor(row == nil ? stage.inkSecondary : stage.inkPrimary)
+    }
+}
+
+// Keep high-frequency drag state inside the chart rather than invalidating the table and KPIs.
+private struct UsageInspector<Value, Content: View>: View {
+    @State private var selection: Value?
+    let reset: DinggaoUsageRange
+    let content: (Binding<Value?>) -> Content
+    var body: some View {
+        content($selection).onChange(of: reset) { _ in selection = nil }
+    }
+}
+
+// Only the layout and disclosure button observe expansion. Pass already-built
+// children through so resizing can't invalidate the feed, KPI or chart content.
+private struct UsageLandscapeDetail<Bars: View, Heatmap: View, Breakdown: View, Table: View>: View {
+    let size: CGSize
+    @ObservedObject var expansion: UsageExpansion
+    let bars: Bars
+    let heatmap: Heatmap
+    let breakdown: Breakdown
+    let table: Table
+
+    var body: some View {
+        let normal = UsageDashboardLayout(height: size.height, expanded: false)
+        let open = UsageDashboardLayout(height: size.height, expanded: true)
+        let expanded = expansion.isExpanded
+        let layout = expanded ? open : normal
+        let gap = layout.gap
+        let leftWidth = max(360, ((size.width - gap) * 0.58).rounded())
+        let barHeight = normal.chartsHeight - normal.heatmapHeight - gap
+        let tableY = layout.chartsHeight + gap
+        GeometryReader { geo in
+            ZStack(alignment: .topLeading) {
+                bars.frame(width: leftWidth, height: barHeight)
+                // Both grid geometries are stable. Only the visible one receives touches.
+                heatmap.frame(width: leftWidth, height: normal.heatmapHeight)
+                    .offset(y: barHeight + gap)
+                    .visibleHeatmap(!expanded)
+                heatmap.frame(width: leftWidth, height: open.heatmapHeight)
+                    .offset(y: barHeight + gap)
+                    .visibleHeatmap(expanded)
+                breakdown.frame(width: size.width - leftWidth - gap, height: layout.chartsHeight)
+                    .offset(x: leftWidth + gap)
+                table.frame(width: size.width, height: max(1, geo.size.height - tableY))
+                    .offset(y: tableY)
+            }
+            .frame(width: size.width, height: geo.size.height, alignment: .topLeading)
+        }
+    }
+}
+
+private struct RequestHeight: ViewModifier {
+    @ObservedObject var expansion: UsageExpansion
+    let normal: CGFloat
+
+    func body(content: Content) -> some View {
+        content.frame(height: normal + (expansion.isExpanded ? 160 : 0))
     }
 }

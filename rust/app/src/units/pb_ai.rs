@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
+use super::pb_gate::{ListenerCtx, ListenerKind};
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -113,9 +115,46 @@ pub async fn get_quotas(State(st): State<AiState>) -> Response {
     json_resp(StatusCode::OK, &payload)
 }
 
+// Price administration is only available to the local settings UI.
+pub async fn price_editor(Extension(listener): Extension<ListenerCtx>) -> Response {
+    if listener.kind != ListenerKind::LocalHttp {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    axum::response::Html(include_str!("ai-prices.html")).into_response()
+}
+
+pub async fn get_prices(
+    State(st): State<AiState>,
+    Extension(listener): Extension<ListenerCtx>,
+) -> Response {
+    if listener.kind != ListenerKind::LocalHttp {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match tokio::task::spawn_blocking(move || st.usage.price_settings()).await {
+        Ok(value) => Json(value).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+pub async fn put_prices(
+    State(st): State<AiState>,
+    Extension(listener): Extension<ListenerCtx>,
+    Json(input): Json<Value>,
+) -> Response {
+    if listener.kind != ListenerKind::LocalHttp {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match tokio::task::spawn_blocking(move || st.usage.save_prices(&input)).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => json_resp(StatusCode::BAD_REQUEST, &json!({"error":error})),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 pub async fn get_ai_usage(State(st): State<AiState>) -> Response {
     let usage = st.usage.clone();
-    let payload = tokio::task::spawn_blocking(move || usage.api_response())
+    let quotas = st.quotas.clone();
+    let payload = tokio::task::spawn_blocking(move || usage.with_quotas(&quotas.snapshot()))
         .await
         .unwrap_or_else(|_| json!({ "daily": [], "heatmap": [], "sources": [] }));
     json_resp(StatusCode::OK, &payload)

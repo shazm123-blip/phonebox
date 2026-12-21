@@ -114,12 +114,70 @@ public enum DinggaoUsageFamily: String, CaseIterable, Equatable, Sendable, Hasha
     }
 }
 
+/// Standard API price estimate, kept independent of recorded SDK charges.
+public struct UsageEstimate: Equatable, Sendable {
+    public private(set) var pricedTokens: Int64 = 0
+    public private(set) var input = 0.0, output = 0.0, cacheRead = 0.0, cacheWrite = 0.0
+    public var total: Double { input + output + cacheRead + cacheWrite }
+
+    init(_ value: PanelValue = .null) {
+        pricedTokens = Int64(exactly: value["pricedTokens"].double ?? 0) ?? 0
+        input = value["input"].double ?? 0
+        output = value["output"].double ?? 0
+        cacheRead = value["cacheRead"].double ?? 0
+        cacheWrite = value["cacheWrite"].double ?? 0
+    }
+
+    mutating func add(_ other: Self) {
+        pricedTokens += other.pricedTokens
+        input += other.input
+        output += other.output
+        cacheRead += other.cacheRead
+        cacheWrite += other.cacheWrite
+    }
+
+    public func label(tokens: Int64) -> String {
+        guard tokens > 0 else { return "$0.00" }
+        guard pricedTokens > 0 else { return "未定价" }
+        let dollars = DinggaoUsageFormat.usd(total)
+        if pricedTokens < tokens { return "部分 " + dollars }
+        return dollars.hasPrefix("<") ? dollars : "≈" + dollars
+    }
+}
+
+/// Account cycles are independent of the dashboard's calendar and source filters.
+public struct DinggaoQuotaCycle: Equatable, Sendable {
+    public let provider: String
+    public let seconds: Int
+    public let remainingPercent: Double
+    public let syncLabel: String
+    public let resetLabel: String
+    public let usedTokens: Int64?
+    public let estimate: UsageEstimate
+    public let remainingTokens: Int64?
+    public let remainingUsd: Double?
+
+    public var usedLabel: String {
+        guard let tokens = usedTokens else { return resetLabel.isEmpty ? "暂无重置时间" : "无本机记录" }
+        return DinggaoUsageFormat.tokens(tokens) + " · " + estimate.label(tokens: tokens)
+    }
+
+    public var remainingLabel: String {
+        guard let tokens = remainingTokens else { return "—" }
+        let partial = tokens > 0 && estimate.pricedTokens < (usedTokens ?? 0)
+        let dollars = remainingUsd.map { (partial ? "部分 " : "") + DinggaoUsageFormat.usd($0) }
+        return DinggaoUsageFormat.tokens(tokens) + " · " + (dollars ?? "未定价")
+    }
+}
+
 public struct DinggaoUsageTotals: Equatable, Sendable {
     public var input: Int64
     public var output: Int64
     public var cacheRead: Int64
     public var cacheWrite: Int64
     public var turns: Int64
+    public var priceDate = ""
+    public var estimate = UsageEstimate()
     public var costUsd: Double
 
     public init(
@@ -148,6 +206,8 @@ public struct DinggaoUsageTotals: Equatable, Sendable {
     }
 
     public mutating func add(_ other: DinggaoUsageTotals) {
+        if priceDate.isEmpty { priceDate = other.priceDate }
+        estimate.add(other.estimate)
         input += other.input
         output += other.output
         cacheRead += other.cacheRead
@@ -171,6 +231,28 @@ public struct DinggaoUsageBarColumn: Identifiable, Equatable, Sendable {
     public let total: Int64
     public let slices: [DinggaoUsageBarSlice]
     public let topSummary: String
+}
+
+/// Landscape dashboard geometry in points. Keep the bar chart stable while the
+/// request list borrows two row heights from the calendar.
+public struct UsageDashboardLayout {
+    public let gap, kpiHeight, chartsHeight, heatmapHeight, telemetryHeight: CGFloat
+
+    public init(height: CGFloat, expanded: Bool) {
+        gap = height < 700 ? 5 : (height < 750 ? 7 : 8)
+        kpiHeight = height < 700 ? 62 : (height < 750 ? 66 : 74)
+        telemetryHeight = height < 700 ? 108 : (height < 750 ? 112 : 124)
+        let available = height - 38 - kpiHeight - telemetryHeight - 4 * gap
+        let table: CGFloat = 46 + 32 + 3 * 44 + 2
+        let normal = min(360, max(246, available - table))
+        // Reserve both sizes up front. Clamping after expansion would resize
+        // the bar chart too on the 704 pt iPad viewport.
+        let travel = min(2 * 44, normal - 202)
+        let calendar = min(208, max(96 + travel, normal - 112 - gap))
+        let extra = expanded ? travel : 0
+        chartsHeight = normal - extra
+        heatmapHeight = calendar - extra
+    }
 }
 
 public struct DinggaoUsageHeatmapCell: Identifiable, Equatable, Sendable {
@@ -248,14 +330,16 @@ public struct DinggaoUsageFamilyShare: Equatable, Sendable {
 }
 
 public struct DinggaoUsageSummary: Equatable, Sendable {
-    public let requestsToday: [UsageRequest]?
+    public let requestList: UsageRequestList?
+    public var requestsToday: [UsageRequest]? { requestList?.rows }
     public let hasData: Bool
-    public let updatedAtMs: Double?
+    public fileprivate(set) var updatedAtMs: Double?
     public let todayStr: String
 
     // Live telemetry
     public let burnRatePerMin: Double
     public let peakRatePerMin60m: Double
+    public let quotaCycles: [DinggaoQuotaCycle]
     public let lastHourTokens: Int64
     public let lastHourCacheHitPct: Double?
     public let sparkline60m: [Double]
@@ -270,6 +354,9 @@ public struct DinggaoUsageSummary: Equatable, Sendable {
     public let todayExternal: Int64
     public let todayTotals: DinggaoUsageTotals
     public let periodTotals: DinggaoUsageTotals
+    /// Subsets of the period total. Never add these to the total again.
+    public let subagentTokens: Int64
+    public let subagentRecoveredTokens: Int64
     public let periodCindy: Int64
     public let periodExternal: Int64
     public let periodDailyAverage: Int64
@@ -279,6 +366,11 @@ public struct DinggaoUsageSummary: Equatable, Sendable {
     public let syncedSourceCount: Int
 
     // Charts & lists
+    /// A daily ledger can cover requests whose timestamps are no longer available.
+    public var unallocatedToday: Int64 {
+        guard isHourlyBars else { return 0 }
+        return max(0, todayTotal - barColumns.reduce(0) { $0 + $1.total })
+    }
     public let barColumns: [DinggaoUsageBarColumn]
     public let barCeiling: Int64
     public let barPeakTotal: Int64
@@ -286,8 +378,17 @@ public struct DinggaoUsageSummary: Equatable, Sendable {
     public let barActiveBuckets: Int
     public let isHourlyBars: Bool
     public let heatmapCells: [DinggaoUsageHeatmapCell]
-    public let breakdownRows: [DinggaoUsageBreakdownRow]
-    public let maxBreakdownSharePct: Double
+    fileprivate let tools, models: [DinggaoUsageBreakdownRow]
+    fileprivate var breakdown: DinggaoUsageBreakdownMode
+    public var breakdownRows: [DinggaoUsageBreakdownRow] { breakdown == .tools ? tools : models }
+    public var maxBreakdownSharePct: Double { max(1, breakdownRows.first?.sharePct ?? 100) }
+
+    public func displaying(_ mode: DinggaoUsageBreakdownMode) -> Self {
+        var result = self
+        result.breakdown = mode
+        return result
+    }
+
     public let familyShares: [DinggaoUsageFamilyShare]
     public let sources: [DinggaoUsageSourceInfo]
 
@@ -345,6 +446,11 @@ public enum DinggaoUsageFormat {
             return String(format: "%.1fK", d / 1_000.0)
         }
         return "\(v)"
+    }
+
+    public static func usd(_ value: Double) -> String {
+        if value > 0 && value < 0.01 { return "<$0.01" }
+        return String(format: "$%.2f", value)
     }
 
     public static func splitHeroValue(_ raw: Int64) -> (number: String, unit: String) {
@@ -438,6 +544,29 @@ public enum DinggaoUsageFormat {
     }
 }
 
+/// One instance per visible dashboard. Keep decoding and aggregation off the main actor.
+public actor UsageSummaryWorker {
+    private var cache = UsageRequestCache()
+
+    public init() {}
+
+    public func summary(usage: PanelValue, work: PanelValue, quotas: PanelValue,
+                        origin: DinggaoUsageOriginFilter, range: DinggaoUsageRange,
+                        heatmapWeeks: Int, now: Date = Date(),
+                        replacing previous: DinggaoUsageSummary? = nil) -> DinggaoUsageSummary? {
+        guard !Task.isCancelled else { return nil }
+        let next = DinggaoUsageMath.compute(usage: usage, work: work, quotas: quotas, origin: origin,
+            range: range, breakdown: .tools, heatmapWeeks: heatmapWeeks, now: now, cache: &cache)
+        // The info sheet reads the latest timestamp when opened. Compare with the
+        // last *published* value so a cancelled task cannot suppress a later update.
+        if var previous {
+            previous.updatedAtMs = next.updatedAtMs
+            if previous == next { return nil }
+        }
+        return next
+    }
+}
+
 // MARK: - Deterministic Aggregator
 
 public enum DinggaoUsageMath {
@@ -464,6 +593,16 @@ public enum DinggaoUsageMath {
         heatmapWeeks: Int = 26,
         now: Date = Date()
     ) -> DinggaoUsageSummary {
+        var cache = UsageRequestCache()
+        return compute(usage: usage, work: work, quotas: quotas, origin: origin, range: range,
+                       breakdown: breakdown, heatmapWeeks: heatmapWeeks, now: now, cache: &cache)
+    }
+
+    fileprivate static func compute(
+        usage: PanelValue, work: PanelValue, quotas: PanelValue, origin: DinggaoUsageOriginFilter,
+        range: DinggaoUsageRange, breakdown: DinggaoUsageBreakdownMode,
+        heatmapWeeks: Int, now: Date, cache: inout UsageRequestCache
+    ) -> DinggaoUsageSummary {
         let hasData = usage != .null && (!usage["daily"].list.isEmpty || !usage["heatmap"].list.isEmpty)
         let todayStr = usage["today"].string
         let updatedAtMs = usage["updatedAt"].double
@@ -485,11 +624,9 @@ public enum DinggaoUsageMath {
 
         // 2. Live active sessions from `work` + per-session live rates
         let sessionRates = live["sessionRates"]
-        let requests = UsageRequest.decode(usage, work: work, origin: .all)
-        var origins: [String: String] = [:]
-        for row in requests ?? [] { origins[row.session] = row.origin }
+        let requests = cache.list(usage: usage, work: work, origin: origin)
         let (liveAgents, waitingCount, idleNote) = buildLiveAgents(
-            origins: origins,
+            origins: cache.origins,
             work: work,
             sessionRates: sessionRates,
             originFilter: origin,
@@ -502,14 +639,13 @@ public enum DinggaoUsageMath {
         // 4. Parse 30-day rows
         let allDays = usage["daily"].list
         let windowDays = Array(allDays.suffix(range.dayCount))
-
         var todayCindy: Int64 = 0
         var todayExt: Int64 = 0
         var todayTotals = DinggaoUsageTotals()
         if let todayDay = allDays.last {
             for e in todayDay["entries"].list {
                 let rawOrigin = e["origin"].string
-                let t = parseTotals(e)
+                let t = parseTotals(e, priceDate: usage["priceDate"].string)
                 if rawOrigin == "cindy" {
                     todayCindy += t.total
                 } else {
@@ -530,6 +666,8 @@ public enum DinggaoUsageMath {
 
         // Aggregate period totals, tool rows, model rows, and family totals
         var periodTotals = DinggaoUsageTotals()
+        var subagentTokens: Int64 = 0
+        var subagentRecoveredTokens: Int64 = 0
         var periodCindy: Int64 = 0
         var periodExt: Int64 = 0
         var distinctModels = Set<String>()
@@ -567,7 +705,7 @@ public enum DinggaoUsageMath {
 
             for e in dayObj["entries"].list {
                 let rawOrigin = e["origin"].string
-                let totals = parseTotals(e)
+                let totals = parseTotals(e, priceDate: usage["priceDate"].string)
                 let tok = totals.total
                 guard tok > 0 else { continue }
 
@@ -578,6 +716,11 @@ public enum DinggaoUsageMath {
                 }
                 guard originMatches(rawOrigin, filter: origin) else { continue }
 
+                if rawOrigin == "cindy" {
+                    let children = min(tok, int64Val(e["subagentTokens"]))
+                    subagentTokens += children
+                    subagentRecoveredTokens += min(children, int64Val(e["subagentRecoveredTokens"]))
+                }
                 let toolID = e["toolId"].string
                 let toolName = e["toolName"].string.isEmpty ? toolID : e["toolName"].string
                 let family = DinggaoUsageFamily.parse(e["family"].string)
@@ -699,78 +842,75 @@ public enum DinggaoUsageMath {
         })
         let liveModelNamesFromAgents = Set(liveAgents.map(\.model))
 
-        let breakdownRows: [DinggaoUsageBreakdownRow]
-        if breakdown == .tools {
-            breakdownRows = toolMap.map { toolID, ta in
-                let share = Double(ta.totals.total) * 100.0 / Double(grandTotal)
-                let peak = ta.byDay.max { $0.value < $1.value }
-                let rate = live["toolRates"][toolID].double ?? 0
-                let isActive = activeToolIDs.contains(toolID) || liveToolIDsFromAgents.contains(toolID) || rate > 0
-                let splits = ta.byModel.map { modelName, mt in
-                    DinggaoUsageSubSplit(
-                        id: "\(toolID)::\(modelName)",
-                        title: modelName,
-                        originTag: ta.isCindy ? "Cindy" : "外部",
-                        isCindy: ta.isCindy,
-                        totals: mt,
-                        sharePct: Double(mt.total) * 100.0 / Double(max(1, ta.totals.total))
-                    )
-                }.sorted { $0.totals.total > $1.totals.total }
-                return DinggaoUsageBreakdownRow(
-                    id: toolID,
-                    name: ta.name,
-                    family: ta.family,
+        // Both maps are already populated. Switching the picker or opening its sheet is now O(1).
+        let tools = toolMap.map { toolID, ta in
+            let share = Double(ta.totals.total) * 100.0 / Double(grandTotal)
+            let peak = ta.byDay.max { $0.value < $1.value }
+            let rate = live["toolRates"][toolID].double ?? 0
+            let isActive = activeToolIDs.contains(toolID) || liveToolIDsFromAgents.contains(toolID) || rate > 0
+            let splits = ta.byModel.map { modelName, mt in
+                DinggaoUsageSubSplit(
+                    id: "\(toolID)::\(modelName)",
+                    title: modelName,
                     originTag: ta.isCindy ? "Cindy" : "外部",
-                    isCindyOrigin: ta.isCindy,
-                    totals: ta.totals,
-                    todayTokens: ta.todayTokens,
-                    sharePct: share,
-                    secondaryCount: ta.byModel.count,
-                    isLiveActive: isActive,
-                    liveRatePerMin: rate,
-                    peakDayLabel: peak?.key ?? "",
-                    peakDayTokens: peak?.value ?? 0,
-                    subSplits: splits
+                    isCindy: ta.isCindy,
+                    totals: mt,
+                    sharePct: Double(mt.total) * 100.0 / Double(max(1, ta.totals.total))
                 )
             }.sorted { $0.totals.total > $1.totals.total }
-        } else {
-            breakdownRows = modelMap.map { modelName, ma in
-                let share = Double(ma.totals.total) * 100.0 / Double(grandTotal)
-                let peak = ma.byDay.max { $0.value < $1.value }
-                let rate = live["modelRates"][modelName].double ?? 0
-                let isActive = activeModels.contains(modelName) || liveModelNamesFromAgents.contains(modelName) || rate > 0
-                let originTag: String = {
-                    if ma.hasCindy && ma.hasExternal { return "全源" }
-                    return ma.hasCindy ? "Cindy" : "外部"
-                }()
-                let splits = ma.byTool.map { tid, item in
-                    DinggaoUsageSubSplit(
-                        id: "\(modelName)::\(tid)",
-                        title: item.isCindy ? "Cindy · \(item.name)" : item.name,
-                        originTag: item.isCindy ? "Cindy" : "外部",
-                        isCindy: item.isCindy,
-                        totals: item.totals,
-                        sharePct: Double(item.totals.total) * 100.0 / Double(max(1, ma.totals.total))
-                    )
-                }.sorted { $0.totals.total > $1.totals.total }
-                return DinggaoUsageBreakdownRow(
-                    id: "model::\(modelName)",
-                    name: modelName,
-                    family: ma.family,
-                    originTag: originTag,
-                    isCindyOrigin: ma.hasCindy,
-                    totals: ma.totals,
-                    todayTokens: ma.todayTokens,
-                    sharePct: share,
-                    secondaryCount: ma.byTool.count,
-                    isLiveActive: isActive,
-                    liveRatePerMin: rate,
-                    peakDayLabel: peak?.key ?? "",
-                    peakDayTokens: peak?.value ?? 0,
-                    subSplits: splits
+            return DinggaoUsageBreakdownRow(
+                id: toolID,
+                name: ta.name,
+                family: ta.family,
+                originTag: ta.isCindy ? "Cindy" : "外部",
+                isCindyOrigin: ta.isCindy,
+                totals: ta.totals,
+                todayTokens: ta.todayTokens,
+                sharePct: share,
+                secondaryCount: ta.byModel.count,
+                isLiveActive: isActive,
+                liveRatePerMin: rate,
+                peakDayLabel: peak?.key ?? "",
+                peakDayTokens: peak?.value ?? 0,
+                subSplits: splits
+            )
+        }.sorted { $0.totals.total > $1.totals.total }
+        let models = modelMap.map { modelName, ma in
+            let share = Double(ma.totals.total) * 100.0 / Double(grandTotal)
+            let peak = ma.byDay.max { $0.value < $1.value }
+            let rate = live["modelRates"][modelName].double ?? 0
+            let isActive = activeModels.contains(modelName) || liveModelNamesFromAgents.contains(modelName) || rate > 0
+            let originTag: String = {
+                if ma.hasCindy && ma.hasExternal { return "全源" }
+                return ma.hasCindy ? "Cindy" : "外部"
+            }()
+            let splits = ma.byTool.map { tid, item in
+                DinggaoUsageSubSplit(
+                    id: "\(modelName)::\(tid)",
+                    title: item.isCindy ? "Cindy · \(item.name)" : item.name,
+                    originTag: item.isCindy ? "Cindy" : "外部",
+                    isCindy: item.isCindy,
+                    totals: item.totals,
+                    sharePct: Double(item.totals.total) * 100.0 / Double(max(1, ma.totals.total))
                 )
             }.sorted { $0.totals.total > $1.totals.total }
-        }
+            return DinggaoUsageBreakdownRow(
+                id: "model::\(modelName)",
+                name: modelName,
+                family: ma.family,
+                originTag: originTag,
+                isCindyOrigin: ma.hasCindy,
+                totals: ma.totals,
+                todayTokens: ma.todayTokens,
+                sharePct: share,
+                secondaryCount: ma.byTool.count,
+                isLiveActive: isActive,
+                liveRatePerMin: rate,
+                peakDayLabel: peak?.key ?? "",
+                peakDayTokens: peak?.value ?? 0,
+                subSplits: splits
+            )
+        }.sorted { $0.totals.total > $1.totals.total }
 
         let familyShares: [DinggaoUsageFamilyShare] = DinggaoUsageFamily.allCases.compactMap { fam in
             guard let v = familyTotals[fam], v > 0 else { return nil }
@@ -821,15 +961,15 @@ public enum DinggaoUsageMath {
             }
             return periodAvg
         }()
-        let maxBreakdownSharePct = max(1.0, breakdownRows.map(\.sharePct).max() ?? 100.0)
 
         return DinggaoUsageSummary(
-            requestsToday: requests?.filter { origin == .all || $0.origin == origin.rawValue },
+            requestList: requests,
             hasData: hasData,
             updatedAtMs: updatedAtMs,
             todayStr: todayStr,
             burnRatePerMin: burnRate,
             peakRatePerMin60m: peakRate,
+            quotaCycles: quotaCycles(usage),
             lastHourTokens: lastHourTokens,
             lastHourCacheHitPct: lastHourCacheHit,
             sparkline60m: sparkline,
@@ -842,6 +982,8 @@ public enum DinggaoUsageMath {
             todayExternal: todayExt,
             todayTotals: todayTotals,
             periodTotals: periodTotals,
+            subagentTokens: subagentTokens,
+            subagentRecoveredTokens: subagentRecoveredTokens,
             periodCindy: periodCindy,
             periodExternal: periodExt,
             periodDailyAverage: periodAvg,
@@ -856,15 +998,14 @@ public enum DinggaoUsageMath {
             barActiveBuckets: barActiveBuckets,
             isHourlyBars: isHourly,
             heatmapCells: heatmapCells,
-            breakdownRows: breakdownRows,
-            maxBreakdownSharePct: maxBreakdownSharePct,
+            tools: tools, models: models, breakdown: breakdown,
             familyShares: familyShares,
             sources: sources
         )
     }
 
-    private static func parseTotals(_ e: PanelValue) -> DinggaoUsageTotals {
-        DinggaoUsageTotals(
+    private static func parseTotals(_ e: PanelValue, priceDate: String) -> DinggaoUsageTotals {
+        var totals = DinggaoUsageTotals(
             input: int64Val(e["input"]),
             output: int64Val(e["output"]),
             cacheRead: int64Val(e["cacheRead"]),
@@ -872,6 +1013,9 @@ public enum DinggaoUsageMath {
             turns: int64Val(e["turns"]),
             costUsd: e["costUsd"].double ?? 0
         )
+        totals.priceDate = priceDate
+        totals.estimate = UsageEstimate(e["estimateUsd"])
+        return totals
     }
 
     private static func buildLiveAgents(
@@ -1007,6 +1151,42 @@ public enum DinggaoUsageMath {
         normalizeModelLabel(raw)
     }
 
+    private static func quotaCycles(_ usage: PanelValue) -> [DinggaoQuotaCycle] {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(secondsFromGMT: usage["timezoneOffsetSec"].int())
+        format.dateFormat = "MM/dd HH:mm"
+        let clock = DateFormatter()
+        clock.locale = format.locale
+        clock.timeZone = format.timeZone
+        clock.dateFormat = "HH:mm:ss"
+        let day = DateFormatter()
+        day.locale = format.locale
+        day.timeZone = format.timeZone
+        day.dateFormat = "yyyy-MM-dd"
+        let today = usage["today"].string
+        return usage["quotaCycles"].list.compactMap { row in
+            let seconds = row["windowSec"].int()
+            let provider = row["provider"].string
+            guard !provider.isEmpty, seconds == 18_000 || seconds == 604_800,
+                  let pct = row["usedPct"].double, (0...100).contains(pct) else { return nil }
+            let reset = row["resetsAt"].double.map { format.string(from: Date(timeIntervalSince1970: $0 / 1000)) }
+            let sync = row["quotaUpdatedAt"].double.flatMap { ms -> String? in
+                guard ms.isFinite, ms > 0 else { return nil }
+                let date = Date(timeIntervalSince1970: ms / 1000)
+                return (day.string(from: date) == today ? clock : format).string(from: date)
+            }
+            return DinggaoQuotaCycle(
+                provider: provider, seconds: seconds, remainingPercent: 100 - pct,
+                syncLabel: sync ?? "—", resetLabel: reset ?? "",
+                usedTokens: row["usedTokens"].double.flatMap(Int64.init(exactly:)),
+                estimate: UsageEstimate(row["estimateUsd"]),
+                remainingTokens: row["remainingTokens"].double.flatMap(Int64.init(exactly:)),
+                remainingUsd: row["remainingUsd"].double
+            )
+        }
+    }
+
     private static func findTightestQuota(quotas: PanelValue, now: Date) -> DinggaoUsageTightestQuota? {
         var best: DinggaoUsageTightestQuota?
         for provider in quotas["providers"].list {
@@ -1112,5 +1292,19 @@ public enum DinggaoUsageMath {
         let sysWeekday = calendar.component(.weekday, from: date) // 1=Sun, 2=Mon..7=Sat
         let monZero = (sysWeekday + 5) % 7
         return (m, monZero)
+    }
+}
+
+/// Monotonic timestamps in seconds, displayed as elapsed milliseconds.
+public struct UsageResizeSample: Equatable, Sendable {
+    public let expanded: Bool
+    public let layout: Double
+    public let total: Double
+
+    public init?(expanded: Bool, start: Double, layoutEnd: Double, idle: Double) {
+        guard start.isFinite, layoutEnd >= start, idle >= layoutEnd, idle.isFinite else { return nil }
+        self.expanded = expanded
+        layout = (layoutEnd - start) * 1000
+        total = (idle - start) * 1000
     }
 }

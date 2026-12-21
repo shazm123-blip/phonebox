@@ -50,19 +50,19 @@ enum DinggaoUsagePalette {
         let clamped = min(4, max(0, level))
         if stage.isDark {
             switch clamped {
-            case 0: return Color(panelHex: "121722")
-            case 1: return Color(panelHex: "0E3349")
-            case 2: return Color(panelHex: "11587D")
-            case 3: return Color(panelHex: "1E88BE")
-            default: return stage.increasedContrast ? Color(panelHex: "7DD3FC") : Color(panelHex: "38BDF8")
+            case 0: return Color(panelHex: "232D3E")
+            case 1: return Color(panelHex: "155079")
+            case 2: return Color(panelHex: "147EB2")
+            case 3: return Color(panelHex: "22ADE4")
+            default: return stage.increasedContrast ? Color(panelHex: "B2F1FF") : Color(panelHex: "74DEFF")
             }
         } else {
             switch clamped {
-            case 0: return Color(panelHex: "EBEEF4")
-            case 1: return Color(panelHex: "BFDBFE")
-            case 2: return Color(panelHex: "60A5FA")
-            case 3: return Color(panelHex: "3B82F6")
-            default: return Color(panelHex: "1D4ED8")
+            case 0: return Color(panelHex: "E4E9F0")
+            case 1: return Color(panelHex: "ACD7FF")
+            case 2: return Color(panelHex: "569EEB")
+            case 3: return Color(panelHex: "216CD1")
+            default: return Color(panelHex: "123D94")
             }
         }
     }
@@ -436,64 +436,31 @@ struct DinggaoUsageHeatmapView: View {
     var body: some View {
         let cols = weekColumns
         GeometryReader { geo in
-            let leftW: CGFloat = 20
-            let topH: CGFloat = 16
+            let roomy = geo.size.height >= 116
+            let leftW: CGFloat = roomy ? 32 : 20
+            let topH: CGFloat = roomy ? 19 : 16
             let weeks = max(1, cols.count)
             let availW = max(1, geo.size.width - leftW)
             let availH = max(1, geo.size.height - topH)
-            let gapY: CGFloat = availH < 70 ? 2 : 2.8
-            let maxCellFromH = (availH - 6 * gapY) / 7.0
-            let maxCellFromW = (availW - CGFloat(max(0, weeks - 1)) * 2.5) / CGFloat(weeks)
-            let cellSize = max(2, min(13.0, min(maxCellFromH, maxCellFromW)))
-            let cellWidth = min(28, max(cellSize, maxCellFromW))
-            let gapX: CGFloat = weeks > 1 ? min(4, max(1.8, (availW - CGFloat(weeks) * cellWidth) / CGFloat(weeks - 1))) : 0
+            let gapY: CGFloat = roomy ? 3 : 2
+            let maxCellFromH = (availH - 6 * gapY) / 7
+            let maxCellFromW = (availW - CGFloat(weeks - 1) * 2.5) / CGFloat(weeks)
+            let cellSize = max(2, min(20, maxCellFromH, maxCellFromW))
+            let cellWidth = max(2, min(roomy ? cellSize + 1 : 24, maxCellFromW))
+            let gapX = weeks > 1 ? min(8, max(2.5, (availW - CGFloat(weeks) * cellWidth) / CGFloat(weeks - 1))) : 0
             let stepX = cellWidth + gapX
             let stepY = cellSize + gapY
-
-            Canvas { context, _ in
-                // Month labels (first week where month changes, avoiding tight collisions)
-                var lastMonth = -1
-                var lastLabelX: CGFloat = -40
-                for (wi, col) in cols.enumerated() {
-                    guard let sample = col.compactMap({ $0 }).first else { continue }
-                    if sample.month != lastMonth {
-                        let x = min(geo.size.width - 28, leftW + CGFloat(wi) * stepX)
-                        if x - lastLabelX >= 34 {
-                            let label = Text("\(sample.month)月")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(stage.inkTertiary)
-                            context.draw(context.resolve(label), at: CGPoint(x: x, y: 6), anchor: .leading)
-                            lastLabelX = x
-                        }
-                        lastMonth = sample.month
-                    }
-                }
-
-                // Weekday ticks (Mon / Wed / Fri)
-                for (di, text) in [(0, "一"), (2, "三"), (4, "五")] {
-                    let y = topH + CGFloat(di) * stepY + cellSize * 0.5
-                    let label = Text(text)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(stage.inkTertiary)
-                    context.draw(context.resolve(label), at: CGPoint(x: 0, y: y), anchor: .leading)
-                }
-
-                // Heatmap cells
-                let corner = min(2.6, cellSize * 0.22)
-                for (wi, col) in cols.enumerated() {
-                    for di in 0..<7 {
-                        guard let cell = col[di] else { continue }
-                        let x = leftW + CGFloat(wi) * stepX
-                        let y = topH + CGFloat(di) * stepY
-                        let rect = CGRect(x: x, y: y, width: cellWidth, height: cellSize)
-                        let path = Path(roundedRect: rect, cornerRadius: corner)
-                        context.fill(path, with: .color(DinggaoUsagePalette.heatmapColor(level: cell.level, in: stage)))
-                        if selectedCell?.id == cell.id {
-                            context.stroke(path, with: .color(stage.focalAccent), lineWidth: 1.5)
-                        } else if cell.isToday {
-                            context.stroke(path, with: .color(stage.inkPrimary), lineWidth: 1.2)
-                        }
-                    }
+            HeatmapGrid(cols: cols, roomy: roomy, leftW: leftW, topH: topH, stepX: stepX,
+                        stepY: stepY, cellSize: cellSize, cellWidth: cellWidth, stage: stage)
+            .equatable()
+            .overlay(alignment: .topLeading) {
+                if let hit = selectedCell, (0..<7).contains(hit.weekday),
+                   let wi = cols.firstIndex(where: { $0[hit.weekday]?.id == hit.id }) {
+                    RoundedRectangle(cornerRadius: min(2.6, cellSize * 0.22))
+                        .stroke(stage.inkPrimary, lineWidth: 2.5)
+                        .frame(width: cellWidth, height: cellSize)
+                        .offset(x: leftW + CGFloat(wi) * stepX, y: topH + CGFloat(hit.weekday) * stepY)
+                        .allowsHitTesting(false)
                 }
             }
             .contentShape(Rectangle())
@@ -508,8 +475,8 @@ struct DinggaoUsageHeatmapView: View {
                         } else if abs(value.translation.width) > 6 || abs(value.translation.height) > 6 {
                             didMoveDuringDrag = true
                         }
-                        let wi = Int(floor((value.location.x - leftW) / max(1, stepX)))
-                        let di = Int(floor((value.location.y - topH) / max(1, stepY)))
+                        let wi = Int(floor((value.location.x - leftW + gapX / 2) / max(1, stepX)))
+                        let di = Int(floor((value.location.y - topH + gapY / 2) / max(1, stepY)))
                         if cols.indices.contains(wi), (0..<7).contains(di), let hit = cols[wi][di] {
                             if selectedCell?.id != hit.id { selectedCell = hit }
                         }
@@ -538,5 +505,68 @@ struct DinggaoUsageHeatmapView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("AI 活跃热力图")
         .accessibilityValue("近 \(cols.count) 周共 \(cells.filter { $0.tokens > 0 }.count) 个活跃日")
+    }
+}
+
+// Selection moves independently of the cells, month labels and weekday labels.
+private struct HeatmapGrid: View, Equatable {
+    let cols: [[DinggaoUsageHeatmapCell?]]
+    let roomy: Bool
+    let leftW, topH, stepX, stepY, cellSize, cellWidth: CGFloat
+    let stage: DinggaoStage
+
+    var body: some View {
+        let weekLabels = ["一", "二", "三", "四", "五", "六", "日"]
+
+        let colors = (0...4).map { DinggaoUsagePalette.heatmapColor(level: $0, in: stage) }
+        return Canvas { context, size in
+            // Month labels (first week where month changes, avoiding tight collisions)
+            var lastMonth = -1
+            var lastLabelX: CGFloat = -40
+            for (wi, col) in cols.enumerated() {
+                guard let sample = col.lazy.compactMap({ $0 }).first else { continue }
+                if sample.month != lastMonth {
+                    let x = min(size.width - 31, leftW + CGFloat(wi) * stepX)
+                    if x - lastLabelX >= 34 {
+                        let label = Text("\(sample.month)月")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(stage.inkSecondary)
+                        context.draw(context.resolve(label), at: CGPoint(x: x, y: topH / 2 - 1), anchor: .leading)
+                        lastLabelX = x
+                    }
+                    lastMonth = sample.month
+                }
+            }
+
+            for di in 0..<7 {
+                if !roomy && ![0, 3, 5].contains(di) { continue }
+                let y = topH + CGFloat(di) * stepY + cellSize * 0.5
+                let label = Text((roomy ? "周" : "") + weekLabels[di])
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(stage.inkSecondary)
+                context.draw(context.resolve(label), at: CGPoint(x: 0, y: y), anchor: .leading)
+            }
+
+            // Batch cells of the same intensity into a single fill.
+            let corner = min(2.6, cellSize * 0.22)
+            var paths = Array(repeating: Path(), count: colors.count)
+            var today: CGRect?
+            for (wi, col) in cols.enumerated() {
+                for di in 0..<7 {
+                    guard let cell = col[di] else { continue }
+                    let x = leftW + CGFloat(wi) * stepX
+                    let y = topH + CGFloat(di) * stepY
+                    let rect = CGRect(x: x, y: y, width: cellWidth, height: cellSize)
+                    paths[min(4, max(0, cell.level))].addRoundedRect(
+                        in: rect, cornerSize: CGSize(width: corner, height: corner))
+                    if cell.isToday { today = rect }
+                }
+            }
+            for level in paths.indices { context.fill(paths[level], with: .color(colors[level])) }
+            if let today {
+                context.stroke(Path(roundedRect: today, cornerRadius: corner),
+                               with: .color(stage.inkPrimary), lineWidth: 1.6)
+            }
+        }
     }
 }

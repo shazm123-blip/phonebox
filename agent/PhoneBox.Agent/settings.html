@@ -1396,6 +1396,7 @@ body.solo #general > h2, body.solo #general > .lead { display: none; }
 
       <div class="card" data-area="ai">
         <h3 data-i18n="s.quotas.title">AI quotas &amp; CodexBar</h3>
+        <a class="btn" id="aiPriceLink" href="/ai-prices" target="_blank" rel="noopener" style="display:none;margin-bottom:12px">AI 模型价目表 ↗</a>
         <p class="hint" style="margin:0 0 12px" data-i18n="s.quotas.lead">Choose which AI coding services to track and show on the panel, and configure rotation.</p>
         <div class="field"><label data-i18n="s.quotas.tracked">Tracked AI services</label>
           <div class="opts">
@@ -6593,6 +6594,8 @@ async function loadInfo() {
     $('computerTimeCard').hidden = osName !== 'windows'; // recording is Windows only for now
     $('followComputerLockOption').style.display = osName === 'macos' ? '' : 'none';
     $('bridgeCard').style.display = osName === 'macos' ? '' : 'none';
+    $('aiPriceLink').style.display = osName === 'macos' ? 'inline-flex' : 'none';
+    $('aiPriceLink').textContent = document.documentElement.lang.startsWith('zh') ? 'AI 模型价目表 ↗' : 'AI model prices ↗';
     $('computerNotificationsCard').style.display = osName === 'linux' ? '' : 'none';
     refreshIndexStatus(); // the index offers only the settings this system has, so it follows those three lines
     // Platform detection can hide the open card or make the requested card available.

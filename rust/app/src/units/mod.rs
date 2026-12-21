@@ -142,6 +142,8 @@ pub fn router(u: AppUnits) -> Router {
         .route("/api/work/conversation", get(pb_ai::get_work_conversation))
         .route("/api/quotas", get(pb_ai::get_quotas))
         .route("/api/ai-usage", get(pb_ai::get_ai_usage))
+        .route("/ai-prices", get(pb_ai::price_editor))
+        .route("/api/settings/ai-prices", get(pb_ai::get_prices).put(pb_ai::put_prices))
         .route("/api/github-stars", get(pb_ai::get_github_stars))
         .route("/api/approvals", get(pb_ai::get_approvals))
         .route("/api/approvals/{id}", post(pb_ai::post_approval_decide))

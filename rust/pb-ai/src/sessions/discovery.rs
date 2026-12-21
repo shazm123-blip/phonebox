@@ -65,17 +65,23 @@ pub(super) fn cindy_key(home: &Path, root: &Path) -> String {
 }
 
 pub(crate) fn cindy_codex_roots(home: &Path) -> Vec<PathBuf> {
+    cindy_codex_log_dirs(home, &["sessions"])
+}
+
+pub(crate) fn cindy_codex_log_dirs(home: &Path, dirs: &[&str]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(global) = directory(home, GLOBAL) {
-        roots.extend(directory(&global, "codex-home/sessions"));
+        if let Some(root) = directory(&global, "codex-home") {
+            roots.extend(dirs.iter().filter_map(|dir| directory(&root, dir)));
+        }
         if let Some(accounts) = directory(&global, "codex-accounts") {
             for account in subdirs(&accounts, "") {
-                roots.extend(directory(&account, "sessions"));
+                roots.extend(dirs.iter().filter_map(|dir| directory(&account, dir)));
             }
         }
     }
     for account in subdirs(home, ".codex-cindy-") {
-        roots.extend(directory(&account, "sessions"));
+        roots.extend(dirs.iter().filter_map(|dir| directory(&account, dir)));
     }
     roots
 }
