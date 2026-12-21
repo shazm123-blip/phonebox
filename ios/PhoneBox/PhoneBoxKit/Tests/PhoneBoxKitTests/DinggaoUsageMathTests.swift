@@ -135,6 +135,32 @@ final class DinggaoUsageMathTests: XCTestCase {
         XCTAssertEqual(summary.quotaCycles.map(\.syncLabel), ["06:57:33", "12/26 06:57", "—"])
     }
 
+    func testExcludedReviewTokensDoNotMaskOtherMissingPrices() throws {
+        let usage = PanelValue.parse(Data("""
+        {"quotaCycles":[
+            {"provider":"Codex","windowSec":604800,"usedPct":50,"usedTokens":110,
+             "estimateUsd":{"pricedTokens":100,"excludedTokens":10,"input":1.5},
+             "remainingTokens":110,"remainingUsd":1.5}
+         ],"daily":[{"day":"2026-12-21","entries":[
+            {"origin":"cindy","model":"GPT","input":100,"estimateUsd":{"pricedTokens":100,"input":1.5}},
+            {"origin":"cindy","model":"Codex Auto Review","input":10,"subagentTokens":10,"estimateUsd":{"excludedTokens":10}},
+            {"origin":"external","model":"Unknown","input":5}
+         ]}],"requestsToday":[{"session":"review","time":10,"input":10,"origin":"cindy","priceExcluded":true}]}
+        """.utf8))
+        func view(_ origin: DinggaoUsageOriginFilter) -> DinggaoUsageSummary {
+            DinggaoUsageMath.compute(usage: usage, work: .null, quotas: .null, origin: origin, range: .today, breakdown: .models)
+        }
+        let cindy = view(.cindy)
+        XCTAssertEqual(cindy.periodTotals.total, 110)
+        XCTAssertEqual(cindy.subagentTokens, 10)
+        XCTAssertEqual(cindy.periodTotals.estimate.label(tokens: 110), "≈$1.50")
+        XCTAssertEqual(cindy.quotaCycles.first?.remainingPriceLabel, "$1.50")
+        XCTAssertEqual(cindy.requestsToday?.first?.estimateLabel, "不计价")
+        let all = view(.all).periodTotals
+        XCTAssertEqual(all.estimate.unpricedTokens(in: all.total), 5)
+        XCTAssertEqual(all.estimate.label(tokens: all.total), "部分 $1.50")
+    }
+
     func testEstimatesAreFilteredAndNeverMixedWithSDKCharges() {
         let usage = PanelValue.parse(Data("""
         {"timezoneOffsetSec":28800,"quotaCycles":[

@@ -30,6 +30,8 @@ impl TierCounts {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Estimate {
     priced_tokens: i64,
+    // Excluded usage remains in token counts but is outside price coverage.
+    pub(super) excluded_tokens: i64,
     input: f64,
     output: f64,
     cache_read: f64,
@@ -39,6 +41,7 @@ pub(super) struct Estimate {
 impl Estimate {
     pub(super) fn add(&mut self, rhs: &Self) {
         self.priced_tokens = self.priced_tokens.saturating_add(rhs.priced_tokens);
+        self.excluded_tokens = self.excluded_tokens.saturating_add(rhs.excluded_tokens);
         self.input += rhs.input;
         self.output += rhs.output;
         self.cache_read += rhs.cache_read;
@@ -67,7 +70,15 @@ impl TokenTotals {
     pub(super) fn estimate(&self, model: &str, book: &PriceBook) -> Estimate {
         let name = model.strip_suffix("[1m]").unwrap_or(model).trim();
         let Some(row) = book.find(name) else {
-            return Estimate::default();
+            // A configured rate always wins, even for the Codex auto-review alias.
+            return Estimate {
+                excluded_tokens: if name.eq_ignore_ascii_case("Codex Auto Review") {
+                    self.total()
+                } else {
+                    0
+                },
+                ..Estimate::default()
+            };
         };
         let standard = row.standard.values();
         let extended = row.long.as_ref().unwrap_or(&row.standard).values();
@@ -85,6 +96,7 @@ impl TokenTotals {
         }
         Estimate {
             priced_tokens: self.total(),
+            excluded_tokens: 0,
             input: amounts[0],
             output: amounts[1],
             cache_read: amounts[2],

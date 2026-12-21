@@ -306,7 +306,7 @@ private struct RequestContents: View, Equatable {
         let hit = conversation.hit.map(DinggaoUsageFormat.percent) ?? "—"
         let turn = row.turnDuration != nil || !row.turnStatus.isEmpty
         return VStack(alignment: .leading, spacing: 7) {
-            Text("\(row.origin == "cindy" ? "Cindy" : "外部") · \(row.tool) · \(row.title) · \(row.model)　API \(row.estimateUsd.map { String(format: "≈$%.4f", $0) } ?? "未定价")")
+            Text("\(row.origin == "cindy" ? "Cindy" : "外部") · \(row.tool) · \(row.title) · \(row.model)　API \(row.estimateLabel)")
                 .fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
             Text("本次状态 \(Self.status(row.status))　耗时 \(Self.seconds(row.duration, estimated: row.estimated))　首 Token \(Self.seconds(row.first))　输出 \(row.speed.map { String(format: "%.1f tok/s", $0) } ?? "—")　缓存写入 \(Self.count(row.cacheWrite))")
             if turn {

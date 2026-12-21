@@ -1680,8 +1680,9 @@ private struct UsagePriceRows: View {
             InfoRow("缓存读取", value: DinggaoUsageFormat.usd(price.cacheRead))
             InfoRow("缓存写入", value: DinggaoUsageFormat.usd(price.cacheWrite))
         }
-        if totals.total > price.pricedTokens {
-            InfoRow("未计价 Token", value: DinggaoUsageFormat.tokens(totals.total - price.pricedTokens))
+        let unpriced = price.unpricedTokens(in: totals.total)
+        if unpriced > 0 {
+            InfoRow("未计价 Token", value: DinggaoUsageFormat.tokens(unpriced))
         }
         if !totals.priceDate.isEmpty { InfoRow("Mac 价目表日期", value: totals.priceDate) }
         Text("按 Mac 后台的模型价目表估算。按单次请求判断长上下文，仅有日汇总的部分按基础价估算。未计入订阅、折扣和工具费用。")

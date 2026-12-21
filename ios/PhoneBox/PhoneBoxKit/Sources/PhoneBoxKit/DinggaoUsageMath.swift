@@ -117,10 +117,16 @@ public enum DinggaoUsageFamily: String, CaseIterable, Equatable, Sendable, Hasha
 /// Standard API price estimate, kept independent of recorded SDK charges.
 public struct UsageEstimate: Equatable, Sendable {
     public private(set) var pricedTokens: Int64 = 0
+    public private(set) var excludedTokens: Int64 = 0
+
+    public func unpricedTokens(in tokens: Int64) -> Int64 {
+        max(0, tokens - pricedTokens - excludedTokens)
+    }
     public private(set) var input = 0.0, output = 0.0, cacheRead = 0.0, cacheWrite = 0.0
     public var total: Double { input + output + cacheRead + cacheWrite }
 
     init(_ value: PanelValue = .null) {
+        excludedTokens = Int64(exactly: value["excludedTokens"].double ?? 0) ?? 0
         pricedTokens = Int64(exactly: value["pricedTokens"].double ?? 0) ?? 0
         input = value["input"].double ?? 0
         output = value["output"].double ?? 0
@@ -130,6 +136,7 @@ public struct UsageEstimate: Equatable, Sendable {
 
     mutating func add(_ other: Self) {
         pricedTokens += other.pricedTokens
+        excludedTokens += other.excludedTokens
         input += other.input
         output += other.output
         cacheRead += other.cacheRead
@@ -138,9 +145,9 @@ public struct UsageEstimate: Equatable, Sendable {
 
     public func label(tokens: Int64) -> String {
         guard tokens > 0 else { return "$0.00" }
-        guard pricedTokens > 0 else { return "未定价" }
+        guard pricedTokens > 0 else { return excludedTokens >= tokens ? "不计价" : "未定价" }
         let dollars = DinggaoUsageFormat.usd(total)
-        if pricedTokens < tokens { return "部分 " + dollars }
+        if unpricedTokens(in: tokens) > 0 { return "部分 " + dollars }
         return dollars.hasPrefix("<") ? dollars : "≈" + dollars
     }
 }
@@ -169,9 +176,9 @@ public struct DinggaoQuotaCycle: Equatable, Sendable {
 
     public var remainingPriceLabel: String {
         guard let tokens = remainingTokens else { return "—" }
-        let partial = tokens > 0 && estimate.pricedTokens < (usedTokens ?? 0)
+        let partial = tokens > 0 && estimate.unpricedTokens(in: usedTokens ?? 0) > 0
         let dollars = remainingUsd.map { (partial ? "部分 " : "") + DinggaoUsageFormat.usd($0) }
-        return dollars ?? "未定价"
+        return dollars ?? (partial ? "未定价" : "不计价")
     }
 
     public var remainingLabel: String {

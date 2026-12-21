@@ -46,6 +46,7 @@ pub(super) fn request_rows(
             .or_insert_with(|| hex::encode(&Sha256::digest(sid.as_bytes())[..10]));
         let t = &row.totals;
         let d = &row.detail;
+        let estimate = t.estimate(&row.model, book);
         let n = ordinals.entry((sid, row.ts_ms)).or_insert(0);
         *n += 1;
         let mut value = json!({
@@ -55,7 +56,8 @@ pub(super) fn request_rows(
             "durationMs":d.duration, "firstMs":d.first, "status":d.status,
             "estimated":d.estimated.then_some(true),
             "subagent":subagent.then_some(true),
-            "estimateUsd":t.estimate(&row.model,book).total(),
+            "estimateUsd":estimate.total(),
+            "priceExcluded":(estimate.excluded_tokens > 0).then_some(true),
             "turnDurationMs":d.turn_duration, "turnFirstMs":d.turn_first, "turnStatus":d.turn_status,
         });
         value.as_object_mut().unwrap().retain(|_, v| !v.is_null());

@@ -2198,6 +2198,43 @@ mod tests {
     }
 
     #[test]
+    fn unpriced_codex_reviews_are_excluded_from_coverage_but_not_usage() {
+        let home = TempHome::new("review-price");
+        let root = home.0.join("Library/Application Support/CindyGlobal");
+        write_file(
+            &root.join("codex-home/sessions/review.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"review","source":{"subagent":{"review":{}}}}}
+{"type":"turn_context","payload":{"model":"codex-auto-review"}}
+{"type":"event_msg","timestamp":"2026-12-13T12:29:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"output_tokens":0}}}}
+"#,
+        );
+        let mon = UsageMonitor::with_home(home.0.clone(), Some(home.0.join("cache.json")));
+        let now = parse_iso_ms(NOW).unwrap();
+        let providers = [serde_json::from_value(json!({
+            "id":"codex","name":"Codex","plan":"","source":"local",
+            "limits":[{"label":"Weekly","windowSec":604800,"resetsAt":now+86400000,"percent":50.,"severity":"normal"}]
+        })).unwrap()];
+        let snap = mon.response_with_quotas(now, &providers);
+        let row = &snap["daily"].as_array().unwrap().last().unwrap()["entries"][0];
+        assert_eq!(row["subagentTokens"], 100000);
+        assert_eq!(row["estimateUsd"]["excludedTokens"], 100000);
+        assert_eq!(snap["requestsToday"][0]["priceExcluded"], true);
+        assert!(snap["requestsToday"][0]["estimateUsd"].is_null());
+        let cycle = &snap["quotaCycles"][0];
+        assert_eq!(cycle["usedTokens"], 100000);
+        assert_eq!(cycle["estimateUsd"]["pricedTokens"], 0);
+        assert_eq!(cycle["estimateUsd"]["excludedTokens"], 100000);
+        assert!(cycle["remainingUsd"].is_null());
+        let mut book = mon.price_settings();
+        book["book"]["models"][0]["name"] = json!("Codex Auto Review");
+        mon.save_prices(&book).unwrap();
+        let priced = mon.response_with_quotas(now, &providers);
+        assert_eq!(priced["quotaCycles"][0]["estimateUsd"]["excludedTokens"], 0);
+        assert_eq!(priced["requestsToday"][0]["estimateUsd"], 0.8);
+        assert!(priced["requestsToday"][0]["priceExcluded"].is_null());
+    }
+
+    #[test]
     fn price_changes_revalue_requests_and_reject_bad_or_stale_edits() {
         let home = TempHome::new("prices");
         let cache = home.0.join("cache.json");

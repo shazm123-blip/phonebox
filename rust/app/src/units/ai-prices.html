@@ -193,7 +193,7 @@ async function sync(save){
 window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=''}};
 sync(false);
 fetch('/api/ai-usage').then(r=>r.json()).then(data=>{
-  observed=[...new Set(data.daily.flatMap(day=>day.entries.map(e=>e.model.replace(/\[1m\]$/i,'').trim())))];
+  observed=[...new Set(data.daily.flatMap(day=>day.entries.filter(e=>!e.estimateUsd?.excludedTokens).map(e=>e.model.replace(/\[1m\]$/i,'').trim())))];
   render();
 }).catch(()=>{});
 </script>

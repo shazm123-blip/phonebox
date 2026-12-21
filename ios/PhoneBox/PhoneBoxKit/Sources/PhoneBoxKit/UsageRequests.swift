@@ -9,6 +9,10 @@ public struct UsageRequest: Identifiable, Equatable, Sendable {
     public let status, turnStatus: String
     public let estimated: Bool
     public let estimateUsd: Double?
+    public let priceExcluded: Bool
+    public var estimateLabel: String {
+        estimateUsd.map { String(format: "≈$%.4f", $0) } ?? (priceExcluded ? "不计价" : "未定价")
+    }
 
     public var isSlow: Bool { (duration ?? 0) >= 15 }
     public var isZero: Bool { cacheRead == 0 && hit != nil }
@@ -91,7 +95,7 @@ public struct UsageRequest: Identifiable, Equatable, Sendable {
                 duration: seconds("durationMs"), first: seconds("firstMs"),
                 turnDuration: seconds("turnDurationMs"), turnFirst: seconds("turnFirstMs"),
                 status: row["status"].string, turnStatus: row["turnStatus"].string, estimated: row["estimated"].bool(),
-                estimateUsd: row["estimateUsd"].double
+                estimateUsd: row["estimateUsd"].double, priceExcluded: row["priceExcluded"].bool()
             )
         }
     }
