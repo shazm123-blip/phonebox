@@ -207,12 +207,12 @@ struct AIUsageCard: View {
 
             UsageLandscapeDetail(
                 size: size, expansion: expansion,
-                bars: UsageInspector(reset: timeRange) { dashboardBars(summary, selection: $0) }.id(originFilter),
-                heatmap: UsageInspector(reset: timeRange) {
+                bars: UsageInspector(reset: timeRange, origin: originFilter) { dashboardBars(summary, selection: $0) },
+                heatmap: UsageInspector(reset: timeRange, origin: originFilter) {
                     heatmapCard(summary: summary, weeks: 26, compact: true, selection: $0)
-                }.id(originFilter),
+                },
                 breakdown: dashboardBreakdown(summary),
-                table: UsageRequestTable(requests: summary.requestList, expansion: expansion).id(originFilter)
+                table: UsageRequestTable(requests: summary.requestList, expansion: expansion, origin: originFilter)
             )
         }
     }
@@ -245,15 +245,15 @@ struct AIUsageCard: View {
             usageWindows(summary, compact: true)
             liveTelemetryStrip(summary: summary, compact: true)
 
-            UsageInspector(reset: timeRange) { dailyBarChartCard(summary: summary, compact: true, selection: $0) }.id(originFilter)
+            UsageInspector(reset: timeRange, origin: originFilter) { dailyBarChartCard(summary: summary, compact: true, selection: $0) }
                 .frame(height: min(214, max(168, size.height * 0.225)))
 
-            UsageInspector(reset: timeRange) { heatmapCard(summary: summary, weeks: 31, compact: true, selection: $0) }.id(originFilter)
+            UsageInspector(reset: timeRange, origin: originFilter) { heatmapCard(summary: summary, weeks: 31, compact: true, selection: $0) }
                 .frame(height: 196)
 
             breakdownCard(summary: summary, compact: true)
                 .frame(height: 265)
-            UsageRequestTable(requests: summary.requestList, expansion: expansion).id(originFilter)
+            UsageRequestTable(requests: summary.requestList, expansion: expansion, origin: originFilter)
                 .modifier(RequestHeight(expansion: expansion, normal: max(350, size.height * 0.42)))
         }
     }
@@ -269,12 +269,12 @@ struct AIUsageCard: View {
             cacheStreakKPICard(summary: summary)
             usageWindows(summary, compact: true)
             liveTelemetryStrip(summary: summary, compact: true)
-            UsageInspector(reset: timeRange) { dailyBarChartCard(summary: summary, compact: true, selection: $0) }.id(originFilter)
+            UsageInspector(reset: timeRange, origin: originFilter) { dailyBarChartCard(summary: summary, compact: true, selection: $0) }
                 .frame(height: 240)
-            UsageInspector(reset: timeRange) { heatmapCard(summary: summary, weeks: 26, compact: true, selection: $0) }.id(originFilter)
+            UsageInspector(reset: timeRange, origin: originFilter) { heatmapCard(summary: summary, weeks: 26, compact: true, selection: $0) }
                 .frame(height: 196)
             breakdownCard(summary: summary, compact: true)
-            UsageRequestTable(requests: summary.requestList, expansion: expansion).id(originFilter)
+            UsageRequestTable(requests: summary.requestList, expansion: expansion, origin: originFilter)
                 .modifier(RequestHeight(expansion: expansion, normal: 440))
         }
     }
@@ -879,19 +879,74 @@ struct AIUsageCard: View {
 
     // MARK: - Provider quotas
 
-    private var quotaMenu: some View {
-        Menu {
-            Toggle("显示 Claude 与 Claude/GPT 额度", isOn: $showClaudeQuota)
-        } label: {
-            HStack(spacing: 5) {
-                Text("供应商")
-                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+    private struct QuotaRefreshButton: View {
+        @ObservedObject var feed: PanelFeed
+        let model: PanelModel
+        @State private var sending = false
+
+        var body: some View {
+            let busy = sending || feed.value["quotaRefreshing"].bool()
+            Button {
+                sending = true
+                model.send("quotas/refresh") { reply in
+                    sending = false
+                    if reply["ok"].bool() { model.show("已请求刷新额度") }
+                }
+            } label: {
+                Group {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise").font(.system(size: 14, weight: .semibold))
+                    }
+                }
+                .frame(width: 36, height: 32)
+                .contentShape(Rectangle())
             }
-            .foregroundColor(stage.accentPillForeground)
-            .frame(width: 107, alignment: .leading)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .disabled(busy)
+            .accessibilityLabel(busy ? "正在刷新额度" : "手动刷新额度")
         }
-        .accessibilityLabel("显示或隐藏 Claude 额度")
+    }
+
+    private var quotaMenu: some View {
+        HStack(spacing: 2) {
+            Menu {
+                Toggle("显示 Claude 与 Claude/GPT 额度", isOn: $showClaudeQuota)
+            } label: {
+                HStack(spacing: 5) {
+                    Text("供应商")
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                }
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("显示或隐藏 Claude 额度")
+            QuotaRefreshButton(feed: feed, model: model)
+        }
+        .foregroundColor(stage.accentPillForeground)
+        .frame(width: 107, alignment: .leading)
+    }
+
+    private func quotaSync(_ cycle: DinggaoQuotaCycle?, compact: Bool) -> some View {
+        // The snapshot can stop changing entirely while the connection is down.
+        TimelineView(.periodic(from: .now, by: 5)) { tick in
+            let stale = cycle?.isSyncOverdue(at: tick.date.addingTimeInterval(model.agentOffset)) == true
+            let time = cycle?.syncLabel ?? "—"
+            VStack(alignment: .leading, spacing: 1) {
+                Text(compact ? "额度同步 " + time : time)
+                    .panelFont(size: 12, weight: .medium)
+                    .lineLimit(1).minimumScaleFactor(0.76)
+                if stale {
+                    Label("同步超时", systemImage: "exclamationmark.triangle.fill")
+                        .labelStyle(.titleAndIcon)
+                        .panelFont(size: 10, weight: .semibold)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+            .foregroundColor(stale ? .orange : stage.inkSecondary)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("额度同步 " + time + (stale ? "，已超过三分钟未更新" : ""))
+        }
     }
 
     private func usageWindows(_ summary: DinggaoUsageSummary, compact: Bool) -> some View {
@@ -912,8 +967,7 @@ struct AIUsageCard: View {
                     HStack {
                         quotaProviderName(provider)
                         Spacer(minLength: 4)
-                        Text("额度同步 " + (cycles.first { $0.provider == provider }?.syncLabel ?? "—"))
-                            .panelFont(size: 12, weight: .medium)
+                        quotaSync(cycles.first { $0.provider == provider }, compact: true)
                     }
                     ForEach(cycles.filter { $0.provider == provider }, id: \.seconds) { cycle in
                         VStack(spacing: 3) {
@@ -941,13 +995,12 @@ struct AIUsageCard: View {
                     cycleColumns(title: "周额度剩余")
                 }
                 .panelFont(size: 12, weight: .semibold)
-                .frame(height: 21)
+                .frame(height: 32)
                 Rectangle().fill(stage.hairline).frame(height: 1)
                 ForEach(providers, id: \.self) { name in
                     HStack(spacing: 10) {
                         quotaProviderName(name).frame(width: 107, alignment: .leading)
-                        Text(cycles.first { $0.provider == name }?.syncLabel ?? "—")
-                            .panelFont(size: 12, weight: .medium)
+                        quotaSync(cycles.first { $0.provider == name }, compact: false)
                             .frame(width: 58, alignment: .leading)
                         cycleColumns(cycle: cycles.first { $0.provider == name && $0.seconds == 18_000 })
                         Divider()
@@ -2151,9 +2204,14 @@ private extension AIUsageCard {
 private struct UsageInspector<Value, Content: View>: View {
     @State private var selection: Value?
     let reset: DinggaoUsageRange
+    let origin: DinggaoUsageOriginFilter
     let content: (Binding<Value?>) -> Content
     var body: some View {
-        content($selection).onChange(of: reset) { _ in selection = nil }
+        // iPadOS 15 can create a cached IDView without a subgraph during page changes.
+        // Keep chart identity stable and reset only the transient inspection state.
+        content($selection)
+            .onChange(of: reset) { _ in selection = nil }
+            .onChange(of: origin) { _ in selection = nil }
     }
 }
 

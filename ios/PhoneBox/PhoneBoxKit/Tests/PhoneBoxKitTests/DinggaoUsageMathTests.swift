@@ -133,6 +133,11 @@ final class DinggaoUsageMathTests: XCTestCase {
                                                origin: .all, range: .today, breakdown: .models)
         XCTAssertEqual(summary.quotaCycles.filter { !$0.isClaudePool }.map(\.provider), ["Codex", "AG · Gemini"])
         XCTAssertEqual(summary.quotaCycles.map(\.syncLabel), ["06:57:33", "12/26 06:57", "—"])
+        let sync = Date(timeIntervalSince1970: 1_798_325_853)
+        XCTAssertFalse(summary.quotaCycles[0].isSyncOverdue(at: sync.addingTimeInterval(180)))
+        XCTAssertTrue(summary.quotaCycles[0].isSyncOverdue(at: sync.addingTimeInterval(181)))
+        XCTAssertTrue(summary.quotaCycles[1].isSyncOverdue(at: sync))
+        XCTAssertFalse(summary.quotaCycles[2].isSyncOverdue(at: sync))
     }
 
     func testExcludedReviewTokensDoNotMaskOtherMissingPrices() throws {

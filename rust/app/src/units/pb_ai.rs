@@ -107,6 +107,11 @@ pub async fn get_work_conversation(State(st): State<AiState>, req: Request) -> R
     json_resp(StatusCode::OK, &payload)
 }
 
+pub async fn post_quota_refresh(State(st): State<AiState>) -> Response {
+    st.quotas.on_manual_refresh();
+    json_resp(StatusCode::ACCEPTED, &json!({"ok": true}))
+}
+
 pub async fn get_quotas(State(st): State<AiState>) -> Response {
     let quotas = st.quotas.clone();
     let payload = tokio::task::spawn_blocking(move || quotas.api_response())
@@ -154,9 +159,13 @@ pub async fn put_prices(
 pub async fn get_ai_usage(State(st): State<AiState>) -> Response {
     let usage = st.usage.clone();
     let quotas = st.quotas.clone();
-    let payload = tokio::task::spawn_blocking(move || usage.with_quotas(&quotas.snapshot()))
-        .await
-        .unwrap_or_else(|_| json!({ "daily": [], "heatmap": [], "sources": [] }));
+    let payload = tokio::task::spawn_blocking(move || {
+        let mut payload = usage.with_quotas(&quotas.snapshot());
+        payload["quotaRefreshing"] = json!(quotas.refresh_pending());
+        payload
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "daily": [], "heatmap": [], "sources": [] }));
     json_resp(StatusCode::OK, &payload)
 }
 

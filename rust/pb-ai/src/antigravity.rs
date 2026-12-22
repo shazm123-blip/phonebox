@@ -6,7 +6,7 @@
 //!    `GetUserStatus`), supporting both HTTP and self-signed loopback HTTPS with dynamic port
 //!    discovery via `lsof`.
 //! 2. Non-interactive `agy -p /usage --output-format json --print-timeout 15s` CLI fallback with
-//!    early auth-prompt termination and 30-minute failure backoff.
+//!    early auth-prompt termination and capped retries shared with local RPC.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -38,11 +38,8 @@ const ANTIGRAVITY_PROCESS_NAMES: &[&str] = &[
 const MAX_ENDPOINTS: usize = 8;
 const MAX_CLI_STDOUT_BYTES: usize = 1 << 20;
 const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
-const CLI_RETRY_BACKOFF: Duration = Duration::from_secs(30 * 60);
-const CLI_MANUAL_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 const OK_TTL: Duration = Duration::from_secs(60);
-const ERROR_TTL: Duration = Duration::from_secs(30);
-const MAX_ABSENT_BACKOFF: Duration = Duration::from_secs(5 * 60);
+const RETRY_SECONDS: [u64; 4] = [30, 60, 120, 300];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AntigravityEndpoint {
@@ -89,9 +86,7 @@ pub struct AntigravityCliRead {
 pub struct AntigravityState {
     cached: Option<QuotaProvider>,
     next_refresh: Option<Instant>,
-    cli_failed_at: Option<Instant>,
-    needs_sign_in: bool,
-    absent_misses: u32,
+    retry_step: usize,
 }
 
 impl Default for AntigravityState {
@@ -105,28 +100,29 @@ impl AntigravityState {
         Self {
             cached: None,
             next_refresh: None,
-            cli_failed_at: None,
-            needs_sign_in: false,
-            absent_misses: 0,
+            retry_step: 0,
         }
     }
 
     pub fn reset(&mut self) {
-        self.cached = None;
-        self.next_refresh = None;
-        self.cli_failed_at = None;
-        self.needs_sign_in = false;
-        self.absent_misses = 0;
+        *self = Self::new();
     }
 
     pub fn on_manual_refresh(&mut self) {
+        // Bypass the wait without losing the failure streak until a read succeeds.
         self.next_refresh = None;
-        self.absent_misses = 0;
-        if let Some(failed_at) = self.cli_failed_at
-            && failed_at.elapsed() >= CLI_MANUAL_REFRESH_COOLDOWN
-        {
-            self.cli_failed_at = None;
-        }
+    }
+
+    fn schedule_next(&mut self, now: Instant, success: bool) {
+        let delay = if success {
+            self.retry_step = 0;
+            OK_TTL
+        } else {
+            let seconds = RETRY_SECONDS[self.retry_step];
+            self.retry_step = (self.retry_step + 1).min(RETRY_SECONDS.len() - 1);
+            Duration::from_secs(seconds)
+        };
+        self.next_refresh = Some(now + delay);
     }
 
     pub fn is_due(&self) -> bool {
@@ -144,49 +140,32 @@ impl AntigravityState {
         {
             return self.cached.clone();
         }
-        self.refresh_once(now);
+        let success = self.refresh_once();
+        self.schedule_next(Instant::now(), success);
         self.cached.clone()
     }
 
-    fn refresh_once(&mut self, now: Instant) {
+    fn refresh_once(&mut self) -> bool {
         let endpoints = find_antigravity_endpoints();
         let has_endpoints = !endpoints.is_empty();
         if has_endpoints
             && let Some(provider) = read_antigravity_endpoints(&endpoints, Duration::from_secs(3))
         {
             self.cached = Some(provider);
-            self.cli_failed_at = None;
-            self.needs_sign_in = false;
-            self.absent_misses = 0;
-            self.next_refresh = Some(now + OK_TTL);
-            return;
+            return true;
         }
 
         let cli = find_antigravity_cli();
-        let present = has_endpoints || cli.is_some() || antigravity_installed_here();
-
+        let mut needs_sign_in = false;
         if let Some(ref cli_path) = cli {
-            let cli_due = self
-                .cli_failed_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= CLI_RETRY_BACKOFF);
-            if cli_due {
-                let cli_read = read_antigravity_cli(cli_path);
-                if cli_read.outcome == AntigravityCliOutcome::Ok
-                    && let Some(provider) = cli_read.provider
-                {
-                    self.cached = Some(provider);
-                    self.cli_failed_at = None;
-                    self.needs_sign_in = false;
-                    self.absent_misses = 0;
-                    self.next_refresh = Some(now + OK_TTL);
-                    return;
-                }
-                self.cli_failed_at = Some(now);
-                self.needs_sign_in = cli_read.outcome == AntigravityCliOutcome::AuthRequired;
+            let cli_read = read_antigravity_cli(cli_path);
+            if cli_read.outcome == AntigravityCliOutcome::Ok
+                && let Some(provider) = cli_read.provider
+            {
+                self.cached = Some(provider);
+                return true;
             }
-        } else {
-            self.cli_failed_at = None;
-            self.needs_sign_in = false;
+            needs_sign_in = cli_read.outcome == AntigravityCliOutcome::AuthRequired;
         }
 
         if !has_endpoints && cli.is_none() {
@@ -197,11 +176,10 @@ impl AntigravityState {
             } else {
                 self.cached = None;
             }
-            self.next_refresh = Some(now + self.next_delay(false, present));
-            return;
+            return false;
         }
 
-        let err = if self.needs_sign_in {
+        let err = if needs_sign_in {
             "Not signed in to Antigravity CLI"
         } else {
             "Could not read local Antigravity quotas"
@@ -223,18 +201,7 @@ impl AntigravityState {
                 source: "local".to_string(),
             });
         }
-        self.next_refresh = Some(now + self.next_delay(false, present));
-    }
-
-    fn next_delay(&mut self, ok: bool, present: bool) -> Duration {
-        if ok || present {
-            self.absent_misses = 0;
-            return if ok { OK_TTL } else { ERROR_TTL };
-        }
-        let miss = self.absent_misses.min(4);
-        let delay = Duration::from_secs(30u64 << miss).min(MAX_ABSENT_BACKOFF);
-        self.absent_misses = (self.absent_misses + 1).min(4);
-        delay
+        false
     }
 }
 
@@ -275,6 +242,11 @@ fn widgets_show_provider(widgets: &[Value], id: &str, default_providers: &[&str]
         let wtype = wobj.get("type").and_then(Value::as_str).unwrap_or("");
         let opts = wobj.get("options").and_then(Value::as_object);
         let matched = match wtype {
+            "ai-usage" => {
+                wobj.get("enabled").and_then(Value::as_bool) != Some(false)
+                    && wobj.get("active").and_then(Value::as_bool) != Some(false)
+                    && widget_includes_provider(opts, id, default_providers)
+            }
             "codexbar" | "quotas" => widget_includes_provider(opts, id, default_providers),
             "clock" => {
                 opts.and_then(|o| o.get("status")).and_then(Value::as_bool) != Some(false)
@@ -810,23 +782,6 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
 }
 
-fn antigravity_installed_here() -> bool {
-    if find_antigravity_cli().is_some() {
-        return true;
-    }
-    if Path::new("/Applications/Antigravity.app").is_dir() {
-        return true;
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-        && (home.join(".gemini/antigravity").is_dir()
-            || home.join(".gemini/antigravity-cli").is_dir()
-            || home.join("Applications/Antigravity.app").is_dir())
-    {
-        return true;
-    }
-    false
-}
-
 pub fn is_antigravity_auth_prompt(text: &str, allow_json: bool) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1306,6 +1261,27 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    #[test]
+    fn quota_retry_caps_at_five_minutes_and_recovers() {
+        let mut state = AntigravityState::new();
+        let now = Instant::now();
+        for seconds in [30, 60, 120, 300, 300] {
+            state.schedule_next(now, false);
+            assert_eq!(state.next_refresh, Some(now + Duration::from_secs(seconds)));
+        }
+        state.on_manual_refresh();
+        assert!(state.is_due());
+        state.schedule_next(now, false);
+        assert_eq!(state.next_refresh, Some(now + Duration::from_secs(300)));
+        state.schedule_next(now, true);
+        assert_eq!(state.next_refresh, Some(now + Duration::from_secs(60)));
+        state.schedule_next(now, false);
+        assert_eq!(state.next_refresh, Some(now + Duration::from_secs(30)));
+        state.reset();
+        assert!(state.is_due());
+        assert_eq!(state.retry_step, 0);
+    }
 
     #[test]
     fn parses_cli_usage_groups_and_skips_disabled_buckets() {

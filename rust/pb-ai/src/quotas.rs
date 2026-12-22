@@ -480,9 +480,12 @@ impl QuotaWorker {
 }
 
 fn any_quota_wanted(cfg: &Map<String, Value>) -> bool {
-    let has_widget = crate::http_client::enabled_widgets(cfg)
-        .iter()
-        .any(|w| matches!(w.wtype.as_str(), "codexbar" | "quotas" | "quotaring"));
+    let has_widget = crate::http_client::enabled_widgets(cfg).iter().any(|w| {
+        matches!(
+            w.wtype.as_str(),
+            "codexbar" | "quotas" | "quotaring" | "ai-usage"
+        )
+    });
     if has_widget {
         return true;
     }
@@ -619,10 +622,14 @@ impl QuotaMonitor {
             pub_g.codex_local_at = None;
             pub_g.last_bg_check = None;
         }
-        self.manual_refresh_pending.store(true, Ordering::SeqCst);
         if self.active_refresh {
+            self.manual_refresh_pending.store(true, Ordering::SeqCst);
             self.maybe_spawn_bg(true);
         }
+    }
+
+    pub fn refresh_pending(&self) -> bool {
+        self.in_flight.load(Ordering::SeqCst) || self.manual_refresh_pending.load(Ordering::SeqCst)
     }
 
     fn maybe_spawn_bg(self: &Arc<Self>, force: bool) {
@@ -812,6 +819,10 @@ impl QuotaMonitor {
         }
 
         self.in_flight.store(false, Ordering::SeqCst);
+        // A manual request can arrive after this pass has consumed its flags.
+        if self.manual_refresh_pending.load(Ordering::SeqCst) {
+            self.maybe_spawn_bg(true);
+        }
         if did_work
             && let Ok(cb_g) = self.on_update.lock()
             && let Some(ref cb) = *cb_g
@@ -1079,6 +1090,34 @@ mod tests {
             json!([{ "id": "r1", "enabled": true, "when": "quota.claude" }]),
         );
         assert!(any_quota_wanted(&with_rule));
+    }
+
+    #[test]
+    fn ai_usage_alone_can_request_antigravity_unless_excluded() {
+        let mut cfg = json!({
+            "pages": [{"widgets": [{"type": "ai-usage"}]}],
+            "codexBar": {"providers": ["antigravity"]}
+        });
+        let enabled =
+            |v: &Value| crate::antigravity::show_antigravity_quota(v.as_object().unwrap());
+        assert!(any_quota_wanted(cfg.as_object().unwrap()));
+        assert!(enabled(&cfg));
+        cfg["pages"][0]["widgets"][0]["enabled"] = json!(false);
+        assert!(!enabled(&cfg));
+        cfg["pages"][0]["widgets"][0]["enabled"] = json!(true);
+        cfg["codexBar"]["providers"] = json!(["codex"]);
+        assert!(!enabled(&cfg));
+    }
+
+    #[test]
+    fn manual_refresh_invalidates_local_quota_without_waiting_for_ttl() {
+        let root = std::env::temp_dir().join(format!("pb-refresh-{}", pb_config::new_token()));
+        let monitor = QuotaMonitor::with_paths(root.clone(), root.join("claude.json"));
+        monitor.snapshot();
+        assert!(monitor.published.lock().unwrap().codex_local_at.is_some());
+        monitor.on_manual_refresh();
+        assert!(monitor.published.lock().unwrap().codex_local_at.is_none());
+        assert!(!monitor.refresh_pending());
     }
 
     #[test]

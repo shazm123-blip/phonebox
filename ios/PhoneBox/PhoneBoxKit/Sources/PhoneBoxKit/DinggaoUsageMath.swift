@@ -157,12 +157,18 @@ public struct DinggaoQuotaCycle: Equatable, Sendable {
     public let provider: String
     public let seconds: Int
     public let remainingPercent: Double
+    public let syncedAt: Date?
     public let syncLabel: String
     public let resetLabel: String
     public let usedTokens: Int64?
     public let estimate: UsageEstimate
     public let remainingTokens: Int64?
     public let remainingUsd: Double?
+
+    public func isSyncOverdue(at now: Date) -> Bool {
+        guard let syncedAt else { return false }
+        return now.timeIntervalSince(syncedAt) > 180
+    }
 
     // The shared Antigravity partner pool cannot be separated into individual models.
     public var isClaudePool: Bool {
@@ -1188,14 +1194,16 @@ public enum DinggaoUsageMath {
             guard !provider.isEmpty, seconds == 18_000 || seconds == 604_800,
                   let pct = row["usedPct"].double, (0...100).contains(pct) else { return nil }
             let reset = row["resetsAt"].double.map { format.string(from: Date(timeIntervalSince1970: $0 / 1000)) }
-            let sync = row["quotaUpdatedAt"].double.flatMap { ms -> String? in
+            let syncedAt = row["quotaUpdatedAt"].double.flatMap { ms -> Date? in
                 guard ms.isFinite, ms > 0 else { return nil }
-                let date = Date(timeIntervalSince1970: ms / 1000)
-                return (day.string(from: date) == today ? clock : format).string(from: date)
+                return Date(timeIntervalSince1970: ms / 1000)
+            }
+            let sync = syncedAt.map { date in
+                (day.string(from: date) == today ? clock : format).string(from: date)
             }
             return DinggaoQuotaCycle(
                 provider: provider, seconds: seconds, remainingPercent: 100 - pct,
-                syncLabel: sync ?? "—", resetLabel: reset ?? "",
+                syncedAt: syncedAt, syncLabel: sync ?? "—", resetLabel: reset ?? "",
                 usedTokens: row["usedTokens"].double.flatMap(Int64.init(exactly:)),
                 estimate: UsageEstimate(row["estimateUsd"]),
                 remainingTokens: row["remainingTokens"].double.flatMap(Int64.init(exactly:)),

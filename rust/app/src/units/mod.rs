@@ -141,6 +141,7 @@ pub fn router(u: AppUnits) -> Router {
         .route("/api/work", get(pb_ai::get_work))
         .route("/api/work/conversation", get(pb_ai::get_work_conversation))
         .route("/api/quotas", get(pb_ai::get_quotas))
+        .route("/api/quotas/refresh", post(pb_ai::post_quota_refresh))
         .route("/api/ai-usage", get(pb_ai::get_ai_usage))
         .route("/ai-prices", get(pb_ai::price_editor))
         .route("/api/settings/ai-prices", get(pb_ai::get_prices).put(pb_ai::put_prices))

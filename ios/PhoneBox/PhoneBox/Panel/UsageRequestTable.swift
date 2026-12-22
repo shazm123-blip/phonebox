@@ -82,10 +82,11 @@ final class UsageExpansion: ObservableObject {
 struct UsageRequestTable: View {
     let requests: UsageRequestList?
     let expansion: UsageExpansion
+    let origin: DinggaoUsageOriginFilter
 
     var body: some View {
         GeometryReader { geo in
-            RequestContents(requests: requests, expansion: expansion, width: geo.size.width)
+            RequestContents(requests: requests, expansion: expansion, origin: origin, width: geo.size.width)
                 .equatable()
                 .onChange(of: geo.size.height) { _ in expansion.didResize() }
         }
@@ -94,11 +95,13 @@ struct UsageRequestTable: View {
 
 private struct RequestContents: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.width == rhs.width && lhs.requests === rhs.requests && lhs.expansion === rhs.expansion
+        lhs.width == rhs.width && lhs.origin == rhs.origin
+            && lhs.requests === rhs.requests && lhs.expansion === rhs.expansion
     }
 
     let requests: UsageRequestList?
     let expansion: UsageExpansion
+    let origin: DinggaoUsageOriginFilter
     let width: CGFloat
     @Environment(\.dinggaoStage) private var stage
     @Environment(\.panelReadingWidth) private var readingWidth
@@ -202,6 +205,13 @@ private struct RequestContents: View, Equatable {
             if result?.query != query { try? await Task.sleep(nanoseconds: 150_000_000) }
             guard !Task.isCancelled, let list = await source.searching(query), !Task.isCancelled else { return }
             result = (query, list)
+        }
+        .onChange(of: origin) { _ in
+            result = nil
+            filter = .all
+            search = ""
+            selected = nil
+            oldestFirst = false
         }
         .onChange(of: filter) { _ in selected = nil }
         .onChange(of: search) { _ in selected = nil }
