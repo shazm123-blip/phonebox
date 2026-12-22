@@ -121,6 +121,10 @@ struct CachedFileSummary {
     spawned_conv_ids: Vec<String>,
     codex_subagent: bool,
     day_buckets: Vec<DayModelBucket>,
+    // Only Pi logs identify the Google AI Ultra provider per request.
+    // None distinguishes older cached Pi summaries from a known empty month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pi_ultra_days: Option<BTreeMap<i64, i64>>,
     // None only after loading the on-disk summary. Some(empty) is a valid
     // in-memory result for a recently copied or compressed historical file.
     #[serde(skip)]
@@ -455,11 +459,14 @@ pub fn normalize_model_name(raw: &str) -> String {
 fn map_cindy_tool(provider_id: &str, kind: &str) -> (&'static str, &'static str, &'static str) {
     let p = provider_id.to_ascii_lowercase();
     let k = kind.to_ascii_lowercase();
-    if k == "acp" || p.contains("antigravity") || p.ends_with(":agy") {
+    // Explicit engine identity takes precedence over a provider alias.
+    if k == "pi" {
+        ("cindy-pi", "Pi", "pi")
+    } else if k == "acp" || p.contains("antigravity") || p.ends_with(":agy") {
         ("cindy-agy", "Antigravity", "antigravity")
     } else if k == "codex" || p.contains("codex") {
         ("cindy-codex", "Codex", "codex")
-    } else if k == "pi" || p == "pi" {
+    } else if p == "pi" {
         ("cindy-pi", "Pi", "pi")
     } else if k.contains("claude") || p.contains("claude") {
         ("cindy-claude", "Claude Code", "claude")
@@ -944,6 +951,7 @@ fn parse_antigravity_transcript(
         spawned_conv_ids,
         codex_subagent: false,
         day_buckets,
+        pi_ultra_days: None,
         recent_turns: Some(recent_turns),
     }
 }
@@ -1181,6 +1189,7 @@ fn parse_codex_rollout(
         spawned_conv_ids: Vec::new(),
         codex_subagent,
         day_buckets,
+        pi_ultra_days: None,
         recent_turns: Some(recent_turns),
     }
 }
@@ -1352,6 +1361,7 @@ fn parse_claude_project_jsonl(
         spawned_conv_ids: Vec::new(),
         codex_subagent: false,
         day_buckets,
+        pi_ultra_days: None,
         recent_turns: Some(recent_turns),
     }
 }
@@ -1617,6 +1627,7 @@ fn build_snapshot(
         let cache_hit = st.file_summaries.get(&df.path).is_some_and(|cached| {
             cached.mtime_ms == mtime_ms
                 && cached.len == len
+                && (df.family != "pi" || cached.pi_ultra_days.is_some())
                 && (!needs_recent || cached.recent_turns.is_some())
         });
 
@@ -1871,6 +1882,7 @@ fn build_snapshot(
         direct: TokenTotals,
         children: TokenTotals,
         recovered: i64,
+        ledger_turns: Option<i64>,
     }
     let mut observed: HashMap<AggKey, Observed> = HashMap::new();
 
@@ -1905,6 +1917,10 @@ fn build_snapshot(
     let mut tool_burn5: BTreeMap<String, i64> = BTreeMap::new();
     let mut session_burn5: BTreeMap<String, i64> = BTreeMap::new();
 
+    // Count deduplicated local Pi activity over the Mac calendar month.
+    // This is independent of both AG windows and the 30-day dashboard range.
+    let month_start = today + 1 - i64::from(crate::time_util::civil_from_days(today).2);
+    let mut pi_ultra_month = 0i64;
     let mut requests = Vec::new();
     // Today 24h hourly buckets: (hour, tool_id, family, origin) -> TokenTotals
     let mut hourly_today: BTreeMap<(u8, &'static str, &'static str, &'static str), TokenTotals> =
@@ -1918,6 +1934,12 @@ fn build_snapshot(
         let eff_tool_id = *eff_tool_id;
         let eff_tool_name = *eff_tool_name;
         let eff_origin = *eff_origin;
+
+        if let Some(days) = &summary.pi_ultra_days {
+            for (_, tokens) in days.range(month_start..=today) {
+                pi_ultra_month = pi_ultra_month.saturating_add(*tokens);
+            }
+        }
 
         for b in &summary.day_buckets {
             if b.day < heatmap_start || b.day > today {
@@ -2016,6 +2038,7 @@ fn build_snapshot(
         // The ledger has no per-request lengths. Retain known tiers from
         // matching logs even when the ledger wins, without adding tokens.
         if let Some(entry) = daily_agg.get_mut(key) {
+            logs.ledger_turns = (entry.turns > 0).then_some(entry.turns);
             entry.tiers = logs.direct.tiers.clone();
             entry.tiers.add(&logs.children.tiers);
         }
@@ -2057,6 +2080,18 @@ fn build_snapshot(
             *hm_ext.entry(day).or_default() += tot;
         }
         if day >= daily_start && day <= today {
+            // Log counts and ledger turns measure different things. Keep
+            // both regardless of which source supplied the larger token sum.
+            let (requests, ledger_turns) = if let Some(obs) = logs {
+                (
+                    Some(obs.direct.turns.saturating_add(obs.children.turns)),
+                    obs.ledger_turns,
+                )
+            } else if origin == "external" {
+                (Some(totals.turns), None)
+            } else {
+                (None, (totals.turns > 0).then_some(totals.turns))
+            };
             daily_rows_30.entry(day).or_default().push(json!({
                 "toolId": tool_id,
                 "toolName": tool_name,
@@ -2067,7 +2102,8 @@ fn build_snapshot(
                 "output": totals.output,
                 "cacheRead": totals.cache_read,
                 "cacheWrite": totals.cache_write,
-                "turns": totals.turns,
+                "turns": ledger_turns,
+                "requestCount": requests,
                 "costUsd": round2(totals.cost_usd),
                 "estimateUsd": totals.estimate(&model, book),
                 "subagentTokens": logs.map_or(0, |l| l.children.total()),
@@ -2193,6 +2229,9 @@ fn build_snapshot(
         "updatedAt": 0,
         "priceDate": book.as_of,
         "quotaCycles": cycles.rows(),
+        "piUltraMonth": (pi_ultra_month > 0).then(|| json!({
+            "from": format_ymd_days(month_start), "tokens": pi_ultra_month,
+        })),
         "today": format_ymd_days(today),
         "timezoneOffsetSec": tz_offset_sec,
         "live": {
@@ -3093,6 +3132,86 @@ mod tests {
         );
         let other = json!({"type":"USER_INPUT","conversationId":child});
         assert_eq!(spawned_conversation(other.to_string().as_bytes()), None);
+    }
+
+    #[test]
+    fn pi_ultra_month_is_local_deduplicated_and_separate_from_ag_and_ledger_turns() {
+        let home = TempHome::new("pi-month");
+        let root = home.0.join("Library/Application Support/CindyGlobal");
+        let now = parse_iso_ms(NOW).unwrap();
+        let day = format_ymd_days(local_day_and_hour(now).0);
+        let pi = |time: &str, provider: &str, input: i64| {
+            json!({
+                "type":"message","timestamp":time,"message":{"role":"assistant","provider":provider,
+                "model":"gemini-4-neon","usage":{"input":input,"output":0}}
+            })
+        };
+        let content = [
+            json!({"type":"session","id":"shared"}),
+            pi("2026-11-29T12:00:00Z", "google-ai-ultra", 300),
+            pi("2026-12-02T12:00:00Z", "google-ai-ultra", 30),
+            pi(NOW, "google-ai-ultra", 10),
+            pi(NOW, "google-ai-ultra", 20),
+            pi(NOW, "other", 40),
+        ]
+        .into_iter()
+        .map(|r| format!("{r}\n"))
+        .collect::<String>();
+        for dir in ["sessions", "runtime"] {
+            write_file(
+                &root.join(format!("pi-agent-home/{dir}/copy.jsonl")),
+                &content,
+            );
+        }
+        let ledger = root.join("owners/test/provider-usage-by-party.json");
+        let ag = home
+            .0
+            .join(".gemini/antigravity/brain/test/.system_generated/logs/transcript.jsonl");
+        write_file(
+            &ag,
+            &format!(
+                "{}\n",
+                json!({"type":"PLANNER_RESPONSE","step_index":1,"created_at":NOW,
+            "model":"gemini-4-neon","input_tokens":90,"status":"DONE"})
+            ),
+        );
+        let quota = serde_json::from_value(json!({"id":"antigravity","name":"Antigravity","plan":"","source":"local",
+            "limits":[{"label":"5-hour (Gemini)","windowSec":18000,"resetsAt":now+3600000,"percent":50.,"severity":"normal"}]})).unwrap();
+        let mon = UsageMonitor::with_home(home.0.clone(), None);
+        for recorded in [70, 55, 85] {
+            write_file(&ledger, &json!({"rows":[
+                {"kind":"pi","providerId":"google-ai-ultra","model":"gemini-4-neon","day":day,"turns":1,"inputTokens":recorded},
+                {"kind":"pi","providerId":"other","model":"other","day":day,"turns":2,"inputTokens":5}
+            ]}).to_string());
+            mon.state.lock().unwrap().last_refresh = None;
+            let snap = mon.response_with_quotas(now, std::slice::from_ref(&quota), None);
+            assert_eq!(
+                snap["piUltraMonth"],
+                json!({"from":"2026-12-01","tokens":60})
+            );
+            assert_eq!(snap["quotaCycles"][0]["usedTokens"], 90);
+            assert_eq!(snap["requestsToday"].as_array().unwrap().len(), 4);
+            let entries = snap["daily"].as_array().unwrap().last().unwrap()["entries"]
+                .as_array()
+                .unwrap();
+            let row = entries
+                .iter()
+                .find(|r| r["family"] == "pi" && r["model"] == "Gemini 4 Neon")
+                .unwrap();
+            assert_eq!(row["turns"], 1);
+            assert_eq!(row["requestCount"], 3);
+            assert_eq!(row["input"], recorded.max(70));
+            let only_ledger = entries.iter().find(|r| r["model"] == "Other").unwrap();
+            assert_eq!(only_ledger["turns"], 2);
+            assert!(only_ledger["requestCount"].is_null());
+            let only_log = entries
+                .iter()
+                .find(|r| r["family"] == "antigravity")
+                .unwrap();
+            assert_eq!(only_log["requestCount"], 1);
+            assert!(only_log["turns"].is_null());
+        }
+        assert_eq!(map_cindy_tool("google-antigravity", "pi").2, "pi");
     }
 
     #[test]

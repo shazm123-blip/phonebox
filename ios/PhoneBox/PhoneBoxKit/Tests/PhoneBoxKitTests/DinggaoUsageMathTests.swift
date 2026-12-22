@@ -141,6 +141,42 @@ final class DinggaoUsageMathTests: XCTestCase {
         XCTAssertNil(summary(claude + "," + extra).tightestQuota(showClaude: false))
     }
 
+    func testPiUltraActivityAndMixedModelSourcesDoNotChangeQuota() throws {
+        let usage = PanelValue.parse(Data("""
+        {"today":"2026-12-22","timezoneOffsetSec":28800,
+         "piUltraMonth":{"from":"2026-12-01","tokens":125},
+         "quotaCycles":[{"provider":"AG · Gemini","windowSec":18000,"usedPct":25,
+            "startsAt":1798325853000,"resetsAt":1798343853000,"usedTokens":90}],
+         "daily":[{"day":"2026-12-22","entries":[
+           {"toolId":"cindy-agy","toolName":"Antigravity","family":"antigravity","origin":"cindy",
+            "model":"Gemini 4 Neon","input":90,"turns":2,"requestCount":6},
+           {"toolId":"cindy-pi","toolName":"Pi","family":"pi","origin":"cindy",
+            "model":"Gemini 4 Neon","input":10,"turns":1,"requestCount":4},
+           {"toolId":"ext-pi","toolName":"Pi","family":"pi","origin":"external",
+            "model":"Legacy","input":5,"turns":17}
+         ]}]}
+        """.utf8))
+        let summary = DinggaoUsageMath.compute(usage: usage, work: .null, quotas: .null,
+                                               origin: .all, range: .today, breakdown: .models)
+        XCTAssertEqual(summary.piUltraMonthTokens, 125)
+        XCTAssertEqual(summary.quotaCycles.count, 1)
+        XCTAssertEqual(summary.quotaCycles.first?.usedTokens, 90)
+        XCTAssertEqual(summary.quotaCycles.first?.startLabel, "12/27 06:57")
+        XCTAssertEqual(summary.quotaCycles.first?.resetLabel, "12/27 11:57")
+        let model = try XCTUnwrap(summary.breakdownRows.first)
+        XCTAssertEqual(model.sourceMix, "AG 90.0% · Pi 10.0%")
+        XCTAssertEqual(model.totals.total, 100)
+        XCTAssertEqual(model.totals.turns, 3)
+        XCTAssertEqual(model.totals.requestCount, 10)
+        XCTAssertEqual(summary.periodTotals.total, 105)
+        XCTAssertEqual(summary.periodTotals.turns, 3)
+        XCTAssertNil(summary.breakdownRows.last?.sourceMix)
+        let pi = try XCTUnwrap(summary.displaying(.tools).breakdownRows.first { $0.id == "cindy-pi" })
+        XCTAssertNil(pi.sourceMix)
+        XCTAssertEqual(pi.totals.turns, 1)
+        XCTAssertEqual(pi.totals.requestCount, 4)
+    }
+
     func testQuotaUpdateTimeUsesProviderSnapshotAndMacCalendar() {
         let usage = PanelValue.parse(Data("""
         {"today":"2026-12-27","timezoneOffsetSec":28800,"quotaCycles":[

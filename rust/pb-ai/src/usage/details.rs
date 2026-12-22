@@ -285,6 +285,7 @@ pub(super) fn pi_file(
 ) -> CachedFileSummary {
     let mut daily = BTreeMap::<(i64, String), TokenTotals>::new();
     let mut turns = Vec::new();
+    let mut ultra_days = BTreeMap::<i64, i64>::new();
     let mut id = path
         .file_stem()
         .unwrap_or_default()
@@ -336,6 +337,10 @@ pub(super) fn pi_file(
             let (day, hour, _) = local_day_and_hour(ts_ms);
             let model = normalize_model_name(msg["model"].as_str().unwrap_or("unknown"));
             if totals.total() > 0 {
+                if msg["provider"] == "google-ai-ultra" {
+                    let n = ultra_days.entry(day).or_default();
+                    *n = n.saturating_add(totals.total());
+                }
                 daily.entry((day, model.clone())).or_default().add(&totals);
             }
             if ts_ms < now_ms - LIVE_LOOKBACK_MS {
@@ -364,6 +369,7 @@ pub(super) fn pi_file(
             .into_iter()
             .map(|((day, model), totals)| DayModelBucket { day, model, totals })
             .collect(),
+        pi_ultra_days: Some(ultra_days),
         recent_turns: Some(turns),
     }
 }

@@ -159,6 +159,7 @@ public struct DinggaoQuotaCycle: Equatable, Sendable {
     public let remainingPercent: Double
     public let syncedAt: Date?
     public let syncLabel: String
+    public let startLabel: String
     public let resetLabel: String
     public let usedTokens: Int64?
     public let estimate: UsageEstimate
@@ -207,7 +208,9 @@ public struct DinggaoUsageTotals: Equatable, Sendable {
     public var output: Int64
     public var cacheRead: Int64
     public var cacheWrite: Int64
+    // Only explicit ledger counts and observed, token-bearing requests.
     public var turns: Int64
+    public var requestCount: Int64 = 0
     public var priceDate = ""
     public var estimate = UsageEstimate()
     public var costUsd: Double
@@ -245,6 +248,7 @@ public struct DinggaoUsageTotals: Equatable, Sendable {
         cacheRead += other.cacheRead
         cacheWrite += other.cacheWrite
         turns += other.turns
+        requestCount += other.requestCount
         if other.costUsd.isFinite && other.costUsd > 0 {
             costUsd += other.costUsd
         }
@@ -321,6 +325,16 @@ public struct DinggaoUsageBreakdownRow: Identifiable, Equatable, Sendable {
     public let peakDayLabel: String
     public let peakDayTokens: Int64
     public let subSplits: [DinggaoUsageSubSplit]
+
+    public var sourceMix: String? {
+        guard id.hasPrefix("model::"), subSplits.count > 1 else { return nil }
+        let parts = subSplits.prefix(2).map { split in
+            let name = split.title.replacingOccurrences(of: "Cindy · ", with: "")
+                .replacingOccurrences(of: "Antigravity", with: "AG")
+            return name + " " + DinggaoUsageFormat.percent(split.sharePct)
+        }
+        return parts.joined(separator: " · ") + (subSplits.count > 2 ? " 等" : "")
+    }
 }
 
 public struct DinggaoUsageLiveAgent: Identifiable, Equatable, Sendable {
@@ -373,6 +387,7 @@ public struct DinggaoUsageSummary: Equatable, Sendable {
     public let burnRatePerMin: Double
     public let peakRatePerMin60m: Double
     public let quotaCycles: [DinggaoQuotaCycle]
+    public let piUltraMonthTokens: Int64?
     public let lastHourTokens: Int64
     public let lastHourCacheHitPct: Double?
     public let sparkline60m: [Double]
@@ -1009,6 +1024,7 @@ public enum DinggaoUsageMath {
             burnRatePerMin: burnRate,
             peakRatePerMin60m: peakRate,
             quotaCycles: quotaCycles(usage),
+            piUltraMonthTokens: usage["piUltraMonth"]["tokens"].double.flatMap(Int64.init(exactly:)).flatMap { $0 > 0 ? $0 : nil },
             lastHourTokens: lastHourTokens,
             lastHourCacheHitPct: lastHourCacheHit,
             sparkline60m: sparkline,
@@ -1049,9 +1065,14 @@ public enum DinggaoUsageMath {
             output: int64Val(e["output"]),
             cacheRead: int64Val(e["cacheRead"]),
             cacheWrite: int64Val(e["cacheWrite"]),
-            turns: int64Val(e["turns"]),
+            turns: 0,
             costUsd: e["costUsd"].double ?? 0
         )
+        // Older agents used "turns" for both ledger turns and log records.
+        if case let .object(fields) = e, fields["requestCount"] != nil {
+            totals.turns = int64Val(e["turns"])
+            totals.requestCount = int64Val(e["requestCount"])
+        }
         totals.priceDate = priceDate
         totals.estimate = UsageEstimate(e["estimateUsd"])
         return totals
@@ -1209,6 +1230,7 @@ public enum DinggaoUsageMath {
             let provider = row["provider"].string
             guard !provider.isEmpty, seconds == 18_000 || seconds == 604_800,
                   let pct = row["usedPct"].double, (0...100).contains(pct) else { return nil }
+            let start = row["startsAt"].double.map { format.string(from: Date(timeIntervalSince1970: $0 / 1000)) }
             let reset = row["resetsAt"].double.map { format.string(from: Date(timeIntervalSince1970: $0 / 1000)) }
             let syncedAt = row["quotaUpdatedAt"].double.flatMap { ms -> Date? in
                 guard ms.isFinite, ms > 0 else { return nil }
@@ -1219,7 +1241,7 @@ public enum DinggaoUsageMath {
             }
             return DinggaoQuotaCycle(
                 provider: provider, seconds: seconds, remainingPercent: 100 - pct,
-                syncedAt: syncedAt, syncLabel: sync ?? "—", resetLabel: reset ?? "",
+                syncedAt: syncedAt, syncLabel: sync ?? "—", startLabel: start ?? "", resetLabel: reset ?? "",
                 usedTokens: row["usedTokens"].double.flatMap(Int64.init(exactly:)),
                 estimate: UsageEstimate(row["estimateUsd"]),
                 remainingTokens: row["remainingTokens"].double.flatMap(Int64.init(exactly:)),

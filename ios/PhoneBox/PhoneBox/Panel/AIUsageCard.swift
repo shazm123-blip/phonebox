@@ -962,7 +962,7 @@ struct AIUsageCard: View {
                     Spacer()
                 }
             } else if compact {
-                HStack { quotaMenu; Spacer(); Text("全部来源") }
+                HStack { quotaMenu; Spacer(); Text("按额度周期") }
                 ForEach(providers, id: \.self) { provider in
                     HStack {
                         quotaProviderName(provider)
@@ -977,7 +977,7 @@ struct AIUsageCard: View {
                                 quotaPercent(cycle)
                                 Spacer()
                                 if !cycle.resetLabel.isEmpty {
-                                    Text(cycle.resetLabel + " 重置").panelFont(size: 12, weight: .medium)
+                                    Text((cycle.startLabel.isEmpty ? "" : cycle.startLabel + " 起 · ") + cycle.resetLabel + " 重置").panelFont(size: 12, weight: .medium)
                                 }
                             }
                             HStack(alignment: .top, spacing: 12) {
@@ -1008,6 +1008,20 @@ struct AIUsageCard: View {
                     }
                     .frame(height: 38)
                 }
+            }
+            if let tokens = summary.piUltraMonthTokens {
+                Divider()
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 10) {
+                        Text("Pi · Google AI Ultra").foregroundColor(stage.inkPrimary)
+                        Text("本机本月 " + DinggaoUsageFormat.tokens(tokens) + " Token")
+                            .foregroundColor(stage.accentPillForeground)
+                        Spacer(minLength: 0)
+                        if !compact { Text("自然月统计 · 不占 AG 额度 · 账户余量未提供") }
+                    }
+                    if compact { Text("自然月统计 · 不占 AG 额度 · 账户余量未提供") }
+                }
+                .padding(.vertical, 5)
             }
         }
         .panelFont(size: 13, weight: .medium)
@@ -1072,12 +1086,18 @@ struct AIUsageCard: View {
                 Text(title).foregroundColor(stage.inkPrimary).frame(width: 64, alignment: .leading)
                 Text("已用").frame(maxWidth: .infinity, alignment: .leading)
                 Text("预计剩余").frame(maxWidth: .infinity, alignment: .leading)
-                Text("重置时间").frame(width: 82, alignment: .trailing)
+                Text("周期起止").frame(width: 82, alignment: .trailing)
             } else if let cycle {
                 quotaPercent(cycle).frame(width: 64, alignment: .leading)
                 cycleAmounts(cycle, showLabels: false)
-                Text(cycle.resetLabel).panelFont(size: 12, weight: .medium)
-                    .frame(width: 82, alignment: .trailing)
+                VStack(alignment: .trailing, spacing: 1) {
+                    if !cycle.startLabel.isEmpty { Text(cycle.startLabel).foregroundColor(stage.inkTertiary) }
+                    Text(cycle.resetLabel)
+                }
+                .panelFont(size: 12, weight: .medium)
+                .frame(width: 82, alignment: .trailing)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("周期开始 " + cycle.startLabel + "，重置 " + cycle.resetLabel)
             } else {
                 Text("未提供该周期").foregroundColor(stage.inkTertiary)
             }
@@ -1573,10 +1593,11 @@ struct AIUsageCard: View {
     }
 
     private func breakdownRowView(row: DinggaoUsageBreakdownRow, maxSharePct: Double) -> some View {
-        let color = DinggaoUsagePalette.seriesColor(for: row.family, in: stage)
+        let color = row.sourceMix == nil ? DinggaoUsagePalette.seriesColor(for: row.family, in: stage) : stage.inkSecondary
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let cacheText = row.totals.cacheHitPct.map { "缓存 \(DinggaoUsageFormat.percent($0))" } ?? "无缓存"
         let subLine: String = {
+            if let mix = row.sourceMix { return mix }
             if breakdownMode == .tools {
                 return "今日 \(DinggaoUsageFormat.tokens(row.todayTokens)) · \(cacheText) · \(row.secondaryCount) 模型"
             }
@@ -1592,7 +1613,7 @@ struct AIUsageCard: View {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(color.opacity(0.32), lineWidth: 0.8)
                     )
-                Image(systemName: row.family.symbolName)
+                Image(systemName: row.sourceMix == nil ? row.family.symbolName : "square.stack")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(color)
             }
@@ -1847,9 +1868,10 @@ private struct AIUsageBreakdownSheet: View {
     }
 
     private func breakdownSheetRow(row: DinggaoUsageBreakdownRow) -> some View {
-        let color = DinggaoUsagePalette.seriesColor(for: row.family, in: stage)
+        let color = row.sourceMix == nil ? DinggaoUsagePalette.seriesColor(for: row.family, in: stage) : stage.inkSecondary
         let cacheText = row.totals.cacheHitPct.map { "缓存 \(DinggaoUsageFormat.percent($0))" } ?? "无缓存"
         let subText: String = {
+            if let mix = row.sourceMix { return mix }
             if mode == .tools {
                 return "今日 \(DinggaoUsageFormat.tokens(row.todayTokens)) · \(cacheText) · \(row.secondaryCount) 模型"
             }
@@ -1860,7 +1882,7 @@ private struct AIUsageBreakdownSheet: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(color.opacity(stage.isDark ? 0.16 : 0.10))
-                Image(systemName: row.family.symbolName)
+                Image(systemName: row.sourceMix == nil ? row.family.symbolName : "square.stack")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(color)
             }
@@ -1932,6 +1954,12 @@ private struct AIUsageDetailList: View {
         List {
             Section("\(range.shortPeriodLabel)汇总") {
                 InfoRow("总 Token", value: DinggaoUsageFormat.tokens(row.totals.total))
+                if row.totals.requestCount > 0 {
+                    InfoRow("有用量的请求（日志）", value: String(row.totals.requestCount))
+                }
+                if row.totals.turns > 0 {
+                    InfoRow("已记录轮次（Cindy 账本）", value: String(row.totals.turns))
+                }
                 InfoRow("有效输入（非缓存）", value: DinggaoUsageFormat.tokens(row.totals.input))
                 InfoRow("输出 Token", value: DinggaoUsageFormat.tokens(row.totals.output))
                 InfoRow("缓存读取", value: DinggaoUsageFormat.tokens(row.totals.cacheRead))
@@ -2173,10 +2201,17 @@ private extension AIUsageCard {
     func breakdownLine(_ row: DinggaoUsageBreakdownRow?) -> some View {
         HStack(spacing: 4) {
             if let row {
-                Circle().fill(DinggaoUsagePalette.seriesColor(for: row.family, in: stage))
-                    .frame(width: 8, height: 8)
-                Text(row.name)
-                if !row.originTag.isEmpty {
+                if let mix = row.sourceMix {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(row.name)
+                        Text(mix).font(.system(size: 11)).foregroundColor(stage.inkSecondary)
+                    }
+                } else {
+                    Circle().fill(DinggaoUsagePalette.seriesColor(for: row.family, in: stage))
+                        .frame(width: 8, height: 8)
+                    Text(row.name)
+                }
+                if row.sourceMix == nil && !row.originTag.isEmpty {
                     Text(row.originTag).font(.system(size: 11)).foregroundColor(stage.inkSecondary)
                 }
             } else { Text(breakdownMode == .tools ? "工具" : "模型") }
