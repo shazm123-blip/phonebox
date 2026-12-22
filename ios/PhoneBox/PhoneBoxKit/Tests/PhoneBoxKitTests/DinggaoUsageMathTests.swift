@@ -121,6 +121,26 @@ final class DinggaoUsageMathTests: XCTestCase {
         XCTAssertEqual(view(.days30, .external).subagentTokens, 0)
     }
 
+    func testTightestQuotaRespondsToClaudeVisibilityOnTheSameSnapshot() {
+        func summary(_ providers: String) -> DinggaoUsageSummary {
+            let quotas = PanelValue.parse(Data("{\"providers\":[\(providers)]}".utf8))
+            return DinggaoUsageMath.compute(usage: .null, work: .null, quotas: quotas,
+                                            origin: .all, range: .today, breakdown: .tools)
+        }
+        let claude = #"{"id":"claude","name":"Claude Code","limits":[{"label":"Weekly","percent":98}]}"#
+        let extra = #"{"id":"claude@office","name":"Office","limits":[{"label":"Weekly","percent":97}]}"#
+        let codex = #"{"id":"codex","name":"Codex","limits":[{"label":"5-hour","percent":90}]}"#
+        let ag = #"{"id":"antigravity","name":"Antigravity","limits":[{"label":"Weekly (Claude/GPT)","percent":96},{"label":"5-hour (Gemini)","percent":81}]}"#
+        let all = summary([claude, extra, codex, ag].joined(separator: ","))
+        XCTAssertEqual(all.tightestQuota(showClaude: false)?.providerName, "Codex")
+        XCTAssertEqual(all.tightestQuota(showClaude: true)?.providerName, "Claude Code")
+        XCTAssertEqual(all.tightestQuota(showClaude: false)?.percent, 90)
+        let grouped = summary(ag)
+        XCTAssertEqual(grouped.tightestQuota(showClaude: false)?.percent, 81)
+        XCTAssertEqual(grouped.tightestQuota(showClaude: true)?.percent, 96)
+        XCTAssertNil(summary(claude + "," + extra).tightestQuota(showClaude: false))
+    }
+
     func testQuotaUpdateTimeUsesProviderSnapshotAndMacCalendar() {
         let usage = PanelValue.parse(Data("""
         {"today":"2026-12-27","timezoneOffsetSec":28800,"quotaCycles":[

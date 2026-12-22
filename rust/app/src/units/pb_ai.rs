@@ -160,7 +160,7 @@ pub async fn get_ai_usage(State(st): State<AiState>) -> Response {
     let usage = st.usage.clone();
     let quotas = st.quotas.clone();
     let payload = tokio::task::spawn_blocking(move || {
-        let mut payload = usage.with_quotas(&quotas.snapshot());
+        let mut payload = usage.with_quota_monitor(&quotas);
         payload["quotaRefreshing"] = json!(quotas.refresh_pending());
         payload
     })

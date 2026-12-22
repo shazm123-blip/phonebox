@@ -172,7 +172,16 @@ public struct DinggaoQuotaCycle: Equatable, Sendable {
 
     // The shared Antigravity partner pool cannot be separated into individual models.
     public var isClaudePool: Bool {
-        provider == "AG · Claude/GPT" || provider == "Claude Code"
+        Self.isClaudePool(id: "", name: provider, label: "")
+    }
+
+    // The quota feed carries the shared pool in its original limit label,
+    // whereas the usage feed names the pool directly.
+    fileprivate static func isClaudePool(id: String, name: String, label: String) -> Bool {
+        let key = id.lowercased()
+        return key == "claude" || key.hasPrefix("claude@")
+            || name.localizedCaseInsensitiveContains("claude")
+            || label.localizedCaseInsensitiveContains("Claude/GPT")
     }
 
     public var usedLabel: String {
@@ -329,6 +338,7 @@ public struct DinggaoUsageLiveAgent: Identifiable, Equatable, Sendable {
 }
 
 public struct DinggaoUsageTightestQuota: Equatable, Sendable {
+    fileprivate let isClaudePool: Bool
     public let providerName: String
     public let limitLabel: String
     public let percent: Double
@@ -369,7 +379,13 @@ public struct DinggaoUsageSummary: Equatable, Sendable {
     public let liveAgents: [DinggaoUsageLiveAgent]
     public let waitingAgentsCount: Int
     public let recentIdleNote: String
-    public let tightestQuota: DinggaoUsageTightestQuota?
+    fileprivate let quotaCandidates: [DinggaoUsageTightestQuota]
+
+    public var tightestQuota: DinggaoUsageTightestQuota? { tightestQuota(showClaude: true) }
+
+    public func tightestQuota(showClaude: Bool) -> DinggaoUsageTightestQuota? {
+        quotaCandidates.lazy.filter { showClaude || !$0.isClaudePool }.max { $0.percent < $1.percent }
+    }
 
     // KPI totals
     public let todayTotal: Int64
@@ -657,7 +673,7 @@ public enum DinggaoUsageMath {
         )
 
         // 3. Tightest quota pressure from `quotas`
-        let tightestQuota = findTightestQuota(quotas: quotas, now: now)
+        let candidates = quotaCandidates(quotas: quotas, now: now)
 
         // 4. Parse 30-day rows
         let allDays = usage["daily"].list
@@ -999,7 +1015,7 @@ public enum DinggaoUsageMath {
             liveAgents: liveAgents,
             waitingAgentsCount: waitingCount,
             recentIdleNote: idleNote,
-            tightestQuota: tightestQuota,
+            quotaCandidates: candidates,
             todayTotal: todayTotal,
             todayCindy: todayCindy,
             todayExternal: todayExt,
@@ -1212,8 +1228,8 @@ public enum DinggaoUsageMath {
         }
     }
 
-    private static func findTightestQuota(quotas: PanelValue, now: Date) -> DinggaoUsageTightestQuota? {
-        var best: DinggaoUsageTightestQuota?
+    private static func quotaCandidates(quotas: PanelValue, now: Date) -> [DinggaoUsageTightestQuota] {
+        var candidates: [DinggaoUsageTightestQuota] = []
         for provider in quotas["providers"].list {
             let pName = provider["name"].string.isEmpty ? provider["id"].string : provider["name"].string
             for limit in provider["limits"].list {
@@ -1221,21 +1237,17 @@ public enum DinggaoUsageMath {
                 let label = limit["label"].string
                 let resetShort = formatShortReset(resetsAtMs: limit["resetsAt"].double, now: now)
                 let sev = DinggaoQuotaSeverity.evaluate(percent: pct, serverSeverity: limit["severity"].string)
-                let candidate = DinggaoUsageTightestQuota(
+                candidates.append(DinggaoUsageTightestQuota(
+                    isClaudePool: DinggaoQuotaCycle.isClaudePool(id: provider["id"].string, name: pName, label: label),
                     providerName: pName,
                     limitLabel: compactLimitLabel(label),
                     percent: min(100, max(0, pct)),
                     resetShort: resetShort,
                     severity: sev
-                )
-                if let current = best {
-                    if candidate.percent > current.percent { best = candidate }
-                } else {
-                    best = candidate
-                }
+                ))
             }
         }
-        return best
+        return candidates
     }
 
     private static func compactLimitLabel(_ raw: String) -> String {

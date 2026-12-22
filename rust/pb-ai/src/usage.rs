@@ -121,8 +121,10 @@ struct CachedFileSummary {
     spawned_conv_ids: Vec<String>,
     codex_subagent: bool,
     day_buckets: Vec<DayModelBucket>,
+    // None only after loading the on-disk summary. Some(empty) is a valid
+    // in-memory result for a recently copied or compressed historical file.
     #[serde(skip)]
-    recent_turns: Vec<RecentTurn>,
+    recent_turns: Option<Vec<RecentTurn>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +173,8 @@ struct UsageCacheState {
     last_refresh: Option<Instant>,
     last_discovery: Option<Instant>,
     cached_response: Option<Value>,
+    cached_quotas: Vec<crate::quotas::QuotaProvider>,
+    cached_codex_home: Option<PathBuf>,
     last_payload_body: Option<Value>,
     last_changed_ms: i64,
     discovered_files: Vec<DiscoveredFile>,
@@ -181,10 +185,13 @@ struct UsageCacheState {
     disk_loaded: bool,
     threshold: i64,
     disk_dirty: bool,
+    #[cfg(test)]
+    parsed_files: usize,
 }
 
 pub struct UsageMonitor {
     home: PathBuf,
+    configured_codex: Option<PathBuf>,
     cache_path: Option<PathBuf>,
     state: Mutex<UsageCacheState>,
     prices: Mutex<price_book::Store>,
@@ -192,12 +199,26 @@ pub struct UsageMonitor {
 
 impl UsageMonitor {
     pub fn new(cache_path: Option<PathBuf>) -> Arc<Self> {
-        Self::with_home(pb_config::paths::home_dir(), cache_path)
+        let root = crate::sessions::codex_sessions_root();
+        Self::with_codex_home(
+            pb_config::paths::home_dir(),
+            cache_path,
+            root.parent().map(Path::to_owned),
+        )
     }
 
     pub fn with_home(home: PathBuf, cache_path: Option<PathBuf>) -> Arc<Self> {
+        Self::with_codex_home(home, cache_path, None)
+    }
+
+    fn with_codex_home(
+        home: PathBuf,
+        cache_path: Option<PathBuf>,
+        configured_codex: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             home,
+            configured_codex,
             prices: Mutex::new(price_book::Store::new(
                 cache_path
                     .as_ref()
@@ -213,18 +234,30 @@ impl UsageMonitor {
     }
 
     pub fn api_response_at(&self, now_ms: i64) -> Value {
-        self.response_with_quotas(now_ms, &[])
+        self.response_with_quotas(now_ms, &[], None)
     }
 
     pub fn with_quotas(&self, quotas: &[crate::quotas::QuotaProvider]) -> Value {
-        self.response_with_quotas(now_epoch_ms(), quotas)
+        self.response_with_quotas(now_epoch_ms(), quotas, None)
     }
 
-    fn response_with_quotas(&self, now_ms: i64, quotas: &[crate::quotas::QuotaProvider]) -> Value {
+    pub fn with_quota_monitor(&self, monitor: &Arc<crate::quotas::QuotaMonitor>) -> Value {
+        let (quotas, home) = monitor.usage_snapshot();
+        self.response_with_quotas(now_epoch_ms(), &quotas, home.as_deref())
+    }
+
+    fn response_with_quotas(
+        &self,
+        now_ms: i64,
+        quotas: &[crate::quotas::QuotaProvider],
+        codex_home: Option<&Path>,
+    ) -> Value {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now_inst = Instant::now();
         if let (Some(last), Some(resp)) = (st.last_refresh, st.cached_response.as_ref())
             && now_inst.saturating_duration_since(last) < REFRESH_TTL
+            && st.cached_codex_home.as_deref() == codex_home
+            && st.cached_quotas == quotas
         {
             return resp.clone();
         }
@@ -243,18 +276,22 @@ impl UsageMonitor {
             }
         }
 
-        let need_discovery = st
-            .last_discovery
-            .is_none_or(|t| now_inst.saturating_duration_since(t) >= DISCOVERY_TTL);
+        let need_discovery = st.cached_codex_home.as_deref() != codex_home
+            || st
+                .last_discovery
+                .is_none_or(|t| now_inst.saturating_duration_since(t) >= DISCOVERY_TTL);
         if need_discovery {
             st.cindy_claude = details::claude_sessions(&self.home);
             st.cindy_ledgers = discovery::cindy_usage_ledger_files(&self.home);
             st.cindy_agy_watermarks = discovery::cindy_agy_watermark_files(&self.home);
-            st.discovered_files = discover_all_log_files(&self.home, now_ms);
+            st.discovered_files =
+                discover_all_log_files(&self.home, self.configured_codex.as_deref(), now_ms);
             st.last_discovery = Some(now_inst);
         }
 
-        let resp = build_snapshot(&mut st, now_ms, &prices.active, quotas);
+        let resp = build_snapshot(&mut st, now_ms, &prices.active, quotas, codex_home);
+        st.cached_codex_home = codex_home.map(Path::to_owned);
+        st.cached_quotas = quotas.to_vec();
         drop(prices);
         if st.disk_dirty {
             st.disk_dirty = false;
@@ -522,7 +559,11 @@ fn collect_jsonl_recursive(
     }
 }
 
-fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
+fn discover_all_log_files(
+    home: &Path,
+    configured_codex: Option<&Path>,
+    now_ms: i64,
+) -> Vec<DiscoveredFile> {
     let mut out = Vec::new();
 
     // 1. External Antigravity IDE & CLI
@@ -551,10 +592,19 @@ fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
         }
     }
 
-    // 2. External Codex CLI/App (~/.codex/sessions + ~/.codex/archived_sessions)
-    if let Some(codex) = discovery::directory(home, ".codex") {
-        for sub in ["sessions", "archived_sessions"] {
-            if let Some(dir) = discovery::directory(&codex, sub) {
+    // 2. A configured home may already be a known Cindy account. Keep its
+    // ownership and scan each directory once, even when the quota is unavailable.
+    let subdirs = ["sessions", "archived_sessions"];
+    let cindy_dirs = discovery::cindy_codex_log_dirs(home, &subdirs);
+    let default = discovery::directory(home, ".codex");
+    let custom = configured_codex.filter(|path| {
+        Some(*path) != default.as_deref() && path.symlink_metadata().is_ok_and(|m| m.is_dir())
+    });
+    for codex in default.as_deref().into_iter().chain(custom) {
+        for sub in subdirs {
+            if let Some(dir) = discovery::directory(codex, sub)
+                && !cindy_dirs.contains(&dir)
+            {
                 let mut paths = Vec::new();
                 collect_jsonl_recursive(&dir, 5, None, &mut paths);
                 for p in paths {
@@ -605,7 +655,7 @@ fn discover_all_log_files(home: &Path, now_ms: i64) -> Vec<DiscoveredFile> {
             &mut out,
         );
     }
-    for codex_root in discovery::cindy_codex_log_dirs(home, &["sessions", "archived_sessions"]) {
+    for codex_root in cindy_dirs {
         let mut paths = Vec::new();
         collect_jsonl_recursive(&codex_root, 5, Some(history_cutoff), &mut paths);
         for p in paths {
@@ -882,7 +932,6 @@ fn parse_antigravity_transcript(
         .into_iter()
         .map(|((day, model), totals)| DayModelBucket { day, model, totals })
         .collect();
-    details::enrich_steps(path, &mut recent_turns);
     let mut spawned_conv_ids: Vec<String> = spawned_set.into_iter().collect();
     spawned_conv_ids.sort();
 
@@ -895,7 +944,7 @@ fn parse_antigravity_transcript(
         spawned_conv_ids,
         codex_subagent: false,
         day_buckets,
-        recent_turns,
+        recent_turns: Some(recent_turns),
     }
 }
 
@@ -1132,7 +1181,7 @@ fn parse_codex_rollout(
         spawned_conv_ids: Vec::new(),
         codex_subagent,
         day_buckets,
-        recent_turns,
+        recent_turns: Some(recent_turns),
     }
 }
 
@@ -1303,7 +1352,7 @@ fn parse_claude_project_jsonl(
         spawned_conv_ids: Vec::new(),
         codex_subagent: false,
         day_buckets,
-        recent_turns,
+        recent_turns: Some(recent_turns),
     }
 }
 
@@ -1475,8 +1524,9 @@ fn build_snapshot(
     now_ms: i64,
     book: &price_book::PriceBook,
     quotas: &[crate::quotas::QuotaProvider],
+    codex_home: Option<&Path>,
 ) -> Value {
-    let mut cycles = cycles::Cycles::new(quotas, now_ms);
+    let mut cycles = cycles::Cycles::new(quotas, now_ms, codex_home.is_some());
     let threshold = book.long_context_above;
     let (today, _cur_hour, tz_offset_sec) = local_day_and_hour(now_ms);
     let heatmap_start = today - (HEATMAP_DAYS - 1);
@@ -1554,7 +1604,10 @@ fn build_snapshot(
         let len = meta.len();
         file_meta_pairs.push((mtime_ms, len, idx));
     }
-    file_meta_pairs.sort_by_key(|(mtime, _, _)| std::cmp::Reverse(*mtime));
+    // Directory enumeration can change across scans; break timestamp ties by path.
+    file_meta_pairs.sort_by_key(|(mtime, _, idx)| {
+        (std::cmp::Reverse(*mtime), &st.discovered_files[*idx].path)
+    });
 
     for (mtime_ms, len, idx) in file_meta_pairs {
         let df = &st.discovered_files[idx];
@@ -1564,12 +1617,15 @@ fn build_snapshot(
         let cache_hit = st.file_summaries.get(&df.path).is_some_and(|cached| {
             cached.mtime_ms == mtime_ms
                 && cached.len == len
-                // Disk-loaded entries have empty recent_turns; re-parse recent files once after restart.
-                && (!needs_recent || !cached.recent_turns.is_empty() || cached.day_buckets.is_empty())
+                && (!needs_recent || cached.recent_turns.is_some())
         });
 
         if !cache_hit {
-            let summary = match df.kind {
+            #[cfg(test)]
+            {
+                st.parsed_files += 1;
+            }
+            let mut summary = match df.kind {
                 FileKind::AntigravityIde
                 | FileKind::AntigravityCli
                 | FileKind::CindyAntigravity => parse_antigravity_transcript(
@@ -1595,13 +1651,28 @@ fn build_snapshot(
                     parse_claude_project_jsonl(&df.path, mtime_ms, len, now_ms, threshold)
                 }
             };
+            if df.family == "antigravity"
+                && let Some(old) = st
+                    .file_summaries
+                    .get(&df.path)
+                    .and_then(|s| s.recent_turns.as_deref())
+                && let Some(turns) = summary.recent_turns.as_deref_mut()
+            {
+                details::reuse_timings(old, turns);
+            }
             if mtime_ms < now_ms - IMMUTABLE_AGE_MS {
                 st.disk_dirty = true;
             }
             st.file_summaries.insert(df.path.clone(), summary);
         }
 
-        if let Some(summary) = st.file_summaries.get(&df.path).cloned() {
+        if let Some(summary) = st.file_summaries.get_mut(&df.path) {
+            // SQLite can commit after the transcript stops changing.
+            if df.family == "antigravity"
+                && let Some(turns) = summary.recent_turns.as_deref_mut()
+            {
+                details::enrich_steps(&df.path, turns, now_ms);
+            }
             if matches!(
                 df.kind,
                 FileKind::AntigravityCli | FileKind::CindyAntigravity
@@ -1610,7 +1681,7 @@ fn build_snapshot(
             {
                 cindy_agy_direct.insert(cid.clone());
             }
-            raw_entries.push((df, summary, mtime_ms));
+            raw_entries.push((df, summary.clone(), mtime_ms));
         }
     }
 
@@ -1663,6 +1734,9 @@ fn build_snapshot(
         .filter_map(|(_, log, _)| log.dedup_key.clone())
         .collect();
     let mut seen = HashSet::new();
+    let mut account_threads = HashSet::new();
+    let account_dirs =
+        codex_home.map(|home| [home.join("sessions"), home.join("archived_sessions")]);
 
     for (df, summary, mtime_ms) in raw_entries {
         let mirrored = summary
@@ -1728,6 +1802,22 @@ fn build_snapshot(
             }
         };
 
+        // Account-local dedup must precede global mirror dedup. The seven-day
+        // request history covers both windows. Daily ledgers have no account ID.
+        if df.family == "codex"
+            && account_dirs
+                .as_ref()
+                .is_some_and(|dirs| dirs.iter().any(|dir| df.path.starts_with(dir)))
+            && summary
+                .dedup_key
+                .as_ref()
+                .is_none_or(|id| account_threads.insert(id.clone()))
+        {
+            for turn in summary.recent_turns.as_deref().unwrap_or_default() {
+                cycles.add_turn("codex", turn, is_cindy_subagent, book);
+            }
+        }
+
         if let Some(ref dk) = summary.dedup_key
             && !seen.insert(dk.clone())
         {
@@ -1773,7 +1863,9 @@ fn build_snapshot(
         &'static str,
         String,
     );
-    let mut daily_agg: HashMap<AggKey, TokenTotals> = HashMap::new();
+    // Snapshot equality includes array order. Emit buckets in key order even
+    // when input files or ledger rows arrive in a different order.
+    let mut daily_agg: BTreeMap<AggKey, TokenTotals> = BTreeMap::new();
     #[derive(Default)]
     struct Observed {
         direct: TokenTotals,
@@ -1809,14 +1901,14 @@ fn build_snapshot(
     let mut hour1_ext = TokenTotals::default();
     let mut active_tool_ids: HashSet<String> = HashSet::new();
     let mut active_models: HashSet<String> = HashSet::new();
-    let mut model_burn5: HashMap<String, i64> = HashMap::new();
-    let mut tool_burn5: HashMap<String, i64> = HashMap::new();
-    let mut session_burn5: HashMap<String, i64> = HashMap::new();
+    let mut model_burn5: BTreeMap<String, i64> = BTreeMap::new();
+    let mut tool_burn5: BTreeMap<String, i64> = BTreeMap::new();
+    let mut session_burn5: BTreeMap<String, i64> = BTreeMap::new();
 
     let mut requests = Vec::new();
     // Today 24h hourly buckets: (hour, tool_id, family, origin) -> TokenTotals
-    let mut hourly_today: HashMap<(u8, &'static str, &'static str, &'static str), TokenTotals> =
-        HashMap::new();
+    let mut hourly_today: BTreeMap<(u8, &'static str, &'static str, &'static str), TokenTotals> =
+        BTreeMap::new();
 
     for (df, summary, is_cindy, is_cindy_subagent, eff_tool_id, eff_tool_name, eff_origin) in
         &parsed_entries
@@ -1849,7 +1941,7 @@ fn build_snapshot(
         }
 
         // Process recent turns (both Cindy and external) for hourly today & 60m live telemetry
-        for turn in &summary.recent_turns {
+        for turn in summary.recent_turns.as_deref().unwrap_or_default() {
             if turn.day == today
                 && let Some(id) = summary.session_id.as_deref()
             {
@@ -1859,7 +1951,9 @@ fn build_snapshot(
             if tok <= 0 {
                 continue;
             }
-            cycles.add_boundary_turn(df.family, turn, is_cindy_subagent, book);
+            if df.family != "codex" {
+                cycles.add_turn(df.family, turn, is_cindy_subagent, book);
+            }
             if turn.day == today {
                 hourly_today
                     .entry((turn.hour, eff_tool_id, df.family, eff_origin))
@@ -2214,7 +2308,7 @@ mod tests {
             "id":"codex","name":"Codex","plan":"","source":"local",
             "limits":[{"label":"Weekly","windowSec":604800,"resetsAt":now+86400000,"percent":50.,"severity":"normal"}]
         })).unwrap()];
-        let snap = mon.response_with_quotas(now, &providers);
+        let snap = mon.response_with_quotas(now, &providers, Some(&root.join("codex-home")));
         let row = &snap["daily"].as_array().unwrap().last().unwrap()["entries"][0];
         assert_eq!(row["subagentTokens"], 100000);
         assert_eq!(row["estimateUsd"]["excludedTokens"], 100000);
@@ -2228,7 +2322,7 @@ mod tests {
         let mut book = mon.price_settings();
         book["book"]["models"][0]["name"] = json!("Codex Auto Review");
         mon.save_prices(&book).unwrap();
-        let priced = mon.response_with_quotas(now, &providers);
+        let priced = mon.response_with_quotas(now, &providers, Some(&root.join("codex-home")));
         assert_eq!(priced["quotaCycles"][0]["estimateUsd"]["excludedTokens"], 0);
         assert_eq!(priced["requestsToday"][0]["estimateUsd"], 0.8);
         assert!(priced["requestsToday"][0]["priceExcluded"].is_null());
@@ -2426,6 +2520,132 @@ mod tests {
         let sources = snap["sources"].as_array().unwrap();
         assert_eq!(sources.len(), 4);
         assert!(sources.iter().all(|s| s["status"] == "synced"));
+    }
+
+    fn rebuild(mon: &UsageMonitor, now: i64) -> Value {
+        // Exercise snapshot generation, not the two-second HTTP response cache.
+        mon.state.lock().unwrap().last_refresh = None;
+        mon.api_response_at(now)
+    }
+
+    fn rollout(id: &str, model: &str, at: &str, tokens: i64) -> String {
+        let meta = json!({"type":"session_meta","payload":{"id":id}});
+        let ctx = json!({"type":"turn_context","payload":{"model":model}});
+        let turn = json!({"type":"event_msg","timestamp":at,"payload":{"type":"token_count",
+            "info":{"total_token_usage":{"input_tokens":tokens,"output_tokens":0}}}});
+        format!("{meta}\n{ctx}\n{turn}\n")
+    }
+
+    #[test]
+    fn idle_snapshot_orders_multiple_models_and_origins() {
+        let home = TempHome::new("idle-order");
+        let now = parse_iso_ms(NOW).unwrap();
+        for dir in [
+            ".codex/sessions",
+            "Library/Application Support/CindyGlobal/codex-home/sessions",
+        ] {
+            for model in ["gpt-6.3-astra", "gpt-5.6-luna"] {
+                let id = format!("{dir}-{model}");
+                write_file(
+                    &home.0.join(dir).join(format!("{model}.jsonl")),
+                    &rollout(&id, model, NOW, 50),
+                );
+            }
+        }
+        let mon = UsageMonitor::with_home(home.0.clone(), None);
+        let first = mon.api_response_at(now);
+        let daily = first["daily"].as_array().unwrap().last().unwrap()["entries"]
+            .as_array()
+            .unwrap();
+        let hourly = first["hourlyToday"][local_day_and_hour(now).1 as usize]["entries"]
+            .as_array()
+            .unwrap();
+        assert_eq!(daily.len(), 4);
+        assert_eq!(hourly.len(), 2);
+        assert!(daily.windows(2).all(|w| {
+            let key = |i: usize| (w[i]["toolId"].as_str(), w[i]["model"].as_str());
+            key(0) < key(1)
+        }));
+        assert_eq!(hourly[0]["origin"], "cindy");
+        assert_eq!(hourly[1]["origin"], "external");
+        let bytes = serde_json::to_vec(&first).unwrap();
+        for i in 1..=8 {
+            mon.state.lock().unwrap().last_discovery = None;
+            let next = rebuild(&mon, now + i * 3000);
+            assert_eq!(next["updatedAt"], first["updatedAt"]);
+            assert!(serde_json::to_vec(&next).unwrap() == bytes);
+        }
+    }
+
+    #[test]
+    fn historical_rollouts_parse_once_per_change_and_restore_recent_turns_on_restart() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let now = parse_iso_ms(NOW).unwrap();
+        for compressed in [false, true] {
+            let home = TempHome::new("historical-cache");
+            let cache = home.0.join("usage.json");
+            let open = || UsageMonitor::with_home(home.0.clone(), Some(cache.clone()));
+            let file = if compressed {
+                "old.jsonl.zst"
+            } else {
+                "old.jsonl"
+            };
+            let path = home.0.join(".codex/archived_sessions").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let write = |at: &str, tokens, age_ms| {
+                let content = rollout("archive", "gpt-6.3-astra", at, tokens);
+                let bytes = if compressed {
+                    zstd::encode_all(content.as_bytes(), 1).unwrap()
+                } else {
+                    content.into_bytes()
+                };
+                fs::write(&path, bytes).unwrap();
+                let mtime = UNIX_EPOCH + Duration::from_millis((now - age_ms) as u64);
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+            };
+            let old = "2026-12-01T12:30:00Z";
+            write(old, 100, HOUR_WINDOW_MS);
+            let mon = open();
+            let first = mon.api_response_at(now);
+            assert!(first["requestsToday"].as_array().unwrap().is_empty());
+            assert!(cache.exists());
+            for i in 1..=3 {
+                assert_eq!(rebuild(&mon, now + i * 3000)["daily"], first["daily"]);
+                assert_eq!(mon.state.lock().unwrap().parsed_files, 1);
+            }
+            drop(mon);
+            let mon = open();
+            assert_eq!(mon.api_response_at(now)["daily"], first["daily"]);
+            rebuild(&mon, now);
+            assert_eq!(mon.state.lock().unwrap().parsed_files, 1);
+            // Same timestamp, different file size.
+            write(NOW, 123456789, HOUR_WINDOW_MS);
+            assert_eq!(rebuild(&mon, now)["requestsToday"][0]["input"], 123456789);
+            assert_eq!(mon.state.lock().unwrap().parsed_files, 2);
+            drop(mon);
+            let mon = open();
+            assert_eq!(
+                mon.api_response_at(now)["requestsToday"][0]["input"],
+                123456789
+            );
+            rebuild(&mon, now);
+            assert_eq!(mon.state.lock().unwrap().parsed_files, 1);
+            // A timestamp change alone invalidates the entry.
+            write(NOW, 123456789, 2 * HOUR_WINDOW_MS);
+            rebuild(&mon, now);
+            assert_eq!(mon.state.lock().unwrap().parsed_files, 2);
+            // Files older than the live window can use disk totals directly.
+            write(old, 100, LIVE_LOOKBACK_MS + HOUR_WINDOW_MS);
+            let history = rebuild(&mon, now);
+            let restarted = open();
+            assert_eq!(restarted.api_response_at(now)["daily"], history["daily"]);
+            assert_eq!(restarted.state.lock().unwrap().parsed_files, 0);
+        }
     }
 
     #[test]
@@ -2701,7 +2921,98 @@ mod tests {
     }
 
     #[test]
-    fn history_and_week_use_reconciled_days_without_inventing_requests() {
+    fn configured_codex_home_drives_monitor_and_counts_once_alongside_default() {
+        let home = TempHome::new("custom-codex");
+        let custom = home.0.join("custom");
+        let expiry = now_epoch_ms() / 1000 + 3600;
+        for (dir, id, input) in [
+            (&custom, "custom", 700),
+            (&home.0.join(".codex"), "default", 300),
+        ] {
+            let meta = json!({"type":"session_meta","payload":{"id":id}});
+            let turn = json!({"type":"event_msg","payload":{"type":"token_count",
+                "rate_limits":{"primary":{"window_minutes":300,"used_percent":25,"resets_at":expiry}},
+                "info":{"total_token_usage":{"input_tokens":input,"output_tokens":0}}}});
+            write_file(
+                &dir.join("sessions/rollout-test.jsonl"),
+                &format!("{meta}\n{turn}\n"),
+            );
+        }
+        let quotas = crate::quotas::QuotaMonitor::with_paths(
+            custom.join("sessions"),
+            home.0.join("claude.json"),
+        );
+        let mon = UsageMonitor::with_codex_home(home.0.clone(), None, Some(custom));
+        let snap = mon.with_quota_monitor(&quotas);
+        assert_eq!(snap["quotaCycles"][0]["usedTokens"], 700);
+        assert_eq!(snap["quotaCycles"][0]["remainingTokens"], 2100);
+        assert_eq!(snap["live"]["lastFiveHourTokens"]["all"], 1000);
+    }
+
+    #[test]
+    fn codex_cycles_follow_selected_home_even_with_identical_limits_and_cached_usage() {
+        let home = TempHome::new("account-cycles");
+        let now = parse_iso_ms(NOW).unwrap();
+        let a = home.0.join(".codex");
+        let b = home
+            .0
+            .join("Library/Application Support/CindyGlobal/codex-accounts/b");
+        for (dir, id, input) in [
+            (a.join("sessions"), "a", 100000),
+            (b.join("sessions"), "b", 200000),
+            (b.join("archived_sessions"), "archive", 30000),
+            (b.join("archived_sessions"), "b", 200000),
+        ] {
+            let meta = json!({"type":"session_meta","payload":{"id":id}});
+            let ctx = json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra"}});
+            let turn = json!({"type":"event_msg","timestamp":NOW,"payload":{"type":"token_count",
+                "info":{"total_token_usage":{"input_tokens":input,"output_tokens":0}}}});
+            write_file(
+                &dir.join(format!("rollout-{id}.jsonl")),
+                &format!("{meta}\n{ctx}\n{turn}\n"),
+            );
+        }
+        let mut providers: [crate::quotas::QuotaProvider; 1] = [serde_json::from_value(json!({
+            "id":"codex","name":"Codex","plan":"","source":"local",
+            "limits":[{"label":"5-hour","windowSec":18000,"resetsAt":now+3600000,"percent":50.,"severity":"normal"},
+                      {"label":"Weekly","windowSec":604800,"resetsAt":now+86400000,"percent":50.,"severity":"normal"}]
+        })).unwrap()];
+        let mon = UsageMonitor::with_home(home.0.clone(), None);
+        for (account, expected) in [(&a, 100000), (&b, 230000)] {
+            let snap = mon.response_with_quotas(now, &providers, Some(account));
+            assert_eq!(
+                snap["heatmap"].as_array().unwrap().last().unwrap()["all"],
+                330000
+            );
+            assert_eq!(snap["requestsToday"].as_array().unwrap().len(), 3);
+            for cycle in snap["quotaCycles"].as_array().unwrap() {
+                assert_eq!(cycle["usedTokens"], expected);
+                assert_eq!(cycle["remainingTokens"], expected);
+                assert_eq!(cycle["estimateUsd"]["pricedTokens"], expected);
+                assert!(
+                    (cycle["remainingUsd"].as_f64().unwrap() - expected as f64 * 8e-6).abs() < 1e-9
+                );
+            }
+            assert!(!snap.to_string().contains(account.to_str().unwrap()));
+        }
+        providers[0].limits[0].percent = 25.;
+        let changed = mon.response_with_quotas(now, &providers, Some(&b));
+        assert_eq!(changed["quotaCycles"][0]["remainingTokens"], 690000);
+        let unknown = mon.response_with_quotas(now, &providers, None);
+        let row = &unknown["quotaCycles"][0];
+        assert_eq!(row["usedPct"], 25.);
+        for key in [
+            "usedTokens",
+            "remainingTokens",
+            "estimateUsd",
+            "remainingUsd",
+        ] {
+            assert!(row[key].is_null());
+        }
+    }
+
+    #[test]
+    fn history_reconciles_ledger_but_account_cycle_only_uses_attributed_requests() {
         let home = TempHome::new("rebuild");
         let root = home.0.join("Library/Application Support/CindyGlobal");
         let now = parse_iso_ms(NOW).unwrap();
@@ -2721,12 +3032,13 @@ mod tests {
             "limits":[{"label":"Weekly","windowSec":604800,"resetsAt":now+86400000,"percent":50.,"severity":"normal"},
             {"label":"5-hour","windowSec":18000,"resetsAt":now+17999000,"percent":10.,"severity":"normal"}]})).unwrap();
         let mon = UsageMonitor::with_home(home.0.clone(), None);
-        let snap = mon.response_with_quotas(now, &[provider]);
+        let snap = mon.response_with_quotas(now, &[provider], Some(&root.join("codex-home")));
         let history = snap["heatmap"].as_array().unwrap();
         assert_eq!(history[history.len() - 2]["cindy"], 2100);
         assert_eq!(history[history.len() - 2]["external"], 0);
-        assert_eq!(snap["quotaCycles"][1]["usedTokens"], 5100);
-        assert_eq!(snap["quotaCycles"][1]["remainingTokens"], 5100);
+        assert_eq!(history.last().unwrap()["cindy"], 3000);
+        assert_eq!(snap["quotaCycles"][1]["usedTokens"], 2100);
+        assert_eq!(snap["quotaCycles"][1]["remainingTokens"], 2100);
         assert!(snap["quotaCycles"][0]["usedTokens"].is_null());
         assert!(snap["requestsToday"].as_array().unwrap().is_empty());
     }
@@ -2852,6 +3164,98 @@ mod tests {
         assert!(!snap.to_string().contains("private-thread"));
     }
 
+    fn timing_blob(duration: i64) -> Vec<u8> {
+        let mut blob = vec![];
+        for (tag, offset) in [(10, 0), (50, 1), (58, duration)] {
+            let mut seconds = parse_iso_ms(NOW).unwrap() / 1000 + offset;
+            blob.extend([tag, 6, 8]);
+            while seconds > 127 {
+                blob.push((seconds as u8 & 127) | 128);
+                seconds >>= 7;
+            }
+            blob.push(seconds as u8);
+        }
+        blob
+    }
+
+    fn timing_fixture(home: &TempHome) -> (PathBuf, rusqlite::Connection) {
+        let dir = home.0.join(".gemini/antigravity-cli");
+        let path = dir.join("brain/test/.system_generated/logs/transcript.jsonl");
+        write_file(
+            &path,
+            &format!(
+                "{}\n",
+                json!({"type":"PLANNER_RESPONSE","step_index":1,
+            "created_at":NOW,"input_tokens":8,"output_tokens":5,"status":"DONE"})
+            ),
+        );
+        fs::create_dir_all(dir.join("conversations")).unwrap();
+        let db = rusqlite::Connection::open(dir.join("conversations/test.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);",
+        )
+        .unwrap();
+        (path, db)
+    }
+
+    #[test]
+    fn delayed_antigravity_timing_recovers_after_busy_without_reparsing() {
+        let home = TempHome::new("late-timing");
+        let (path, db) = timing_fixture(&home);
+        let mon = UsageMonitor::with_home(home.0.clone(), None);
+        let now = parse_iso_ms(NOW).unwrap();
+        let initial = mon.api_response_at(now);
+        assert!(initial["requestsToday"][0]["durationMs"].is_null());
+
+        db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        db.execute("INSERT INTO steps VALUES (1,15,?)", [timing_blob(8)])
+            .unwrap();
+        let started = Instant::now();
+        let busy = rebuild(&mon, now + 2000);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(busy["requestsToday"][0]["durationMs"].is_null());
+        db.execute_batch("COMMIT").unwrap();
+        assert!(rebuild(&mon, now + 4000)["requestsToday"][0]["durationMs"].is_null());
+        let filled = rebuild(&mon, now + 8000);
+        assert_eq!(filled["requestsToday"][0]["durationMs"], 8000);
+        assert_eq!(filled["requestsToday"][0]["firstMs"], 1000);
+        assert_eq!(filled["daily"], initial["daily"]);
+        assert_eq!(filled["updatedAt"], now + 8000);
+        assert_eq!(mon.state.lock().unwrap().parsed_files, 1);
+
+        // A later transcript append should preserve completed timings.
+        db.execute("UPDATE steps SET metadata=?", [timing_blob(12)])
+            .unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"{}\n")
+            .unwrap();
+        assert_eq!(
+            rebuild(&mon, now + 90000)["requestsToday"][0]["durationMs"],
+            8000
+        );
+        assert_eq!(mon.state.lock().unwrap().parsed_files, 2);
+    }
+
+    #[test]
+    fn unresolved_antigravity_step_stops_retrying() {
+        let home = TempHome::new("timing-budget");
+        let (_, db) = timing_fixture(&home);
+        let mon = UsageMonitor::with_home(home.0.clone(), None);
+        let now = parse_iso_ms(NOW).unwrap();
+        for seconds in [0, 2, 8, 24, 85] {
+            assert!(
+                rebuild(&mon, now + seconds * 1000)["requestsToday"][0]["durationMs"].is_null()
+            );
+        }
+        db.execute("INSERT INTO steps VALUES (1,15,?)", [timing_blob(8)])
+            .unwrap();
+        assert!(rebuild(&mon, now + 180000)["requestsToday"][0]["durationMs"].is_null());
+        assert_eq!(mon.state.lock().unwrap().parsed_files, 1);
+    }
+
     #[test]
     fn joins_antigravity_by_step_and_time_and_keeps_zero_token_errors() {
         let home = TempHome::new("timing");
@@ -2869,16 +3273,7 @@ mod tests {
         let db = rusqlite::Connection::open(dir.join("conversations/test.db")).unwrap();
         db.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, metadata BLOB);")
             .unwrap();
-        let mut blob = vec![];
-        for (tag, offset) in [(10, 0), (50, 1), (58, 8)] {
-            let mut seconds = parse_iso_ms(NOW).unwrap() / 1000 + offset;
-            blob.extend([tag, 6, 8]);
-            while seconds > 127 {
-                blob.push((seconds as u8 & 127) | 128);
-                seconds >>= 7;
-            }
-            blob.push(seconds as u8);
-        }
+        let blob = timing_blob(8);
         for i in 1..=2 {
             db.execute(
                 "INSERT INTO steps VALUES (?,15,?)",

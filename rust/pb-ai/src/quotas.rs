@@ -64,7 +64,7 @@ pub struct QuotaLimit {
     pub pace_on_track: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexUsage {
     pub model: Option<String>,
@@ -80,7 +80,7 @@ pub struct CodexUsage {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaProvider {
     pub id: String,
@@ -261,9 +261,23 @@ fn collect_recent_rollouts(dir: &Path, out: &mut Vec<(PathBuf, i64)>, dated_coun
     }
 }
 
-/// Exact port of `QuotaMonitor.ReadCodex` (`QuotaMonitor.cs:1185-1229`).
+/// Prefer valid snapshots by sample time, not the last write to the transcript.
 /// Reads each rollout tail at most ONCE for both `rate_limits` and `CodexUsage`.
 pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
+    read_codex_at(root, now_epoch_ms())
+}
+
+fn current_limit(limit: &QuotaLimit, sample: Option<i64>, now: i64) -> bool {
+    match limit.resets_at {
+        Some(end) => end > now,
+        None => sample.is_some_and(|at| {
+            let window = limit.window_sec.filter(|&s| s > 0).unwrap_or(300);
+            at.saturating_add(window.saturating_mul(1000)) > now
+        }),
+    }
+}
+
+fn read_codex_at(root: &Path, now: i64) -> Option<QuotaProvider> {
     if !root.is_dir() {
         return None;
     }
@@ -272,6 +286,7 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
     collect_recent_rollouts(root, &mut files, &mut dated_count);
     files.sort_by_key(|a| std::cmp::Reverse(a.1));
 
+    let mut best: Option<QuotaProvider> = None;
     for (path, mtime_ms) in files.into_iter().take(5) {
         let Some((text, sliced)) = read_tail_lines(&path) else {
             continue;
@@ -311,7 +326,9 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
             let resets = i64_prop(w, "resets_at").map(|r| r * 1000).or_else(|| {
                 num_prop(w, "resets_in_seconds").map(|rs| quota_at + (rs * 1000.0) as i64)
             });
-            let pct = num_prop(w, "used_percent").unwrap_or(0.0);
+            let Some(pct) = num_prop(w, "used_percent").filter(|v| (0.0..=100.).contains(v)) else {
+                continue;
+            };
             let severity = if pct >= 95.0 {
                 "critical"
             } else if pct >= 80.0 {
@@ -330,6 +347,15 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
                 expected_percent: None,
                 pace_on_track: None,
             });
+        }
+
+        limits.retain(|l| current_limit(l, Some(quota_at), now));
+        if limits.is_empty()
+            || best
+                .as_ref()
+                .is_some_and(|p| p.updated_at >= Some(quota_at))
+        {
+            continue;
         }
 
         let mut extra: Option<String> = None;
@@ -369,7 +395,7 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
             _ => "Codex".to_string(),
         };
 
-        return Some(QuotaProvider {
+        best = Some(QuotaProvider {
             id: "codex".to_string(),
             name: "Codex".to_string(),
             plan,
@@ -382,17 +408,42 @@ pub fn read_codex_local(root: &Path) -> Option<QuotaProvider> {
         });
     }
 
-    Some(QuotaProvider {
-        id: "codex".to_string(),
-        name: "Codex".to_string(),
-        plan: "Codex".to_string(),
-        limits: Vec::new(),
-        extra: None,
-        updated_at: None,
-        error: Some("No quota data in recent sessions".to_string()),
-        codex: None,
-        source: "local".to_string(),
+    best.or_else(|| {
+        Some(QuotaProvider {
+            id: "codex".to_string(),
+            name: "Codex".to_string(),
+            plan: "Codex".to_string(),
+            limits: Vec::new(),
+            extra: None,
+            updated_at: None,
+            error: Some("No current quota data in recent sessions".to_string()),
+            codex: None,
+            source: "local".to_string(),
+        })
     })
+}
+
+// An explicitly configured home pins the account. Finder launches without
+// CODEX_HOME may use a Cindy account when the default has no usable windows.
+fn local_codex_snapshot(
+    root: &Path,
+    fallback_home: Option<&Path>,
+    now: i64,
+) -> Option<(PathBuf, QuotaProvider)> {
+    let primary = read_codex_at(root, now).map(|p| (root.to_owned(), p));
+    if primary.as_ref().is_some_and(|(_, p)| !p.limits.is_empty()) {
+        return primary;
+    }
+    let Some(home) = fallback_home else {
+        return primary;
+    };
+    crate::sessions::discovery::cindy_codex_roots(home)
+        .into_iter()
+        .filter(|path| path != root)
+        .filter_map(|path| read_codex_at(&path, now).map(|p| (path, p)))
+        .filter(|(_, p)| !p.limits.is_empty())
+        .max_by_key(|(_, p)| p.updated_at)
+        .or(primary)
 }
 
 /// Exact port of `QuotaMonitor.Rolled` (`QuotaMonitor.cs:352-362`).
@@ -430,7 +481,7 @@ pub fn rolled(mut p: QuotaProvider, now_ms: i64) -> QuotaProvider {
 
 #[derive(Default)]
 struct PublishedQuotas {
-    codex_local: Option<QuotaProvider>,
+    codex_local: Option<(PathBuf, QuotaProvider)>,
     codex_local_at: Option<Instant>,
     codex_live: Option<QuotaProvider>,
     codex_live_error: Option<String>,
@@ -508,6 +559,7 @@ fn any_quota_wanted(cfg: &Map<String, Value>) -> bool {
 /// CodexBar usage & cost overview) refresh on demand in a single non-blocking background worker.
 pub struct QuotaMonitor {
     codex_root: PathBuf,
+    fallback_home: Option<PathBuf>,
     claude_cache_path: PathBuf,
     config: Option<Arc<pb_config::ConfigStore>>,
     active_refresh: bool,
@@ -563,6 +615,10 @@ impl QuotaMonitor {
         };
         Arc::new(Self {
             codex_root: codex_sessions_root(),
+            fallback_home: std::env::var("CODEX_HOME")
+                .ok()
+                .is_none_or(|v| v.trim().is_empty())
+                .then(pb_config::paths::home_dir),
             claude_cache_path,
             config: Some(config),
             active_refresh: true,
@@ -586,6 +642,7 @@ impl QuotaMonitor {
         };
         Arc::new(Self {
             codex_root,
+            fallback_home: None,
             claude_cache_path,
             config: None,
             active_refresh: false,
@@ -832,6 +889,12 @@ impl QuotaMonitor {
     }
 
     pub fn snapshot(self: &Arc<Self>) -> Vec<QuotaProvider> {
+        self.usage_snapshot().0
+    }
+
+    // The directory stays internal. Capture it with the selected reading so a
+    // concurrent refresh cannot pair one account's limits with another's logs.
+    pub(crate) fn usage_snapshot(self: &Arc<Self>) -> (Vec<QuotaProvider>, Option<PathBuf>) {
         let now_ms = now_epoch_ms();
         let (cfg_opt, codex_live_enabled) = match self.config {
             Some(ref cs) => {
@@ -848,29 +911,17 @@ impl QuotaMonitor {
             (
                 pub_g
                     .codex_local_at
-                    .is_none_or(|t| t.elapsed() >= REFRESH_TTL),
+                    .is_none_or(|t| t.elapsed() >= REFRESH_TTL)
+                    || pub_g.codex_local.as_ref().is_some_and(|(_, p)| {
+                        p.limits
+                            .iter()
+                            .any(|l| !current_limit(l, p.updated_at, now_ms))
+                    }),
                 !pub_g.claude_cache_loaded && pub_g.claude.is_none(),
             )
         };
-        let fresh_codex = if need_codex {
-            let primary = read_codex_local(&self.codex_root);
-            // Mac apps launched by Finder do not inherit Cindy's CODEX_HOME.
-            // Only fall back when the configured session directory has no limits.
-            if self.config.is_some() && primary.as_ref().is_none_or(|p| p.limits.is_empty()) {
-                let fallback =
-                    crate::sessions::discovery::cindy_codex_roots(&pb_config::paths::home_dir())
-                        .into_iter()
-                        .filter(|path| path != &self.codex_root)
-                        .filter_map(|path| read_codex_local(&path))
-                        .filter(|provider| !provider.limits.is_empty())
-                        .max_by_key(|provider| provider.updated_at);
-                Some(fallback.or(primary))
-            } else {
-                Some(primary)
-            }
-        } else {
-            None
-        };
+        let fresh_codex = need_codex
+            .then(|| local_codex_snapshot(&self.codex_root, self.fallback_home.as_deref(), now_ms));
         let fresh_claude = if need_claude_cache {
             Some(read_claude_cache(&self.claude_cache_path, now_ms))
         } else {
@@ -934,7 +985,9 @@ impl QuotaMonitor {
         if let Some(p) = select_provider(claude, ext_by("claude"), now_ms) {
             providers.push(p);
         }
-        if let Some(p) = select_codex_snapshot(
+        let (local_root, codex_local) = codex_local.unzip();
+        let mut codex_home = None;
+        if let Some(mut p) = select_codex_snapshot(
             codex_local,
             codex_live,
             codex_live_err.as_deref(),
@@ -942,6 +995,18 @@ impl QuotaMonitor {
             ext_by("codex"),
             now_ms,
         ) {
+            // Live RPC inherits CODEX_HOME, while a fallback rollout may
+            // belong to a different account. Never attach that context usage.
+            if p.source == "codex-app-server" && local_root.as_ref() != Some(&self.codex_root) {
+                p.codex = None;
+            }
+            codex_home = match p.source.as_str() {
+                "local" => local_root.as_deref(),
+                "codex-app-server" => Some(self.codex_root.as_path()),
+                _ => None, // External readings carry no local account identity.
+            }
+            .and_then(Path::parent)
+            .map(Path::to_owned);
             providers.push(p);
         }
         if let Some(p) = antigravity_select(
@@ -976,7 +1041,10 @@ impl QuotaMonitor {
             }
         }
 
-        providers.into_iter().map(|p| rolled(p, now_ms)).collect()
+        (
+            providers.into_iter().map(|p| rolled(p, now_ms)).collect(),
+            codex_home,
+        )
     }
 
     pub fn overview(&self) -> Option<QuotaOverview> {
@@ -1120,6 +1188,88 @@ mod tests {
         assert!(!monitor.refresh_pending());
     }
 
+    fn write_limits(root: &Path, name: &str, at: &str, pct: f64, end: i64, weekly: Option<i64>) {
+        fs::create_dir_all(root).unwrap();
+        let line = json!({"timestamp":at,"payload":{"type":"token_count","rate_limits":{
+            "primary":{"window_minutes":300,"used_percent":pct,"resets_at":end/1000},
+            "secondary":weekly.map(|w| json!({"window_minutes":10080,"used_percent":30.,"resets_at":w/1000}))
+        }}});
+        fs::write(
+            root.join(format!("rollout-{name}.jsonl")),
+            format!("{line}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn expired_default_falls_back_without_mixing_accounts_or_overriding_pinned_home() {
+        let home = std::env::temp_dir().join(format!("pb-fallback-{}", pb_config::new_token()));
+        let root = home.join(".codex/sessions");
+        let cindy = home.join("Library/Application Support/CindyGlobal/codex-home/sessions");
+        let other = home.join(".codex-cindy-other/sessions");
+        let at = "2026-12-12T10:00:00Z";
+        let earlier = "2026-12-12T09:55:00Z";
+        let now = parse_iso_ms(at).unwrap();
+        let end = now + 3600000;
+        write_limits(&root, "old", earlier, 90., now, None);
+        write_limits(&cindy, "current", at, 40., end, None);
+        write_limits(&other, "older", earlier, 60., end, None);
+        let (dir, p) = local_codex_snapshot(&root, Some(&home), now).unwrap();
+        assert_eq!(dir, cindy);
+        assert_eq!(p.limits[0].percent, 40.);
+        let (dir, p) = local_codex_snapshot(&root, None, now).unwrap();
+        assert_eq!(dir, root);
+        assert!(p.limits.is_empty());
+        assert!(p.error.is_some());
+
+        // A live weekly limit still pins the primary account. Do not import
+        // another account's five-hour window or turn an expired one into 0%.
+        write_limits(&root, "old", earlier, 90., now, Some(end));
+        let (dir, p) = local_codex_snapshot(&root, Some(&home), now).unwrap();
+        assert_eq!(dir, root);
+        assert_eq!(p.limits.len(), 1);
+        assert_eq!(p.limits[0].window_sec, Some(604800));
+
+        // A later write to an older rollout must not beat a newer sample.
+        write_limits(&root, "new", at, 10., end, None);
+        write_limits(&root, "old", earlier, 80., end, None);
+        let (dir, p) = local_codex_snapshot(&root, Some(&home), now).unwrap();
+        assert_eq!(dir, root);
+        assert_eq!(p.limits[0].percent, 10.);
+        assert!(
+            local_codex_snapshot(&root, Some(&home), end)
+                .unwrap()
+                .1
+                .limits
+                .is_empty()
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn manual_refresh_reselects_local_root_and_keeps_it_private() {
+        let home = std::env::temp_dir().join(format!("pb-reselect-{}", pb_config::new_token()));
+        let root = home.join(".codex/sessions");
+        let cindy = home.join(".codex-cindy-test/sessions");
+        let now = now_epoch_ms();
+        let at = "2026-12-12T10:00:00Z";
+        write_limits(&root, "main", at, 88., now - 60000, None);
+        write_limits(&cindy, "current", at, 41., now + 3600000, None);
+        let mut mon = QuotaMonitor::with_paths(root.clone(), home.join("claude.json"));
+        Arc::get_mut(&mut mon).unwrap().fallback_home = Some(home.clone());
+        let (providers, account) = mon.usage_snapshot();
+        assert_eq!(account.as_deref(), cindy.parent());
+        assert_eq!(providers[0].limits[0].percent, 41.);
+        assert!(!mon.api_response().to_string().contains("codex-cindy-test"));
+        write_limits(&root, "main", at, 11., now + 3600000, None);
+        assert_eq!(mon.usage_snapshot().1.as_deref(), cindy.parent());
+        mon.on_manual_refresh();
+        let (providers, account) = mon.usage_snapshot();
+        assert_eq!(account.as_deref(), root.parent());
+        assert_eq!(providers[0].limits[0].percent, 11.);
+        fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn read_codex_local_parses_rate_limits_and_usage_in_single_pass_newest_first() {
         let root = std::env::temp_dir().join(format!("pb-codex-q-{}", pb_config::new_token()));
@@ -1168,7 +1318,8 @@ mod tests {
         )
         .unwrap();
 
-        let prov = read_codex_local(&root).expect("codex local parsed");
+        let prov = read_codex_at(&root, parse_iso_ms("2026-12-12T10:06:00Z").unwrap())
+            .expect("codex local parsed");
         assert_eq!(prov.plan, "Pro");
         assert_eq!(prov.updated_at, parse_iso_ms("2026-12-12T10:05:00Z"));
         assert_eq!(prov.limits.len(), 1);

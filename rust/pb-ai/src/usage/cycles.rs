@@ -1,4 +1,5 @@
-//! Use reconciled totals for dates fully inside each provider cycle. Only
+//! Codex uses account-scoped requests throughout. Other providers use reconciled
+//! totals for dates fully inside each cycle. Only
 //! timestamped requests can be assigned to a partial first day.
 use super::{
     RecentTurn, TokenTotals, local_day_and_hour, price_book::PriceBook, pricing::Estimate,
@@ -47,6 +48,7 @@ struct Cycle {
     seconds: i64,
     end: Option<i64>,
     quota_updated_at: Option<i64>,
+    attributable: bool,
     first_full_day: i64,
     subagent_tokens: i64,
     percent: f64,
@@ -60,7 +62,7 @@ pub(super) struct Cycles {
 }
 
 impl Cycles {
-    pub(super) fn new(providers: &[QuotaProvider], now: i64) -> Self {
+    pub(super) fn new(providers: &[QuotaProvider], now: i64, codex_attributed: bool) -> Self {
         let mut windows = Vec::new();
         for provider in providers {
             let grouped = provider
@@ -96,6 +98,7 @@ impl Cycles {
                     pool,
                     seconds,
                     end,
+                    attributable: pool != Pool::Codex || codex_attributed,
                     quota_updated_at: provider.updated_at.filter(|&ts| ts > 0),
                     first_full_day: end.map_or(i64::MAX, |ts| {
                         let start = ts - seconds * 1000;
@@ -113,20 +116,20 @@ impl Cycles {
         Self { now, windows }
     }
 
-    pub(super) fn add_boundary_turn(
+    pub(super) fn add_turn(
         &mut self,
         family: &str,
         turn: &RecentTurn,
         child: bool,
         book: &PriceBook,
     ) {
-        if turn.ts_ms > self.now {
+        if turn.ts_ms > self.now || turn.totals.total() == 0 {
             return;
         }
         let mut estimate = None;
         for window in &mut self.windows {
             let Some(end) = window.end else { continue };
-            if turn.day >= window.first_full_day
+            if (window.pool != Pool::Codex && turn.day >= window.first_full_day)
                 || turn.ts_ms < end - window.seconds * 1000
                 || !window.pool.matches(family, &turn.model)
             {
@@ -152,7 +155,10 @@ impl Cycles {
         book: &PriceBook,
     ) {
         for window in &mut self.windows {
-            if day < window.first_full_day || !window.pool.matches(family, model) {
+            if window.pool == Pool::Codex
+                || day < window.first_full_day
+                || !window.pool.matches(family, model)
+            {
                 continue;
             }
             window.tokens = window.tokens.saturating_add(totals.total());
@@ -169,8 +175,9 @@ impl Cycles {
 impl Cycle {
     fn row(&self) -> Value {
         let start = self.end.map(|end| end - self.seconds * 1000);
-        let used = self.end.is_some() && (self.tokens > 0 || self.percent == 0.);
-        let ratio = if self.end.is_some() && self.percent == 100. {
+        let used =
+            self.attributable && self.end.is_some() && (self.tokens > 0 || self.percent == 0.);
+        let ratio = if self.attributable && self.end.is_some() && self.percent == 100. {
             Some(0.)
         } else if used && self.tokens > 0 && self.percent > 0. {
             Some((100. - self.percent) / self.percent)
@@ -244,11 +251,11 @@ mod tests {
             ]),
         );
         p.updated_at = Some(now - 15000);
-        let mut c = Cycles::new(&[p], now);
+        let mut c = Cycles::new(&[p], now, true);
         let book = PriceBook::default();
         for ts in [weekly - 1, weekly, start - 1, start, now, now + 1] {
             let t = turn(ts, "Gemini 4 Neon");
-            c.add_boundary_turn("antigravity", &t, ts == start, &book);
+            c.add_turn("antigravity", &t, ts == start, &book);
             if ts <= now {
                 c.add_day(
                     t.day,
@@ -284,7 +291,7 @@ mod tests {
             (Some(2000), 40.),
         ] {
             let p = provider("codex", json!([limit("Weekly", WEEK, end, pct)]));
-            let c = Cycles::new(&[p], 1000);
+            let c = Cycles::new(&[p], 1000, true);
             let rows = c.rows();
             assert_eq!(rows.len(), 1);
             assert!(rows[0]["remainingTokens"].is_null());

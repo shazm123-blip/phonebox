@@ -1130,7 +1130,7 @@ struct AIUsageCard: View {
                 Spacer(minLength: 4)
             }
 
-            if let quota = summary.tightestQuota, showClaudeQuota || !quota.providerName.localizedCaseInsensitiveContains("claude") {
+            if let quota = summary.tightestQuota(showClaude: showClaudeQuota) {
                 tightestQuotaPill(quota: quota, compact: compact)
             }
         }

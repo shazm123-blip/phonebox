@@ -13,6 +13,8 @@ pub(super) struct Detail {
     pub turn_first: Option<i64>,
     pub turn_status: Option<&'static str>,
     pub step: Option<i64>,
+    timing_attempts: u8,
+    next_timing_ms: i64,
     pub has_input: bool,
     pub has_output: bool,
     pub has_read: bool,
@@ -199,8 +201,49 @@ fn timing(mut bytes: &[u8], created: i64) -> Option<(i64, Option<i64>)> {
     ))
 }
 
-pub(super) fn enrich_steps(path: &Path, turns: &mut [RecentTurn]) {
-    if turns.is_empty() {
+// A transcript append reparses the file. Keep timing results and retry
+// budgets only for matching steps in the same conversation.
+pub(super) fn reuse_timings(previous: &[RecentTurn], turns: &mut [RecentTurn]) {
+    let old: HashMap<_, _> = previous
+        .iter()
+        .filter_map(|t| Some(((t.detail.step?, t.ts_ms), &t.detail)))
+        .collect();
+    for turn in turns {
+        let detail = &mut turn.detail;
+        if let Some(step) = detail.step
+            && let Some(saved) = old.get(&(step, turn.ts_ms))
+        {
+            detail.duration = saved.duration;
+            detail.first = saved.first;
+            detail.timing_attempts = saved.timing_attempts;
+            detail.next_timing_ms = saved.next_timing_ms;
+        }
+    }
+}
+
+pub(super) fn enrich_steps(path: &Path, turns: &mut [RecentTurn], now_ms: i64) {
+    // Poll-driven only. Charge attempts before opening SQLite so a missing
+    // database or a busy writer is subject to the same backoff as a missing row.
+    const DELAYS_MS: [i64; 4] = [2_000, 5_000, 15_000, 60_000];
+    const RETRY_AGE_MS: i64 = 10 * 60 * 1000;
+    let mut due = Vec::new();
+    for turn in turns {
+        let detail = &mut turn.detail;
+        let Some(step) = detail.step else { continue };
+        if detail.duration.is_some()
+            || now_ms < detail.next_timing_ms
+            || (detail.timing_attempts > 0 && now_ms.saturating_sub(turn.ts_ms) > RETRY_AGE_MS)
+            || detail.timing_attempts as usize > DELAYS_MS.len()
+        {
+            continue;
+        }
+        if let Some(delay) = DELAYS_MS.get(detail.timing_attempts as usize) {
+            detail.next_timing_ms = now_ms.saturating_add(*delay);
+        }
+        detail.timing_attempts += 1;
+        due.push((step, turn));
+    }
+    if due.is_empty() {
         return;
     }
     let Some(conv) = path.ancestors().nth(3) else {
@@ -221,10 +264,7 @@ pub(super) fn enrich_steps(path: &Path, turns: &mut [RecentTurn]) {
     ) else {
         return;
     };
-    for turn in turns {
-        let Some(idx) = turn.detail.step else {
-            continue;
-        };
+    for (idx, turn) in due {
         let Ok(data) = stmt.query_row([idx], |row| row.get::<_, Vec<u8>>(0)) else {
             continue;
         };
@@ -324,6 +364,6 @@ pub(super) fn pi_file(
             .into_iter()
             .map(|((day, model), totals)| DayModelBucket { day, model, totals })
             .collect(),
-        recent_turns: turns,
+        recent_turns: Some(turns),
     }
 }
