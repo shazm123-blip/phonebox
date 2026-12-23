@@ -930,10 +930,12 @@ struct AIUsageCard: View {
     private func quotaSync(_ cycle: DinggaoQuotaCycle?, compact: Bool) -> some View {
         // The snapshot can stop changing entirely while the connection is down.
         TimelineView(.periodic(from: .now, by: 5)) { tick in
+            let passive = cycle?.passiveSample == true
             let stale = cycle?.isSyncOverdue(at: tick.date.addingTimeInterval(model.agentOffset)) == true
             let time = cycle?.syncLabel ?? "—"
+            let prefix = passive ? "最近采样 " : "额度同步 "
             VStack(alignment: .leading, spacing: 1) {
-                Text(compact ? "额度同步 " + time : time)
+                Text(compact ? prefix + time : time)
                     .panelFont(size: 12, weight: .medium)
                     .lineLimit(1).minimumScaleFactor(0.76)
                 if stale {
@@ -945,7 +947,7 @@ struct AIUsageCard: View {
             }
             .foregroundColor(stale ? .orange : stage.inkSecondary)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("额度同步 " + time + (stale ? "，已超过三分钟未更新" : ""))
+            .accessibilityLabel(prefix + time + (stale ? "，已超过三分钟未更新" : ""))
         }
     }
 
@@ -1060,7 +1062,7 @@ struct AIUsageCard: View {
                     price: cycle.estimate.label(tokens: cycle.usedTokens ?? 0),
                     missing: cycle.resetLabel.isEmpty ? "暂无重置时间" : "无本机记录")
         cycleAmount(showLabels ? "预计剩余" : nil, cycle.remainingTokens,
-                    price: cycle.remainingPriceLabel, missing: "—")
+                    price: cycle.remainingPriceLabel, missing: cycle.lowSample ? "样本过少" : "—")
     }
 
     private func cycleAmount(_ label: String?, _ tokens: Int64?, price: String, missing: String) -> some View {

@@ -196,6 +196,26 @@ final class DinggaoUsageMathTests: XCTestCase {
         XCTAssertFalse(summary.quotaCycles[2].isSyncOverdue(at: sync))
     }
 
+    func testPassiveSampleIsNeverOverdueAndLowSampleHidesProjection() {
+        let usage = PanelValue.parse(Data("""
+        {"today":"2026-12-23","timezoneOffsetSec":28800,"quotaCycles":[
+           {"provider":"Codex","windowSec":604800,"usedPct":46,"quotaUpdatedAt":1798038500000,"passiveSample":true},
+           {"provider":"AG · Gemini","windowSec":18000,"usedPct":0.2,"usedTokens":3000000,"lowSample":true,
+            "quotaUpdatedAt":1798039500000,"remainingTokens":null,"remainingUsd":null}
+         ]}
+        """.utf8))
+        let summary = DinggaoUsageMath.compute(usage: usage, work: .null, quotas: .null,
+                                               origin: .all, range: .today, breakdown: .models)
+        let codex = summary.quotaCycles[0]
+        let ag = summary.quotaCycles[1]
+        let later = Date(timeIntervalSince1970: 1_798_040_000)
+        XCTAssertTrue(codex.passiveSample)
+        XCTAssertFalse(codex.isSyncOverdue(at: later))
+        XCTAssertTrue(ag.lowSample)
+        XCTAssertNil(ag.remainingTokens)
+        XCTAssertTrue(ag.isSyncOverdue(at: later))
+    }
+
     func testExcludedReviewTokensDoNotMaskOtherMissingPrices() throws {
         let usage = PanelValue.parse(Data("""
         {"quotaCycles":[

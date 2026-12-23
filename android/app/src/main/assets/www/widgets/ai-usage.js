@@ -134,7 +134,7 @@ W['ai-usage'] = {
         'aiu-summary',
         h('div', 'aiu-kpi', h('div', 'aiu-val', fmtTokens(s.total)), h('div', 'aiu-lbl', t('w.aiUsage.tokens'))),
         h('div', 'aiu-kpi', h('div', 'aiu-val', cacheStr), h('div', 'aiu-lbl', t('w.aiUsage.cacheHit'))),
-        h('div', 'aiu-kpi', h('div', 'aiu-val', t('w.aiUsage.streak', { n: s.streak })), h('div', 'aiu-lbl', t(`w.aiUsage.${range}`))),
+        h('div', 'aiu-kpi', h('div', 'aiu-val', t('w.aiUsage.streak', { n: s.streak })), h('div', 'aiu-lbl', t(`w.aiUsage.${origin}`))),
       );
 
       if (s.total <= 0 && s.burn <= 0) {

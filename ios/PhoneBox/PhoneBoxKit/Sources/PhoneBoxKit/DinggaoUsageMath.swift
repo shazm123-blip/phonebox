@@ -165,9 +165,11 @@ public struct DinggaoQuotaCycle: Equatable, Sendable {
     public let estimate: UsageEstimate
     public let remainingTokens: Int64?
     public let remainingUsd: Double?
+    public let passiveSample: Bool
+    public let lowSample: Bool
 
     public func isSyncOverdue(at now: Date) -> Bool {
-        guard let syncedAt else { return false }
+        guard !passiveSample, let syncedAt else { return false }
         return now.timeIntervalSince(syncedAt) > 180
     }
 
@@ -1245,7 +1247,9 @@ public enum DinggaoUsageMath {
                 usedTokens: row["usedTokens"].double.flatMap(Int64.init(exactly:)),
                 estimate: UsageEstimate(row["estimateUsd"]),
                 remainingTokens: row["remainingTokens"].double.flatMap(Int64.init(exactly:)),
-                remainingUsd: row["remainingUsd"].double
+                remainingUsd: row["remainingUsd"].double,
+                passiveSample: row["passiveSample"].bool(),
+                lowSample: row["lowSample"].bool()
             )
         }
     }

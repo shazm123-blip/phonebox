@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 const FIVE: i64 = 18_000;
 const WEEK: i64 = 604_800;
+// Below 2%, 0.1%-step rounding and early cache variance distort linear projection.
+const MIN_ESTIMATE_PCT: f64 = 2.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Pool {
@@ -48,6 +50,7 @@ struct Cycle {
     seconds: i64,
     end: Option<i64>,
     quota_updated_at: Option<i64>,
+    passive_sample: bool,
     attributable: bool,
     first_full_day: i64,
     subagent_tokens: i64,
@@ -98,6 +101,7 @@ impl Cycles {
                     pool,
                     seconds,
                     end,
+                    passive_sample: provider.id == "codex" && provider.source == "local",
                     attributable: pool != Pool::Codex || codex_attributed,
                     quota_updated_at: provider.updated_at.filter(|&ts| ts > 0),
                     first_full_day: end.map_or(i64::MAX, |ts| {
@@ -177,9 +181,11 @@ impl Cycle {
         let start = self.end.map(|end| end - self.seconds * 1000);
         let used =
             self.attributable && self.end.is_some() && (self.tokens > 0 || self.percent == 0.);
+        let low_sample =
+            used && self.tokens > 0 && self.percent > 0. && self.percent < MIN_ESTIMATE_PCT;
         let ratio = if self.attributable && self.end.is_some() && self.percent == 100. {
             Some(0.)
-        } else if used && self.tokens > 0 && self.percent > 0. {
+        } else if used && !low_sample && self.tokens > 0 && self.percent > 0. {
             Some((100. - self.percent) / self.percent)
         } else {
             None
@@ -191,7 +197,7 @@ impl Cycle {
                 self.price.total().map(|p| p * factor)
             }
         });
-        json!({
+        let mut row = json!({
             "provider": self.pool.name(), "windowSec": self.seconds,
             "quotaUpdatedAt": self.quota_updated_at,
             "startsAt": start, "resetsAt": self.end, "usedPct": self.percent,
@@ -199,7 +205,14 @@ impl Cycle {
             "subagentTokens": used.then_some(self.subagent_tokens),
             "remainingTokens": ratio.map(|factor| (self.tokens as f64 * factor).round() as i64),
             "remainingUsd": dollars,
-        })
+        });
+        if self.passive_sample {
+            row["passiveSample"] = json!(true);
+        }
+        if low_sample {
+            row["lowSample"] = json!(true);
+        }
+        row
     }
 }
 
@@ -296,6 +309,35 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert!(rows[0]["remainingTokens"].is_null());
             assert!(rows[0]["remainingUsd"].is_null());
+            assert_eq!(rows[0]["passiveSample"], true);
         }
+    }
+
+    #[test]
+    fn low_usage_percent_suppresses_noisy_projection() {
+        let now = 1_800_000_000_000i64;
+        let book = PriceBook::default();
+        let ag_low = provider(
+            "antigravity",
+            json!([limit("5-hour (Gemini)", FIVE, Some(now + 3_600_000), 0.2)]),
+        );
+        let mut c = Cycles::new(&[ag_low], now, true);
+        c.add_turn("antigravity", &turn(now, "Gemini 4 Neon"), false, &book);
+        let row = &c.rows()[0];
+        assert_eq!(row["usedTokens"], 100_000);
+        assert_eq!(row["lowSample"], true);
+        assert!(row["remainingTokens"].is_null());
+        assert!(row["remainingUsd"].is_null());
+        assert!(row.get("passiveSample").is_none());
+
+        let ag_ok = provider(
+            "antigravity",
+            json!([limit("5-hour (Gemini)", FIVE, Some(now + 3_600_000), 2.0)]),
+        );
+        let mut c = Cycles::new(&[ag_ok], now, true);
+        c.add_turn("antigravity", &turn(now, "Gemini 4 Neon"), false, &book);
+        let row = &c.rows()[0];
+        assert!(row.get("lowSample").is_none());
+        assert_eq!(row["remainingTokens"], 4_900_000);
     }
 }
