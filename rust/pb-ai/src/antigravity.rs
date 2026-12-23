@@ -817,6 +817,10 @@ struct CmdOutput {
     auth_detected: bool,
 }
 
+fn should_strip_antigravity_env(key: &str) -> bool {
+    key.starts_with("ANTIGRAVITY_") || key == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+}
+
 fn run_command_bounded(
     program: &str,
     args: &[&str],
@@ -831,6 +835,11 @@ fn run_command_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .current_dir("/tmp");
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(should_strip_antigravity_env) {
+            cmd.env_remove(k);
+        }
+    }
     for &(k, v) in envs {
         cmd.env(k, v);
     }
@@ -1429,5 +1438,37 @@ mod tests {
             "pages": [{ "enabled": true, "widgets": [{ "type": "codexbar" }] }]
         });
         assert!(!show_antigravity_quota(cfg_off.as_object().unwrap()));
+    }
+
+    #[test]
+    fn command_runner_strips_inherited_antigravity_env_and_keeps_explicit_overrides() {
+        assert!(should_strip_antigravity_env("ANTIGRAVITY_APP_DATA_DIR"));
+        assert!(should_strip_antigravity_env("ANTIGRAVITY_CSRF_TOKEN"));
+        assert!(should_strip_antigravity_env(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+        ));
+        assert!(!should_strip_antigravity_env("AGY_CLI_DISABLE_AUTO_UPDATE"));
+        assert!(!should_strip_antigravity_env("HOME"));
+
+        let out = run_command_bounded(
+            "/usr/bin/env",
+            &[],
+            &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+            Duration::from_secs(2),
+            65_536,
+            false,
+        )
+        .expect("env executed");
+        assert_eq!(out.exit_code, Some(0));
+        let keys: Vec<&str> = out
+            .stdout
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+            .collect();
+        assert!(keys.contains(&"AGY_CLI_DISABLE_AUTO_UPDATE"));
+        assert!(
+            !keys.iter().any(|k| should_strip_antigravity_env(k)),
+            "inherited Antigravity session env leaked into subprocess"
+        );
     }
 }
