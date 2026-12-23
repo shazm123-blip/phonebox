@@ -117,6 +117,8 @@ struct CachedFileSummary {
     session_id: Option<String>,
     #[serde(default)]
     is_cindy_originator: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_account: Option<String>,
     #[serde(default)]
     spawned_conv_ids: Vec<String>,
     codex_subagent: bool,
@@ -179,6 +181,7 @@ struct UsageCacheState {
     cached_response: Option<Value>,
     cached_quotas: Vec<crate::quotas::QuotaProvider>,
     cached_codex_home: Option<PathBuf>,
+    cached_codex_account: Option<String>,
     last_payload_body: Option<Value>,
     last_changed_ms: i64,
     discovered_files: Vec<DiscoveredFile>,
@@ -246,8 +249,13 @@ impl UsageMonitor {
     }
 
     pub fn with_quota_monitor(&self, monitor: &Arc<crate::quotas::QuotaMonitor>) -> Value {
-        let (quotas, home) = monitor.usage_snapshot();
-        self.response_with_quotas(now_epoch_ms(), &quotas, home.as_deref())
+        let (quotas, scope) = monitor.usage_snapshot();
+        self.response_with_quotas_and_account(
+            now_epoch_ms(),
+            &quotas,
+            scope.as_ref().map(|s| s.home.as_path()),
+            scope.as_ref().and_then(|s| s.account_key.as_deref()),
+        )
     }
 
     fn response_with_quotas(
@@ -256,11 +264,22 @@ impl UsageMonitor {
         quotas: &[crate::quotas::QuotaProvider],
         codex_home: Option<&Path>,
     ) -> Value {
+        self.response_with_quotas_and_account(now_ms, quotas, codex_home, None)
+    }
+
+    fn response_with_quotas_and_account(
+        &self,
+        now_ms: i64,
+        quotas: &[crate::quotas::QuotaProvider],
+        codex_home: Option<&Path>,
+        codex_account: Option<&str>,
+    ) -> Value {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now_inst = Instant::now();
         if let (Some(last), Some(resp)) = (st.last_refresh, st.cached_response.as_ref())
             && now_inst.saturating_duration_since(last) < REFRESH_TTL
             && st.cached_codex_home.as_deref() == codex_home
+            && st.cached_codex_account.as_deref() == codex_account
             && st.cached_quotas == quotas
         {
             return resp.clone();
@@ -293,8 +312,16 @@ impl UsageMonitor {
             st.last_discovery = Some(now_inst);
         }
 
-        let resp = build_snapshot(&mut st, now_ms, &prices.active, quotas, codex_home);
+        let resp = build_snapshot(
+            &mut st,
+            now_ms,
+            &prices.active,
+            quotas,
+            codex_home,
+            codex_account,
+        );
         st.cached_codex_home = codex_home.map(Path::to_owned);
+        st.cached_codex_account = codex_account.map(str::to_owned);
         st.cached_quotas = quotas.to_vec();
         drop(prices);
         if st.disk_dirty {
@@ -948,6 +975,7 @@ fn parse_antigravity_transcript(
         dedup_key: conv_id.map(|id| format!("agy:{id}")),
         session_id: conv_id.map(|id| format!("antigravity:{id}")),
         is_cindy_originator,
+        codex_account: None,
         spawned_conv_ids,
         codex_subagent: false,
         day_buckets,
@@ -978,6 +1006,7 @@ fn parse_codex_rollout(
     let mut recent_turns: Vec<RecentTurn> = Vec::new();
     let mut thread_id: Option<String> = None;
     let mut is_cindy_originator = false;
+    let mut codex_account: Option<String> = None;
     let mut codex_subagent = false;
     let mut current_model = "Codex".to_string();
     let mut prev_total = (0i64, 0i64, 0i64, 0i64); // (raw_in, cached_in, cache_write, out)
@@ -1016,6 +1045,13 @@ fn parse_codex_rollout(
                             && orig.to_ascii_lowercase().starts_with("cindy")
                         {
                             is_cindy_originator = true;
+                        }
+                        if let Some(acct) = payload
+                            .get("creator_account_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            codex_account = Some(crate::quotas::codex_account_key(acct));
                         }
                     }
                 }
@@ -1186,6 +1222,7 @@ fn parse_codex_rollout(
         session_id: (!file_name.is_empty())
             .then(|| format!("codex:{}", file_name.trim_end_matches(".zst"))),
         is_cindy_originator,
+        codex_account,
         spawned_conv_ids: Vec::new(),
         codex_subagent,
         day_buckets,
@@ -1358,6 +1395,7 @@ fn parse_claude_project_jsonl(
         dedup_key: (!stem.is_empty()).then(|| format!("claude:{stem}")),
         session_id: (!stem.is_empty()).then(|| format!("claude:{stem}")),
         is_cindy_originator: false,
+        codex_account: None,
         spawned_conv_ids: Vec::new(),
         codex_subagent: false,
         day_buckets,
@@ -1535,6 +1573,7 @@ fn build_snapshot(
     book: &price_book::PriceBook,
     quotas: &[crate::quotas::QuotaProvider],
     codex_home: Option<&Path>,
+    codex_account: Option<&str>,
 ) -> Value {
     let mut cycles = cycles::Cycles::new(quotas, now_ms, codex_home.is_some());
     let threshold = book.long_context_above;
@@ -1815,10 +1854,17 @@ fn build_snapshot(
 
         // Account-local dedup must precede global mirror dedup. The seven-day
         // request history covers both windows. Daily ledgers have no account ID.
-        if df.family == "codex"
-            && account_dirs
-                .as_ref()
-                .is_some_and(|dirs| dirs.iter().any(|dir| df.path.starts_with(dir)))
+        // When the winning rollout carries a `creator_account_id`, match rollouts
+        // of that same account across both Cindy and external Codex directories
+        // while still isolating different accounts.
+        let in_selected_account = df.family == "codex"
+            && match (codex_account, summary.codex_account.as_deref()) {
+                (Some(target), Some(acct)) => acct == target,
+                _ => account_dirs
+                    .as_ref()
+                    .is_some_and(|dirs| dirs.iter().any(|dir| df.path.starts_with(dir))),
+            };
+        if in_selected_account
             && summary
                 .dedup_key
                 .as_ref()
@@ -2986,6 +3032,57 @@ mod tests {
         assert_eq!(snap["quotaCycles"][0]["usedTokens"], 700);
         assert_eq!(snap["quotaCycles"][0]["remainingTokens"], 2100);
         assert_eq!(snap["live"]["lastFiveHourTokens"]["all"], 1000);
+    }
+
+    #[test]
+    fn codex_cycles_merge_same_account_across_external_and_cindy_and_isolate_others() {
+        let home = TempHome::new("same-account-merge");
+        let cindy = home.0.join("Library/Application Support/CindyGlobal/codex-home");
+        let external = home.0.join(".codex");
+        let now = now_epoch_ms();
+        let expiry = now / 1000 + 3600;
+        let iso = |ms: i64| {
+            let secs = ms.div_euclid(1000);
+            let day = secs.div_euclid(86_400);
+            let sod = secs.rem_euclid(86_400);
+            format!(
+                "{}T{:02}:{:02}:{:02}Z",
+                format_ymd_days(day),
+                sod / 3600,
+                (sod % 3600) / 60,
+                sod % 60
+            )
+        };
+        let earlier = iso(now - 120_000);
+        let later = iso(now - 60_000);
+        let write_rollout = |dir: &Path, name: &str, id: &str, orig: &str, acct: &str, ts: &str, input: i64, pct: f64| {
+            let meta = json!({"type":"session_meta","payload":{"id":id,"originator":orig,"creator_account_id":acct}});
+            let ctx = json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra"}});
+            let turn = json!({"type":"event_msg","timestamp":ts,"payload":{"type":"token_count",
+                "rate_limits":{"primary":{"window_minutes":300,"used_percent":pct,"resets_at":expiry}},
+                "info":{"total_token_usage":{"input_tokens":input,"output_tokens":0}}}});
+            write_file(&dir.join(format!("sessions/rollout-{name}.jsonl")), &format!("{meta}\n{ctx}\n{turn}\n"));
+        };
+        write_rollout(&cindy, "c1", "c1", "cindy", "acct-secret-1", &earlier, 700_000, 40.0);
+        write_rollout(&external, "c1-copy", "c1", "cindy", "acct-secret-1", &earlier, 700_000, 40.0);
+        write_rollout(&external, "e1", "e1", "Codex Desktop", "acct-secret-1", &later, 300_000, 50.0);
+        write_rollout(&external, "o1", "o1", "Codex Desktop", "acct-secret-2", &later, 900_000, 99.0);
+
+        let mut quotas = crate::quotas::QuotaMonitor::with_paths(
+            cindy.join("sessions"),
+            home.0.join("claude.json"),
+        );
+        Arc::get_mut(&mut quotas).unwrap().scan_home = Some(home.0.clone());
+        let mon = UsageMonitor::with_codex_home(home.0.clone(), None, Some(cindy));
+        let snap = mon.with_quota_monitor(&quotas);
+        let cycle = &snap["quotaCycles"][0];
+        assert_eq!(cycle["usedPct"], 50.0);
+        assert_eq!(cycle["usedTokens"], 1_000_000);
+        assert_eq!(cycle["remainingTokens"], 1_000_000);
+        assert_eq!(snap["live"]["lastFiveHourTokens"]["all"], 1_900_000);
+        let rendered = snap.to_string();
+        assert!(!rendered.contains("acct-secret-1"));
+        assert!(!rendered.contains("acct-secret-2"));
     }
 
     #[test]

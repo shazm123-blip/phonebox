@@ -363,6 +363,7 @@ pub(super) fn pi_file(
         dedup_key: Some(sid.clone()),
         session_id: Some(sid),
         is_cindy_originator: cindy,
+        codex_account: None,
         spawned_conv_ids: vec![],
         codex_subagent: false,
         day_buckets: daily
