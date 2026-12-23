@@ -1,7 +1,6 @@
 import Foundation
 
-/// A pairing link from the desktop agent's QR code, parsed with the same rules as the Android app
-/// (android/app/src/main/java/net/oxog/phonebox/deskpanel/AgentLink.kt, `PairLink`).
+/// A pairing link from the desktop agent's QR code.
 ///
 /// Accepted forms:
 /// - `https://ersinkoc.github.io/phonebox/pair/#v=1&pc=…&fp=…&port=…&h=…&c=…`

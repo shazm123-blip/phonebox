@@ -3,29 +3,17 @@
 #
 #   ./scripts/install.sh                 # build and install the agent, then start it
 #   ./scripts/install.sh --autostart     # ... and start it at login (systemd user service / launchd agent)
-#   ./scripts/install.sh --apk           # ... and install the panel app on the connected phone
-#   ./scripts/install.sh --serial <id>   # pick the phone when several devices are connected
 #
-# Needs the .NET 10 SDK (https://dotnet.microsoft.com/download) and adb:
-#   Ubuntu/Debian: sudo apt install adb       Fedora: sudo dnf install android-tools       macOS: brew install android-platform-tools
+# Needs the .NET 10 SDK (https://dotnet.microsoft.com/download).
 # Optional, for more widgets on Linux: playerctl (now playing), wireplumber or pulseaudio-utils (volume), xprintidle.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-autostart=0; apk=0; serial=""
+autostart=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --autostart) autostart=1 ;;
-    --apk) apk=1 ;;
-    --serial)
-      if [[ $# -lt 2 || -z $2 || $2 == -* ]]; then
-        echo "--serial needs a value" >&2
-        exit 2
-      fi
-      serial="$2"
-      shift
-      ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -140,33 +128,6 @@ EOF
 else
   echo "==> Starting the agent"
   nohup "$app/PhoneBoxAgent" >/dev/null 2>&1 &
-fi
-
-if [ "$apk" = 1 ]; then
-  adb="$(command -v adb || true)"
-  [ -n "$adb" ] || { echo "adb not found (see the top of this script)" >&2; exit 1; }
-  built="$root/android/app/build/outputs/apk/release/app-release.apk"
-  sources="$root/android/app/src"
-  apkfile=""
-  for candidate in "$root"/dist/PhoneBox-*.apk "$built"; do
-    if [ -f "$candidate" ] && { [ -z "$apkfile" ] || [ "$candidate" -nt "$apkfile" ]; }; then
-      apkfile="$candidate"
-    fi
-  done
-  if [ -z "$apkfile" ] || { [ -d "$sources" ] && [ -n "$(find "$sources" -type f -newer "$apkfile" -print -quit)" ]; }; then
-    echo "==> Building the APK (needs the Android SDK)"
-    (cd "$root/android" && chmod +x gradlew && ./gradlew assembleRelease --console=plain -q)
-    apkfile="$built"
-  fi
-  echo "==> Installing $(basename "$apkfile") on the phone"
-  # Bash 3.2 treats an empty array as unset under nounset (the macOS system shell).
-  if [ -n "$serial" ]; then
-    "$adb" -s "$serial" install -r "$apkfile"
-    "$adb" -s "$serial" shell am start -n net.oxog.phonebox.deskpanel/.MainActivity >/dev/null
-  else
-    "$adb" install -r "$apkfile"
-    "$adb" shell am start -n net.oxog.phonebox.deskpanel/.MainActivity >/dev/null
-  fi
 fi
 
 # its port: the one saved in its settings (#682), 8765 unless changed under Settings › System › Local port

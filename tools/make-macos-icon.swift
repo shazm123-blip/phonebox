@@ -1,11 +1,8 @@
-// Draws the PhoneBox app icon (the Android launcher icon's monitor, bars and dot on a rounded dark tile, the shape macOS
-// expects: an 824 px tile centred in a 1024 px canvas) and writes packaging/macos/PhoneBox.icns. A Mac is needed for
-// iconutil; the .icns is committed, so builds do not run this. Re-run it only when the artwork changes:
+// Draws the PhoneBox app icon (monitor, bars and dot on a rounded dark tile, the shape macOS expects: an 824 px tile
+// centred in a 1024 px canvas) and writes packaging/macos/PhoneBox.icns. A Mac is needed for iconutil; the .icns is
+// committed, so builds do not run this. Re-run it only when the artwork changes:
 //
 //   swift tools/make-macos-icon.swift            # from the repository root
-//
-// The geometry is android/app/src/main/res/drawable/ic_launcher_fg.xml (viewport 18..90, its safe zone) and the
-// background colour is ic_bg in android/app/src/main/res/values/themes.xml.
 import AppKit
 import ImageIO
 import UniformTypeIdentifiers

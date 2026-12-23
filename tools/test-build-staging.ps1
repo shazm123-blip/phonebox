@@ -2,20 +2,11 @@ $ErrorActionPreference = 'Stop'
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('phonebox-build-test-' + [guid]::NewGuid().ToString('N'))
 $scriptPath = Join-Path $fixture 'scripts/build.ps1'
 $project = Join-Path $fixture 'agent/PhoneBox.Agent/PhoneBox.Agent.csproj'
-$wrapper = Join-Path $fixture 'android/gradlew.bat'
-$apk = Join-Path $fixture 'android/app/build/outputs/apk/release/app-release.apk'
-foreach ($path in @($scriptPath, $project, $apk)) {
+foreach ($path in @($scriptPath, $project)) {
     New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../scripts/build.ps1') -Destination $scriptPath
 [IO.File]::WriteAllText($project, '<Project><PropertyGroup><Version>0.0.1</Version></PropertyGroup></Project>')
-[IO.File]::WriteAllText($apk, 'fixture apk')
-if ($env:OS -eq 'Windows_NT') {
-    [IO.File]::WriteAllText($wrapper, "@exit /b 0`r`n")
-} else {
-    [IO.File]::WriteAllText($wrapper, "#!/bin/sh`nexit 0`n")
-    chmod +x $wrapper
-}
 
 $fakeBuild = [pscustomobject]@{ Stages = [System.Collections.Generic.List[string]]::new(); Fail = $false }
 function dotnet {
