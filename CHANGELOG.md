@@ -161,6 +161,13 @@
   NVIDIA adapter appears). The live stream leaves out a state frame that only repeats the last one, with one at least
   every other second, and its settings version comes from the 500 ms stat cache.
 
+## 0.12.0 — 2026-12-24
+
+- **Standalone Thermal page**: added rootless macOS `GET /api/thermal` endpoint (AppleSMC temps/fans/power, IOReport + pmgr DVFS CPU frequency, per-core loads, memory breakdown, disk/network/GPU waves, top apps, and 10m/30m/1h series), native iOS/iPadOS `ThermalCard`/`ThermalCharts`, responsive web widget (`web/www/widgets/thermal.js`), and P0–P2 telemetry optimizations.
+- **AI usage & quota accuracy**: reconciled Cindy subagents and priced usage by quota cycle; separated Pi Google AI Ultra monthly totals from Antigravity windows; merged same-account Codex usage and fresher rate limits across `~/.codex` and Cindy Codex directories via one-way account fingerprints; stripped inherited `ANTIGRAVITY_*`/`AGY_CLI_FORCE_FILE_TOKEN_STORAGE` env vars when invoking `agy`; avoided false sync-timeout warnings on passive local Codex samples and suppressed noisy `< 2%` linear projections; fixed the web panel streak KPI label.
+- **iOS & iPadOS 15**: prevented iPadOS 15 crashes, aligned compact quota typography, and made Claude rows opt-in on the usage dashboard.
+- **Repository cleanup**: moved shared web panel assets from `android/app/src/main/assets/www` to `web/www` and removed the standalone Android client, Kotlin checks, APK install scripts, and Android/APK CI jobs.
+
 ## 0.11.0 — 2026-12-09
 
 - **Custom fonts (#1405, #1495, [enesoglu](https://github.com/enesoglu))**: upload a TTF, OTF or WOFF2 file up to 4 MB
