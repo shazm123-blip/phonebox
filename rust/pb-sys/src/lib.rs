@@ -10,6 +10,7 @@ pub mod monitor;
 pub mod net;
 pub mod procs;
 pub mod smc;
+pub mod thermal;
 
 #[cfg(test)]
 mod tests {
@@ -219,6 +220,119 @@ mod tests {
                 "valid PNG signature"
             );
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rootless_thermal_fans_dvfs_memory_and_series_work() {
+        assert!(smc::is_ssd_key("TH0a"));
+        assert!(smc::is_ssd_key("TN00"));
+        assert!(!smc::is_ssd_key("TNLc"));
+        assert!(smc::is_battery_key("TB0T"));
+        assert!(!smc::is_battery_key("TB0P"));
+
+        assert_eq!(thermal::normalize_dvfs_freq_ghz(4_608_000), Some(4.608));
+        assert_eq!(thermal::normalize_dvfs_freq_ghz(3_504_000_000), Some(3.504));
+        assert_eq!(thermal::normalize_dvfs_freq_ghz(2_400), Some(2.4));
+        assert_eq!(thermal::normalize_dvfs_freq_ghz(1), None);
+
+        assert_eq!(thermal::classify_temp_status(Some(38.0)), "cool");
+        assert_eq!(thermal::classify_temp_status(Some(54.0)), "normal");
+        assert_eq!(thermal::classify_temp_status(Some(78.0)), "warm");
+        assert_eq!(thermal::classify_temp_status(Some(92.0)), "hot");
+
+        let cores = cpu_mem::per_core_cpu_times();
+        assert_eq!(cores.len(), cpu_mem::logical_cpus());
+        let (p, e) = cpu_mem::perf_core_counts();
+        assert!(p + e > 0);
+        let mem = cpu_mem::memory_breakdown();
+        assert!(mem.total_gb > 1.0 && mem.used_gb > 0.0 && mem.used_gb <= mem.total_gb);
+
+        // Bucket downsampling preserves window bounds
+        let mut hist = std::collections::VecDeque::new();
+        for i in 0..180 {
+            hist.push_back(thermal::ThermalPoint {
+                t: 1000 + i * 2,
+                cpu: Some(50.0 + (i % 10) as f64),
+                gpu: Some(46.0),
+                ssd: Some(29.0),
+                battery: Some(27.0),
+                fan_rpm: 2000.0,
+                fan_pct: 35.0,
+            });
+        }
+        let buckets = thermal::bucket_series(&hist, 1000 + 360, 600, 60);
+        assert_eq!(buckets.len(), 60);
+
+        let tmp = std::env::temp_dir().join(format!("pb-sys-thermal-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let cfg = Arc::new(pb_config::ConfigStore::new(tmp.join("config.json")));
+        let pm = procs::ProcessMonitor::new();
+        pm.sample_now();
+        let tm = thermal::ThermalMonitor::new(cfg, pm);
+        let snap = tm.read_blocking();
+        assert!(snap.host.read_only);
+        assert!(!snap.host.chip.is_empty());
+        assert_eq!(snap.cpu.cores.len(), cpu_mem::logical_cpus());
+        assert!(snap.memory.total_gb > 1.0);
+        assert!(snap.uptime_sec > 0);
+        assert!(!snap.series.m10.is_empty());
+        let json = serde_json::to_value(&*snap).expect("serialize ThermalSnapshot");
+        assert!(json.get("fans").is_some());
+        assert!(json.get("temps").is_some());
+        assert!(json.get("power").is_some());
+        assert!(json.get("series").and_then(|s| s.get("10m")).is_some());
+
+        // P0: Representative SMC key selection and shared temp cache
+        let sample_keys: Vec<u32> = (0..34).collect();
+        let picked = smc::select_representative_keys(&sample_keys, 10);
+        assert_eq!(picked.len(), 10);
+        assert_eq!(picked[0], 0);
+        assert!(picked[9] >= 30);
+        assert_eq!(
+            smc::select_representative_keys(&[1, 2, 3], 10),
+            vec![1, 2, 3]
+        );
+        smc::clear_shared_temps();
+        assert!(smc::recent_shared_temps(std::time::Duration::from_secs(3)).is_none());
+        smc::publish_shared_temps(Some(51.2), Some(47.8));
+        assert_eq!(
+            smc::recent_shared_temps(std::time::Duration::from_secs(3)),
+            Some((Some(51.2), Some(47.8)))
+        );
+        assert!(smc::recent_shared_temps(std::time::Duration::ZERO).is_none());
+
+        // P1: Pre-serialized cache fast path and ?window= projection
+        assert_eq!(
+            thermal::ThermalWindow::parse("10m"),
+            Some(thermal::ThermalWindow::M10)
+        );
+        assert_eq!(
+            thermal::ThermalWindow::parse("30m"),
+            Some(thermal::ThermalWindow::M30)
+        );
+        assert_eq!(
+            thermal::ThermalWindow::parse("1h"),
+            Some(thermal::ThermalWindow::H1)
+        );
+        assert_eq!(thermal::ThermalWindow::parse("bad"), None);
+        let full_json = tm.try_read_cached_json(None).expect("warm cache hit");
+        let win_json = tm
+            .try_read_cached_json(Some(thermal::ThermalWindow::M10))
+            .expect("warm window hit");
+        assert!(win_json.len() < full_json.len());
+        let win_val: serde_json::Value =
+            serde_json::from_str(&win_json).expect("valid window json");
+        assert!(!win_val["series"]["10m"].as_array().unwrap().is_empty());
+        assert!(win_val["series"]["30m"].as_array().unwrap().is_empty());
+        assert!(win_val["series"]["1h"].as_array().unwrap().is_empty());
+
+        // P2: TTL-gated ProcessMonitor sampling does not wake idle loop and releases cleanly
+        let pm2 = procs::ProcessMonitor::new();
+        pm2.prime_if_cold();
+        let g1 = pm2.snapshot_or_sample_with_ttl(std::time::Duration::from_secs(60));
+        assert!(!g1.is_empty());
+        pm2.release_if_idle();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

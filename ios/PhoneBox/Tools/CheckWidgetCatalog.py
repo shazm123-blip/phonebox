@@ -37,7 +37,7 @@ rust = (root / "rust/app/src/units/mod.rs").read_text()
 lan = (root / "rust/pb-tls/src/lan.rs").read_text().split("pub fn allowed_over_lan", 1)[1]
 exact, segments = lan.split("const SEGMENTS:", 1)
 prefixes = re.findall(r'"(/api/[\w/-]+)"', segments.split("];", 1)[0])
-paths = set(routes.values()) | {"controls/state", "controls/levels", "config", "work", "quotas", "ai-usage",
+paths = set(routes.values()) | {"controls/state", "controls/levels", "config", "work", "quotas", "ai-usage", "thermal",
                                 "ha/states", "camera", "calendar", "media", "lyrics", "spectrum",
                                 "computer-time", "console", "guba", "state", "stocks/minutes"}
 invalid = []

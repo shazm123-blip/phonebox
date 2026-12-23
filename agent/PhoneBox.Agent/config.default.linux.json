@@ -188,6 +188,7 @@
     { "template": "ai-usage" },
     { "template": "work" },
     { "template": "system" },
+    { "template": "thermal" },
     { "template": "procs" },
     { "template": "deck" },
     { "template": "music" },

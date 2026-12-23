@@ -629,7 +629,7 @@ fn normalize_pages(raw_pages: Option<&Value>) -> Value {
             arr.iter().filter(|p| p.is_object()).cloned().collect()
         }
         _ => [
-            "home", "ai", "ai-usage", "work", "system", "procs", "deck", "music",
+            "home", "ai", "ai-usage", "work", "system", "thermal", "procs", "deck", "music",
         ]
         .into_iter()
         .map(|t| json!({ "template": t }))

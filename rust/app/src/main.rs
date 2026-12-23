@@ -421,6 +421,9 @@ async fn run_server(
     sys_monitor.spawn();
     let proc_monitor = pb_sys::procs::ProcessMonitor::new();
     proc_monitor.spawn();
+    let thermal_monitor =
+        pb_sys::thermal::ThermalMonitor::new(config_store.clone(), proc_monitor.clone());
+    thermal_monitor.spawn();
     let app_catalog = pb_sys::apps::AppCatalog::new(config_store.clone());
     let session_monitor = pb_ai::sessions::SessionMonitor::new(config_store.clone());
     let ai_activity = pb_ai::ai_activity::AiActivityTracker::new();
@@ -736,6 +739,7 @@ async fn run_server(
     let sys = units::pb_sys::SysState {
         procs: proc_monitor,
         apps: app_catalog,
+        thermal: thermal_monitor,
         config: config_store.clone(),
     };
     let ai = units::pb_ai::AiState {

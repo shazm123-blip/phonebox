@@ -423,6 +423,7 @@ pub mod port {
             ("GET", "/api/quotas") => "GET /api/quotas",
             ("POST", "/api/quotas/refresh") => "POST /api/quotas/refresh",
             ("GET", "/api/ai-usage") => "GET /api/ai-usage",
+            ("GET", "/api/thermal") => "GET /api/thermal",
             ("POST", "/api/refresh") => "POST /api/refresh",
             ("POST", "/api/restart") => "POST /api/restart",
             ("POST", "/api/rules/pause") => "POST /api/rules/pause",

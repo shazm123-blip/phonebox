@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 pub struct SysState {
     pub procs: Arc<pb_sys::procs::ProcessMonitor>,
     pub apps: Arc<pb_sys::apps::AppCatalog>,
+    pub thermal: Arc<pb_sys::thermal::ThermalMonitor>,
     pub config: Arc<pb_config::ConfigStore>,
 }
 
@@ -226,4 +227,28 @@ pub async fn get_network_adapters() -> Response {
     let list = pb_sys::net::adapters();
     let val = serde_json::to_value(&list).unwrap_or_else(|_| json!([]));
     json_resp(StatusCode::OK, &val)
+}
+
+/// `GET /api/thermal[?window=10m|30m|1h]` — rootless macOS fans, temperatures, per-core CPU, memory, disk I/O, power & top apps.
+/// Hot requests return pre-serialized JSON directly without `spawn_blocking` or `serde_json::Value` re-encoding.
+pub async fn get_thermal(State(st): State<SysState>, req: Request) -> Response {
+    let window = query_param(req.uri().query(), "window")
+        .and_then(|w| pb_sys::thermal::ThermalWindow::parse(&w));
+    let body = if let Some(cached) = st.thermal.try_read_cached_json(window) {
+        cached
+    } else {
+        let thermal = st.thermal.clone();
+        match tokio::task::spawn_blocking(move || thermal.read_blocking_json(window)).await {
+            Ok(json) => json,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        )
+        .body(Body::from((*body).clone()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
