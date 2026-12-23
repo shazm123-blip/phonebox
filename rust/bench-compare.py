@@ -66,7 +66,7 @@ def main():
     before, after, out = (Path(p).resolve() for p in sys.argv[1:])
     out.mkdir(exist_ok=True, parents=True)
     binaries = dict(before=before, after=after)
-    inputs = cmd("git", "ls-files", "-co", "--exclude-standard", "--", "rust", "android/app/src/main/assets/www",
+    inputs = cmd("git", "ls-files", "-co", "--exclude-standard", "--", "rust", "web/www",
                  "agent/PhoneBox.Agent").splitlines()
     sources = {p: digest(ROOT/p) for p in inputs
                if (ROOT/p).is_file() and (not p.startswith("rust/") or p.endswith((".rs", ".m", ".toml", ".lock")))}

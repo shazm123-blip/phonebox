@@ -16,7 +16,7 @@
 - Windows-only units (15 files, ~3.4k LOC: `Tray.cs`, `JobObject.cs`, `AudioControl.cs`, `MediaMonitor.cs`, `WindowsGpu.cs`, `ControlDeck.Windows.cs`, `Wsl*`, `WindowsZones.cs`, `WebViewDoctor.cs`, `BatteryMonitor.{Razer,Corsair}.cs`, `ComputerTime.cs`)
 - Linux-only units (7 files, 1,970 LOC: `Unix/Pulse*`, `Unix/KWin*`, `Unix/Kde*`, `Unix/ComputerNotifications.cs`, `AppCatalog.Linux.cs`, `OtherGames.Linux.cs`)
 - Optional third-party integrations (44 files, 15,980 LOC: Bambu/Klipper/OctoPrint, MQTTnet, MailKit, Discord, Slack, Steam, Jellyfin, Home Assistant, PhotoFrame, CameraFeeds, OtherGames, LlamaSwap, Trello, Gitea, Immich, Feeds, Calendar, Stocks, Lyrics) — deferred to Phase 2
-- Frontend web assets (`android/app/src/main/assets/www/*`, `settings.html`, `cast.html`) and mobile clients (`android/`, `ios/`) — **keep** as-is
+- Frontend web assets (`web/www/*`, `settings.html`, `cast.html`) and mobile client (`ios/`) — **keep** as-is
 
 ---
 

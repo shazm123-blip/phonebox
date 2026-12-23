@@ -16,7 +16,7 @@ Consequences: Cuts out ~21k LOC and eliminates `NAudio`, `Windows.*`, `MQTTnet`,
 
 ## ADR-003: Keep Web Panel, Settings UI, and Mobile Apps Unchanged
 Status: accepted (2026-12-12)
-Context: The panel UI (`android/app/src/main/assets/www/`, ~105k LOC ES modules), desktop settings UI (`settings.html`, `cast.html`, `widgets.json`, `templates.json`, 9.41 MB raw), Android Kotlin shell (`android/`, 6.5k LOC), and experimental iOS SwiftUI app (`ios/`) are platform UI/client layers.
+Context: The panel UI (`web/www/`, ~105k LOC ES modules), desktop settings UI (`settings.html`, `cast.html`, `widgets.json`, `templates.json`, 9.41 MB raw), and experimental iOS SwiftUI app (`ios/`) are platform UI/client layers.
 Decision: Keep all JS/HTML frontend assets and Android/iOS client code untouched. The Rust binary embeds compressed web assets (gzip/brotli) and serves `/`, `/panel/*`, `/cast`, `/favicon.ico`, and `/api/catalog` compatibly.
 Consequences: Existing Android and iOS PhoneBox apps connect to the Rust agent with zero client changes.
 

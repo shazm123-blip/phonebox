@@ -4,7 +4,7 @@ const path = require('path');
 
 // The custom font (Appearance › Font), against the demo (which passes a config's customFont through; the file is
 // mocked with a font the panel ships).
-const FONT = fs.readFileSync(path.resolve(__dirname, '..', '..', 'android', 'app', 'src', 'main', 'assets', 'www', 'fonts', 'JetBrainsMono.ttf'));
+const FONT = fs.readFileSync(path.resolve(__dirname, '..', '..', 'web', 'www', 'fonts', 'JetBrainsMono.ttf'));
 const loaded = (page) => page.evaluate(() => [...document.fonts].some((f) => f.family.replace(/"/g, '') === 'PB Custom' && f.status === 'loaded'));
 
 async function show(page, config = {}) {

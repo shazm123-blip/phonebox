@@ -11,18 +11,14 @@
   5. Starts the agent (it lives in the system tray).
 
 .EXAMPLE
-  .\scripts\install.ps1                 # agent only
-  .\scripts\install.ps1 -Apk -Autostart # agent + phone app + start with Windows
+  .\scripts\install.ps1            # agent only
+  .\scripts\install.ps1 -Autostart # agent + start with Windows
 #>
 param(
-    [switch]$Apk,        # also install the Android panel on the connected phone
-    [switch]$BuildApk,   # with -Apk: always build the APK first
-    [switch]$Autostart,  # start the agent with Windows
-    [string]$Serial      # phone serial when several devices are connected
+    [switch]$Autostart  # start the agent with Windows
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-. (Join-Path $PSScriptRoot 'install-apk.ps1')
 $app = Join-Path $env:LOCALAPPDATA 'PhoneBox\app'
 $exe = Join-Path $app 'PhoneBoxAgent.exe'
 
@@ -102,42 +98,5 @@ if (-not $launchError) {
     catch { Write-Warning "The agent did not respond; see $env:LOCALAPPDATA\PhoneBox\agent.log" }
 }
 
-if ($Apk) {
-    $adb = (Get-Command adb -ErrorAction SilentlyContinue).Source
-    if (-not $adb) {
-        $adb = @("$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe") +
-            (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter 'Google.PlatformTools*' -ErrorAction SilentlyContinue |
-                ForEach-Object { Join-Path $_.FullName 'platform-tools\adb.exe' }) |
-            Where-Object { Test-Path $_ } | Select-Object -First 1
-    }
-    if (-not $adb) { throw 'adb not found: winget install Google.PlatformTools' }
-
-    $built = Join-Path $root 'android\app\build\outputs\apk\release\app-release.apk'
-    $apkFile = @(Get-ChildItem (Join-Path $root 'dist') -Filter 'PhoneBox-*.apk' -ErrorAction SilentlyContinue) +
-        @(Get-Item $built -ErrorAction SilentlyContinue) | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (Test-Path (Join-Path $root 'android\gradlew.bat')) {
-        # in a source checkout, an APK from an older release must not win over newer app sources
-        $newestSource = Get-ChildItem (Join-Path $root 'android\app\src') -Recurse -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($BuildApk -or -not $apkFile -or $newestSource.LastWriteTime -gt $apkFile.LastWriteTime) {
-            Write-Host '==> Building the APK'
-            Push-Location (Join-Path $root 'android')
-            try { .\gradlew.bat assembleRelease --console=plain -q; if ($LASTEXITCODE) { throw "the Android build failed (exit code $LASTEXITCODE); the phone app was not updated" } } finally { Pop-Location }
-            $apkFile = Get-Item $built
-        }
-    }
-    if (-not $apkFile) { throw 'No APK found in dist\ and no Android sources to build one' }
-    if (-not $Serial) {
-        $devices = @(& $adb devices | Select-Object -Skip 1 | Where-Object { $_ -match "`tdevice$" } | ForEach-Object { ($_ -split "`t")[0] })
-        if ($devices.Count -eq 0) { throw 'No authorised Android device found (check the USB debugging prompt on the phone).' }
-        if ($devices.Count -gt 1) { throw "Several devices are connected; pick one with -Serial: $($devices -join ', ')" }
-        $Serial = $devices[0]
-    }
-    Write-Host "==> Installing $($apkFile.Name) on $Serial"
-    $target = @('-s', $Serial)
-    $out = Install-PhoneBoxApk -Adb $adb -ApkPath $apkFile.FullName -Serial $Serial
-    $out | Select-Object -Last 1
-    & $adb @target shell am start -n net.oxog.phonebox.deskpanel/.MainActivity | Out-Null
-}
-
-# the agent could not be started (see above): the phone step ran, the install still failed
+# the agent could not be started (see above): fail now
 if ($launchError) { throw $launchError }

@@ -303,7 +303,7 @@ test('Home Assistant voice control strings exist in every locale', async ({ page
 test('i18n.js defines every key once per language', () => {
   const fs = require('fs');
   const path = require('path');
-  const lines = fs.readFileSync(path.join(__dirname, '..', '..', 'android', 'app', 'src', 'main', 'assets', 'www', 'i18n.js'), 'utf8').split('\n');
+  const lines = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'www', 'i18n.js'), 'utf8').split('\n');
   // EXTRA is merged into STRINGS with Object.assign, so the two share one key space per language; CATALOG is its own.
   const TABLE = /^ {2}const ([A-Z_]+) = \{\s*$/;
   // A property name as source text: 'single', "double" or bare. name() turns it into the name JavaScript uses, so

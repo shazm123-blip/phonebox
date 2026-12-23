@@ -8,7 +8,7 @@ const { test, expect } = require('@playwright/test');
 const fs = require('fs');
 const path = require('path');
 
-const WWW = path.join(__dirname, '../../android/app/src/main/assets/www');
+const WWW = path.join(__dirname, '../../web/www');
 const files = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
   e.isDirectory() ? files(path.join(dir, e.name)) : e.name.endsWith('.js') ? [path.join(dir, e.name)] : []);
 

@@ -3,9 +3,6 @@ import json,re,pathlib,xml.etree.ElementTree as ET
 root=pathlib.Path(__file__).resolve().parents[1]
 version=ET.parse(root/'agent/PhoneBox.Agent/PhoneBox.Agent.csproj').find('.//Version').text
 assert re.fullmatch(r'\d+\.\d+\.\d+',version),version
-gradle=(root/'android/app/build.gradle.kts').read_text()
-assert re.search(r'versionName = "'+re.escape(version)+'"',gradle),'Android version differs'
-assert int(re.search(r'versionCode = (\d+)',gradle)[1])>0
 changelog=(root/'CHANGELOG.md').read_text(encoding='utf-8')
 assert re.search(r'^## '+re.escape(version)+r' — \d{4}-\d{2}-\d{2}$',changelog,re.M),'Missing dated release notes'
 widgets=json.loads((root/'agent/PhoneBox.Agent/widgets.json').read_text(encoding='utf-8'))
@@ -29,12 +26,11 @@ assert not re.search(r'\d+ (widgets|templates)',(root/'tools/pages/index.html').
 demo=(root/'tools/pages/demo.js').read_text(encoding='utf-8')
 pages=json.loads(re.search(r'const PAGES = (\[[^\]]*\])',demo)[1].replace("'",'"'))
 assert sorted(pages)==sorted(t['id'] for t in templates),'The demo does not show every template exactly once'
-print(f'PASS: {version}; Android metadata; {len(widgets)} widgets; {len(templates)} templates; README/demo counts')
+print(f'PASS: {version}; {len(widgets)} widgets; {len(templates)} templates; README/demo counts')
 
 
 def check_languages():
-    www = root / 'android/app/src/main/assets/www'
-    res = root / 'android/app/src/main/res'
+    www = root / 'web/www'
     agent = root / 'agent/PhoneBox.Agent'
     source = (www / 'i18n.js').read_text(encoding='utf-8')
     codes = set(re.findall(r"\{ code: '([\w-]+)'", source))
@@ -43,8 +39,6 @@ def check_languages():
     saved_codes = re.search(r'Languages = \[([^\]]+)\]', config)[1]
     assert set(re.findall(r'"([\w-]+)"', saved_codes)) == codes | {'auto'}
     culture = {code: 'zh-Hans' if code == 'zh' else code for code in codes}
-    android_config = ET.parse(res / 'xml/locales_config.xml').getroot()
-    assert {n.attrib['{http://schemas.android.com/apk/res/android}name'] for n in android_config} == set(culture.values())
     csproj = (agent / 'PhoneBox.Agent.csproj').read_text(encoding='utf-8')
     windows_codes = re.findall(r'<SatelliteResourceLanguages>(.*?)</SatelliteResourceLanguages>', csproj)[-1]
     assert set(windows_codes.split(';')) == set(culture.values())
@@ -60,14 +54,9 @@ def check_languages():
             assert value and value.strip(), (code, key)
             assert sorted(re.findall(pattern, text)) == sorted(re.findall(pattern, value)), (code, key)
 
-    android = values(res / 'values/strings.xml', 'string')
     windows = values(agent / 'TrayStrings.resx', 'data', 'value')
-    android_folders = {'id': 'in', 'pt-BR': 'b+pt+BR', 'zh-Hant': 'zh-rTW'}
     for code in sorted(codes - {'en'}):
-        folder = android_folders.get(code, code)
-        android_strings = values(res / f'values-{folder}/strings.xml', 'string')
         tray_strings = values(agent / f'TrayStrings.{culture[code]}.resx', 'data', 'value')
-        check_placeholders(android, android_strings, r'%[0-9]+\$[sd]', code)
         check_placeholders(windows, tray_strings, r'\{[0-9]+\}', code)
 
     packs = {p.name for p in www.glob('locale-*.js')}
@@ -108,7 +97,7 @@ def check_languages():
         first_links = re.search(r'<h1[^>]*>PhoneBox</h1>\s*<p[^>]*>(.*?)</p>', content, re.S)[1]
         links = {(path.parent / href).resolve() for href in re.findall(r'href="([^"]+)"', first_links)}
         assert links == set(readmes.values()) - {path}, (code, links)
-    print(f'PASS: {len(codes)} interface variants; Android, Windows, and README language lists and native placeholders')
+    print(f'PASS: {len(codes)} interface variants; Windows and README language lists and native placeholders')
 
 
 check_languages()

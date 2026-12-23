@@ -1,12 +1,10 @@
 """Copy the language list in i18n.js to the platform settings and README pickers."""
 import re
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENT = ROOT / 'agent/PhoneBox.Agent'
-ANDROID = ROOT / 'android/app/src/main'
-SOURCE = ANDROID / 'assets/www/i18n.js'
+SOURCE = ROOT / 'web/www/i18n.js'
 
 
 def write(path, contents):
@@ -40,13 +38,6 @@ def main():
     replace(AGENT / 'PhoneBox.Agent.csproj',
             r'(<UseWindowsForms>true</UseWindowsForms>\n    )<SatelliteResourceLanguages>.*?</SatelliteResourceLanguages>',
             lambda match: match[1] + f'<SatelliteResourceLanguages>{";".join(cultures)}</SatelliteResourceLanguages>')
-
-    xml = ET.Element('locale-config', {'xmlns:android': 'http://schemas.android.com/apk/res/android'})
-    for code in cultures:
-        ET.SubElement(xml, 'locale', {'android:name': code})
-    ET.indent(xml, space='    ')
-    write(ANDROID / 'res/xml/locales_config.xml',
-          '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(xml, encoding='unicode') + '\n')
 
     for current, path in readmes.items():
         links = []

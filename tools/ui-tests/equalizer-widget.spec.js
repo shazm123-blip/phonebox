@@ -100,7 +100,7 @@ test('the PipeWire-missing message and the control option are translated in ever
   // the agent's message goes through the panel's PANEL table (empty() calls tp()), and the option label through the
   // catalog: neither can be left in English in any of the 24 interface languages
   const fs = require('fs'), path = require('path');
-  const dir = path.join(__dirname, '..', '..', 'android', 'app', 'src', 'main', 'assets', 'www');
+  const dir = path.join(__dirname, '..', '..', 'web', 'www');
   const files = fs.readdirSync(dir).filter((f) => /^locale-(?!zz-|workbuddy).*\.js$/.test(f));
   for (const key of ['The equalizer needs PipeWire (pipewire, pw-cli, pw-dump and pactl)', 'Allow turning the equalizer on and changing it from the phone']) {
     const values = [];

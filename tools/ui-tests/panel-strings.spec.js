@@ -4,7 +4,7 @@ const { test, expect } = require('@playwright/test');
 const fs = require('fs');
 const path = require('path');
 
-const WWW = path.join(__dirname, '..', '..', 'android', 'app', 'src', 'main', 'assets', 'www');
+const WWW = path.join(__dirname, '..', '..', 'web', 'www');
 const FILES = ['main.js', ...fs.readdirSync(path.join(WWW, 'widgets')).filter((f) => f.endsWith('.js')).map((f) => `widgets/${f}`)];
 const LIT = String.raw`'((?:[^'\\\n]|\\.)*)'`;
 const unquote = (s) => s.replace(/\\'/g, "'");

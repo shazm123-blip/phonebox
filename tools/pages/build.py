@@ -4,7 +4,7 @@ import re, shutil, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WWW = ROOT / 'android' / 'app' / 'src' / 'main' / 'assets' / 'www'
+WWW = ROOT / 'web' / 'www'
 AGENT = ROOT / 'agent' / 'PhoneBox.Agent'
 PAGES = Path(__file__).resolve().parent
 

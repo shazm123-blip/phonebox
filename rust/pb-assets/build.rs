@@ -14,7 +14,7 @@ fn main() {
         .expect("repo root two levels above rust/pb-assets")
         .to_path_buf();
     let agent_dir = repo_root.join("agent/PhoneBox.Agent");
-    let www_dir = repo_root.join("android/app/src/main/assets/www");
+    let www_dir = repo_root.join("web/www");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let gz_dir = out_dir.join("gz");
     fs::create_dir_all(&gz_dir).expect("create gz out dir");
